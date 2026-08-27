@@ -17,6 +17,7 @@ from diag import start_watchdog  # noqa: E402
 
 from tealetio import run
 from tealetio.proactor import (
+    DEFAULT_URING_SQ_ENTRIES,
     SelectorProactor,
     SyncProactorScheduler,
     SyncUringProactor,
@@ -27,11 +28,24 @@ from tealetio.stream_diag import enabled as diag_enabled, event as diag_event
 from tealetio.streams import StreamReader, StreamWriter, start_server
 
 
+def _uring_setup_flags(*, single_issuer: bool, defer_taskrun: bool, sqpoll: bool) -> int:
+    import uring_api
+
+    # bench stays off SQPOLL unless asked; the proactor default is the opposite
+    flags = uring_api.IORING_SETUP_SQPOLL if sqpoll else 0
+    if single_issuer or defer_taskrun:
+        flags |= uring_api.IORING_SETUP_SINGLE_ISSUER
+    if defer_taskrun:
+        flags |= uring_api.IORING_SETUP_DEFER_TASKRUN
+    return flags
+
+
 def _scheduler_factory(
     name: str,
     *,
     completion_threads: int | None = None,
-    sqpoll: bool = False,
+    ring_entries: int = DEFAULT_URING_SQ_ENTRIES,
+    ring_flags: int = 0,
 ) -> Callable[[], SyncProactorScheduler]:
     if name == "selector":
         return lambda: SyncProactorScheduler(SelectorProactor)
@@ -45,12 +59,9 @@ def _scheduler_factory(
             threads = 2
 
         def factory() -> SyncProactorScheduler:
-            import uring_api
-
-            flags = uring_api.IORING_SETUP_SQPOLL if sqpoll else 0
             if threads == 0:
-                return SyncProactorScheduler(lambda: SyncUringProactor(flags=flags))
-            return SyncProactorScheduler(lambda: UringProactor(completion_threads=threads, flags=flags))
+                return SyncProactorScheduler(lambda: SyncUringProactor(entries=ring_entries, flags=ring_flags))
+            return SyncProactorScheduler(lambda: UringProactor(ring_entries, ring_flags, completion_threads=threads))
 
         return factory
     return SyncProactorScheduler
@@ -154,6 +165,23 @@ def main() -> None:
         action="store_true",
         help="IORING_SETUP_SQPOLL: kernel thread issues; userspace still publishes at the usual points",
     )
+    parser.add_argument(
+        "--ring-entries",
+        type=int,
+        default=DEFAULT_URING_SQ_ENTRIES,
+        metavar="N",
+        help=f"io_uring SQ depth (default {DEFAULT_URING_SQ_ENTRIES}, matching UringProactor)",
+    )
+    parser.add_argument(
+        "--single-issuer",
+        action="store_true",
+        help="IORING_SETUP_SINGLE_ISSUER (creator thread owns io_uring_enter)",
+    )
+    parser.add_argument(
+        "--defer-taskrun",
+        action="store_true",
+        help="IORING_SETUP_DEFER_TASKRUN (implies --single-issuer; inline wait only)",
+    )
     args = parser.parse_args()
     if args.diag:
         import os
@@ -162,15 +190,36 @@ def main() -> None:
         os.environ["TEALETIO_URING_ACCEPT_LOG"] = "1"
     if args.completion_threads is not None and args.completion_threads < 0:
         parser.error("--completion-threads must be non-negative")
-    if args.completion_threads is not None and args.proactor == "selector":
-        parser.error("--completion-threads only applies to uring proactors")
-    if args.sqpoll and args.proactor not in ("uring", "uring-sync"):
-        parser.error("--sqpoll requires --proactor uring or uring-sync")
+    if args.proactor not in ("uring", "uring-sync") and (
+        args.completion_threads is not None or args.single_issuer or args.defer_taskrun or args.sqpoll
+    ):
+        parser.error("uring ring options require --proactor uring or uring-sync")
+    if args.ring_entries < 1:
+        parser.error("--ring-entries must be >= 1")
+    threads = args.completion_threads
+    if threads is None:
+        threads = 0 if args.proactor == "uring-sync" else 2
+    if args.defer_taskrun and threads != 0:
+        parser.error("--defer-taskrun requires inline wait (--proactor uring-sync or --completion-threads 0)")
+    ring_flags = 0
+    if args.proactor in ("uring", "uring-sync"):
+        ring_flags = _uring_setup_flags(
+            single_issuer=args.single_issuer,
+            defer_taskrun=args.defer_taskrun,
+            sqpoll=args.sqpoll,
+        )
+    print(
+        f"bench: proactor={args.proactor} entries={args.ring_entries} flags=0x{ring_flags:x} "
+        f"completion_threads={threads if args.proactor in ('uring', 'uring-sync') else '-'}",
+        file=sys.stderr,
+        flush=True,
+    )
 
     factory = _scheduler_factory(
         args.proactor,
         completion_threads=args.completion_threads,
-        sqpoll=args.sqpoll,
+        ring_entries=args.ring_entries,
+        ring_flags=ring_flags,
     )
     if args.profile:
         _enable_profile_open_stamp()
