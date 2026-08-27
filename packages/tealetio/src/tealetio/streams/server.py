@@ -171,6 +171,18 @@ def bind_unix_socket(
     return sock
 
 
+def _env_accept_open_streams_on_worker() -> bool:
+    """Where an accepted pair is opened and ``recv_many`` is armed.
+
+    Default ``worker``: the accept delivery thread opens streams before
+    marshalling. ``owner``, ``issuer``, and ``scheduler`` marshal the socket
+    and open on the scheduler thread.
+    """
+
+    raw = os.environ.get("TEALETIO_ACCEPT_OPEN_STREAMS", "worker")
+    return raw.strip().lower() not in ("owner", "issuer", "scheduler")
+
+
 def _accept_open_streams(
     io: ProactorIOManager,
     sock: socket.socket,
@@ -180,12 +192,14 @@ def _accept_open_streams(
     stream_factory: StreamFactoryArg = None,
     async_: bool = False,
 ) -> IOWaiter[None]:
-    """Open streams on the accept delivery thread and marshal the pair.
+    """Open streams for each accept and marshal the pair onto the scheduler.
 
     The proactor disables Nagle on an accepted TCP socket before this
-    handler runs. ``recv_many`` is armed there. The scheduler callback may
-    still be queued when ``wait()`` returns. A scheduler that refuses the
-    post leaves the opened pair intact.
+    handler runs. Default: the accept delivery thread opens streams and
+    arms ``recv_many``, then marshals the pair. ``TEALETIO_ACCEPT_OPEN_STREAMS``
+    ``owner`` marshals the socket and does that open on the scheduler thread.
+    The scheduler callback may still be queued when ``wait()`` returns. A
+    scheduler that refuses the post leaves the socket or opened pair intact.
     """
 
     def open_and_deliver(conn: socket.socket) -> AcceptedStreams:
@@ -212,21 +226,33 @@ def _accept_open_streams(
                 abortive_close(writer.get_extra_info("socket"))
             raise
 
+    open_on_worker = _env_accept_open_streams_on_worker()
+
+    def deliver_on_scheduler(streams: AcceptedStreams) -> None:
+        _reader, writer = streams
+        peer = writer.get_extra_info("socket")
+        if peer is not None:
+            accept_scheduler(peer.fileno())
+        deliver_streams(streams)
+
     def thread_handler(accepted: socket.socket) -> None:
         fd = accepted.fileno()
         accept_worker_conn(fd)
+        if not open_on_worker:
+            accept_marshal(fd)
+
+            def open_on_scheduler() -> None:
+                streams = open_and_deliver(accepted)
+                accept_streams_opened(fd)
+                deliver_on_scheduler(streams)
+
+            io._marshal_on_scheduler(open_on_scheduler)
+            return
+
         streams = open_and_deliver(accepted)
         accept_streams_opened(fd)
         accept_marshal(fd)
-
-        def on_scheduler() -> None:
-            _reader, writer = streams
-            peer = writer.get_extra_info("socket")
-            if peer is not None:
-                accept_scheduler(peer.fileno())
-            deliver_streams(streams)
-
-        io._marshal_on_scheduler(on_scheduler)
+        io._marshal_on_scheduler(lambda: deliver_on_scheduler(streams))
 
     return io.accept_sockets(sock, thread_handler, tcp_nodelay=True)
 
@@ -417,8 +443,10 @@ def create_server(
 class StreamServer:
     """Stream server on top of ``create_server``.
 
-    The delivery thread opens a stream pair from the accepted socket and
-    marshals it onto the scheduler, which spawns the handler tealet.
+    The accept delivery thread opens a stream pair from the accepted socket
+    and marshals it onto the scheduler, which spawns the handler tealet.
+    ``TEALETIO_ACCEPT_OPEN_STREAMS=owner`` marshals the socket and opens
+    that pair on the scheduler thread instead.
     Transient accept errors (``ECONNABORTED``, ``EMFILE``, …) arrive as
     ``OSError`` on ``wait()``; the accept loop ignores aborted clients and
     pauses before re-arming under fd pressure. ``close()`` cancels that
@@ -713,10 +741,35 @@ def start_server_impl(
     server._accept_async = async_
     server._accept_limit = limit
     server._ssl_handshake_timeout = ssl_handshake_timeout if ssl else None
+    open_on_worker = _env_accept_open_streams_on_worker()
 
     def thread_handler(accepted: socket.socket) -> None:
         fd = accepted.fileno()
         accept_worker_conn(fd)
+        if not open_on_worker:
+            accept_marshal(fd)
+
+            def open_on_scheduler() -> None:
+                if server._closed:
+                    abortive_close(accepted)
+                    return
+                reader, writer = _open_accepted_streams(
+                    io,
+                    accepted,
+                    limit=limit,
+                    async_=async_,
+                    sslcontext=sslcontext,
+                )
+                accept_streams_opened(fd)
+                peer = writer.get_extra_info("socket")
+                if peer is not None:
+                    accept_scheduler(peer.fileno())
+                server._on_accept((reader, writer))
+
+            # a scheduler that refuses the post leaves the accepted socket intact
+            scheduler.call_on_scheduler(open_on_scheduler)
+            return
+
         reader, writer = _open_accepted_streams(
             io,
             accepted,

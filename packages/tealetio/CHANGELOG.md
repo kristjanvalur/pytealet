@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ignored on both backends and the socket is still delivered.
   ``create_server`` and the stream accept path pass ``tcp_nodelay=True``,
   so those handlers no longer call ``set_tcp_nodelay``.
+- ``TEALETIO_ACCEPT_OPEN_STREAMS``: ``worker`` (default) opens accepted
+  streams and arms ``recv_many`` on the accept delivery thread; ``owner``
+  marshals the socket and opens on the scheduler/issuer thread. Experiment
+  for worker vs issuer buf-group create / recv-multishot prepare.
 
 ### Changed
 
