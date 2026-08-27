@@ -10,6 +10,7 @@
 #include "uring_api_park.h"
 #include "uring_api_probe.h"
 #include "uring_api_send_all.h"
+#include "uring_api_sq_log.h"
 #include "uring_api_statx.h"
 
 #ifndef IORING_RECVSEND_POLL_FIRST
@@ -727,6 +728,7 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
             return -1;
         }
         completion_set_bit(completion, URING_API_C_PREPARED);
+        uring_api_sq_log_prepare_nowait((unsigned int)completion->kind, nowait_advisory_fd(completion));
         /* direct nowait cancel sets this in try_direct_cancel_nowait. a
          * cancel that had to park is filled here, still without a Completion*
          * on the SQE, so sqe_set_completion does not see it.
@@ -770,6 +772,7 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
     if (completion->kind == URING_API_PENDING_SEND_ALL) {
         send_all_commit_leg(self, completion, send_all_later_leg);
     }
+    uring_api_sq_log_prepare(completion, from_parked ? "unpark" : "sqe");
     return 0;
 }
 

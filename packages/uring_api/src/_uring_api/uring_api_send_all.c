@@ -10,6 +10,7 @@
 #include "uring_api_park.h"
 #include "uring_api_prepare.h"
 #include "uring_api_probe.h"
+#include "uring_api_sq_log.h"
 
 #ifndef IORING_RECVSEND_POLL_FIRST
 #define IORING_RECVSEND_POLL_FIRST (1U << 0)
@@ -226,6 +227,7 @@ static int send_all_try_next_leg(UringApiRing *self, UringApiCompletion *complet
             } else {
                 sqe_set_completion(self, sqe, (PyObject *)completion);
                 send_all_commit_leg(self, completion, 1);
+                uring_api_sq_log_prepare(completion, "send_all_next");
             }
         }
     }

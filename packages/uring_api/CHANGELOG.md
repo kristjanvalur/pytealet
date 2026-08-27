@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a zero timeout when the close SQE is filled, so a TCP connection resets.
   A ``setsockopt`` failure is ignored. A close parked behind ``send_all``
   does the same when that drain fails.
+- ``URING_API_SQ_LOG=1``: stderr tracer for SQE fill (``prepare how=sqe|unpark|nowait|send_all_next``),
+  park (``fill_wait`` / ``conflict``), and each ``io_uring_submit`` (``sq_ready`` before
+  enter, ``n`` submitted). Off unless set.
 
 ### Fixed
 

@@ -3,6 +3,7 @@
  */
 
 #include "uring_api_core.h"
+#include "uring_api_sq_log.h"
 
 #include <assert.h>
 #include <time.h>
@@ -491,6 +492,7 @@ int ring_flush_pending(UringApiRing *self, int *submitted_out) {
     int ret;
     int sqpoll = (self->setup_flags & IORING_SETUP_SQPOLL) != 0;
     unsigned to_publish = 0;
+    unsigned int sq_ready;
 
     /* a normal ring skips the enter when nothing is unsubmitted.
      * SQPOLL always calls io_uring_submit. liburing stores the tail only
@@ -499,10 +501,14 @@ int ring_flush_pending(UringApiRing *self, int *submitted_out) {
      * unconsumed (tail - khead), so the batch we record is to_publish. */
     if (sqpoll) {
         to_publish = ring_sq_to_publish(self);
-    } else if (io_uring_sq_ready(&self->ring) == 0) {
-        /* an empty SQ cannot still be waitable. */
-        self->sq_waitable = false;
-        return 0;
+        sq_ready = to_publish;
+    } else {
+        sq_ready = io_uring_sq_ready(&self->ring);
+        if (sq_ready == 0) {
+            /* an empty SQ cannot still be waitable. */
+            self->sq_waitable = false;
+            return 0;
+        }
     }
 
     errno = 0;
@@ -517,6 +523,7 @@ int ring_flush_pending(UringApiRing *self, int *submitted_out) {
     if (sqpoll) {
         ret = (int)to_publish;
     }
+    uring_api_sq_log_submit(sq_ready, ret);
     if (submitted_out) {
         *submitted_out += ret;
     }
