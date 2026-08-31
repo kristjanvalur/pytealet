@@ -14,6 +14,7 @@
 #include "uring_api_fd_table.h"
 #include "uring_api_park.h"
 #include "uring_api_prepare.h"
+#include "uring_api_wait_timing.h"
 
 PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs) {
     UringApiRing *self = (UringApiRing *)type->tp_alloc(type, 0);
@@ -88,8 +89,8 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
 }
 
 int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
-    static char *keywords[] = {"entries",        "flags", "auto_submit", "cq_entries", "skip_owner_break_wait",
-                                "make_room", NULL};
+    static char *keywords[] = {"entries",   "flags", "auto_submit", "cq_entries", "skip_owner_break_wait",
+                               "make_room", NULL};
     struct io_uring_params params;
     unsigned long entries_value = 8;
     unsigned long flags_value = 0;
@@ -301,6 +302,7 @@ PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     if (failed) {
         return NULL;
     }
+    uring_api_wait_timing_dump();
     /* wake any host-side idle park after the ring is no longer open. */
     UringApiIdlePark_signal(&self->idle);
     Py_RETURN_NONE;

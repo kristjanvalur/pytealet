@@ -10,6 +10,7 @@
 #include "uring_api_prepare.h"
 #include "uring_api_send_all.h"
 #include "uring_api_sq_log.h"
+#include "uring_api_wait_timing.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -740,11 +741,18 @@ static int apply_ready_cqe(UringApiRing *self, const UringApiStagedCQE *staged, 
         uint64_t prepared_at_entry = ring_thread_sqes_prepared();
         uint64_t internal_at = ring_thread_internal_sqes();
 
-        if (package_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index, &result) <
-            0) {
-            return -1;
+        {
+            unsigned long long t0 = uring_api_wait_timing_now_ns();
+
+            if (package_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index,
+                                         &result) < 0) {
+                return -1;
+            }
+            uring_api_wait_timing_add_build(uring_api_wait_timing_now_ns() - t0, result ? (size_t)1 : (size_t)0);
         }
         if (result) {
+            unsigned long long t0 = uring_api_wait_timing_now_ns();
+
             saw = 1;
             if (delivery_invoke_one(self, result, c_callback, c_callback_user_data, py_callback) < 0) {
                 if (!*callback_failed) {
@@ -755,6 +763,7 @@ static int apply_ready_cqe(UringApiRing *self, const UringApiStagedCQE *staged, 
                 }
             }
             Py_DECREF(result);
+            uring_api_wait_timing_add_delivery(uring_api_wait_timing_now_ns() - t0);
         }
         /* a parked fill counts on this thread. on a service thread,
          * publish is the one enter, including when the fill failed
@@ -774,9 +783,19 @@ static int apply_ready_cqe(UringApiRing *self, const UringApiStagedCQE *staged, 
     {
         Py_ssize_t before = (ready_list != NULL && *ready_list != NULL) ? PyList_GET_SIZE(*ready_list) : 0;
 
-        if (append_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index,
-                                    ready_list) < 0) {
-            return -1;
+        {
+            unsigned long long t0 = uring_api_wait_timing_now_ns();
+            int appended;
+
+            appended = append_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index,
+                                               ready_list);
+            if (appended < 0) {
+                return -1;
+            }
+            uring_api_wait_timing_add_build(
+                uring_api_wait_timing_now_ns() - t0,
+                (ready_list != NULL && *ready_list != NULL && PyList_GET_SIZE(*ready_list) > before) ? (size_t)1
+                                                                                                     : (size_t)0);
         }
         if (fill_parked_without_enter(self) < 0) {
             return -1;
@@ -856,6 +875,8 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
     for (;;) {
         int saw_wake = 0;
         int from_sticky = 0;
+        unsigned extra_peeks = 0;
+        unsigned long long extra_peek_ns = 0;
 
         delivered = 0;
         callback_failed = 0;
@@ -865,7 +886,20 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
         reap_ret = 0;
 
         Py_BEGIN_ALLOW_THREADS;
-        reap_ret = reap_host_cqe(self, timeout_kind, timeout, &cqe, &from_sticky);
+        {
+            unsigned cq_ready = 0;
+            unsigned long long t0 = 0;
+
+            if (uring_api_wait_timing_enabled()) {
+                cq_ready = io_uring_cq_ready(&self->ring);
+                t0 = uring_api_wait_timing_now_ns();
+            }
+            reap_ret = reap_host_cqe(self, timeout_kind, timeout, &cqe, &from_sticky);
+            if (uring_api_wait_timing_enabled()) {
+                uring_api_wait_timing_add_first_reap(cq_ready, timeout_kind, reap_ret,
+                                                     uring_api_wait_timing_now_ns() - t0);
+            }
+        }
         Py_END_ALLOW_THREADS;
 
         if (handle_reap_ret(reap_ret, 0) < 0) {
@@ -890,7 +924,11 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
             int take;
 
             if (!first) {
+                unsigned long long t0 = uring_api_wait_timing_now_ns();
                 int peek_ret = io_uring_peek_cqe(&self->ring, &cqe);
+
+                extra_peeks++;
+                extra_peek_ns += uring_api_wait_timing_now_ns() - t0;
                 if (peek_ret != 0 || !cqe) {
                     break;
                 }
@@ -912,6 +950,7 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
                 if (saw < 0) {
                     /* packaging can queue a copy and then fail. that copy
                      * still belongs to this burst's flush. */
+                    uring_api_wait_timing_add_extra_peek(extra_peeks, extra_peek_ns);
                     ring_note_wait_burst(&self->stats.wait_front_events, &self->stats.wait_front_cqes, harvested);
                     (void)wait_flush_keeping_error(self, prepared_at, internal_at);
                     Py_XDECREF(ready_list);
@@ -925,6 +964,7 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
                 }
             }
         }
+        uring_api_wait_timing_add_extra_peek(extra_peeks, extra_peek_ns);
         ring_note_wait_burst(&self->stats.wait_front_events, &self->stats.wait_front_cqes, harvested);
 
         if (callback_failed) {
@@ -1002,11 +1042,13 @@ static int wait_flush_should_publish(UringApiRing *self) {
 static int wait_flush_pending_sqes(UringApiRing *self, unsigned char kind) {
     unsigned char saved_kind;
     int ret = 0;
+    unsigned long long t0;
 
     if (!ring_policy_before_reap(self)) {
         /* policy off: leave pending SQEs for submit() */
         return 0;
     }
+    t0 = uring_api_wait_timing_now_ns();
 
     Py_BEGIN_CRITICAL_SECTION(self);
     /* main: before the first reap, before a silent repark, and when
@@ -1023,6 +1065,7 @@ static int wait_flush_pending_sqes(UringApiRing *self, unsigned char kind) {
     }
     ring_submit_kind_pop(self, saved_kind);
     Py_END_CRITICAL_SECTION();
+    uring_api_wait_timing_add_flush(uring_api_wait_timing_now_ns() - t0);
     return ret;
 }
 
@@ -1142,6 +1185,7 @@ PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __
      * may change while receive_state is WAITING. */
     deliver = delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
 
+    uring_api_wait_timing_note_wait(timeout_kind);
     if (wait_flush_pending_sqes(self, URING_API_SUBMIT_MAIN) < 0) {
         receive_wait_end(self);
         Py_XDECREF(py_callback);
@@ -1466,6 +1510,7 @@ PyObject *UringApiRing_wait_finish_with_optional_delivery(UringApiRing *self, Py
     if (ready != Py_None) {
         return ready;
     }
+
     Py_DECREF(ready);
     /* the drain already submitted SQEs this thread prepared while handling.
      * this harvest publishes a waitable SQE still queued, including one
