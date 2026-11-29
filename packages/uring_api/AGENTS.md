@@ -541,8 +541,11 @@ get_sqe_try/re-validate protocol across prepare).
   `Ring(skip_owner_break_wait=False)` keeps the sticky wake for a waiter on
   another thread (inline `wait_async`). The latch must stick before that
   thread parks. There is no setter.
-- `wait()` is the only host wait. With no workers it reaps. While
-  `serve_completions()` workers are invoking the callback
+- `wait()` is the only host wait. With no workers it reaps. `callback` and
+  `deliver_on_worker` are fixed at construction (defaults `None` and true).
+  There is no setter and no `ring_set_callback` slot. `ring_set_c_callback()`
+  still installs the C function pointer and must not be called while workers
+  are active. While `serve_completions()` workers are invoking the callback
   (`deliver_on_worker` and a callback are both set; the default), `wait()`
   publishes the queue and parks until `break_wait`. It returns `None` and
   does not reap, so it does not increment `wait_calls`. A zero timeout

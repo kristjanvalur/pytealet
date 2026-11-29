@@ -212,13 +212,6 @@ PyObject *UringApiCapi_RingWait(PyObject *ring, double timeout) {
                                  timeout_kind == URING_API_WAIT_TIMEOUT ? &timeout_value : NULL);
 }
 
-int UringApiCapi_RingSetCallback(PyObject *ring, PyObject *callback) {
-    if (!ring_type_check(ring)) {
-        return -1;
-    }
-    return UringApiRing_set_callback((UringApiRing *)ring, callback ? callback : Py_None, NULL);
-}
-
 int UringApiCapi_RingSetExceptionHandler(PyObject *ring, PyObject *handler) {
     if (!ring_type_check(ring)) {
         return -1;

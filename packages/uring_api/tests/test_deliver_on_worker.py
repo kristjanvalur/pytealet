@@ -26,15 +26,20 @@ def _stop(ring: uring_api.Ring, threads: list[threading.Thread]) -> None:
         assert not thread.is_alive()
 
 
-def test_deliver_on_worker_defaults_true_and_can_be_set_before_service():
+def test_deliver_on_worker_is_fixed_at_construction():
     require_uring()
 
     with uring_api.Ring() as ring:
         assert ring.deliver_on_worker is True
-        ring.deliver_on_worker = False
-        assert ring.deliver_on_worker is False
-        with pytest.raises(TypeError, match="cannot delete deliver_on_worker"):
+        with pytest.raises(AttributeError):
+            ring.deliver_on_worker = False
+        with pytest.raises(AttributeError):
             del ring.deliver_on_worker
+
+    with uring_api.Ring(deliver_on_worker=False) as ring:
+        assert ring.deliver_on_worker is False
+        with pytest.raises(AttributeError):
+            ring.deliver_on_worker = True
 
 
 def test_inline_wait_still_delivers_on_the_caller_when_flag_is_false():
@@ -45,8 +50,7 @@ def test_inline_wait_still_delivers_on_the_caller_when_flag_is_false():
         reader.setblocking(False)
         writer.setblocking(False)
         seen: list[int] = []
-        with uring_api.Ring(deliver_on_worker=False) as ring:
-            ring.callback = lambda _completion: seen.append(threading.get_ident())
+        with uring_api.Ring(deliver_on_worker=False, callback=lambda _completion: seen.append(threading.get_ident())) as ring:
             ring.prepare_recv(reader.fileno(), bytearray(1), 0, 7)
             writer.send(b"z")
             assert ring.wait(1.0) is None
@@ -69,10 +73,9 @@ def test_worker_packages_and_wait_invokes_the_callback_on_the_waiter():
         def callback(completion: uring_api.Completion) -> None:
             seen.append((threading.get_ident(), completion.user_data, completion.res))
 
-        with uring_api.Ring(flags=0, deliver_on_worker=False) as ring:
+        with uring_api.Ring(flags=0, deliver_on_worker=False, callback=callback) as ring:
             threads: list[threading.Thread] = []
             try:
-                ring.callback = callback
                 threads = _serve(ring)
                 ring.prepare_recv(reader.fileno(), bytearray(3), 0, 11)
                 ring.submit()
@@ -139,11 +142,10 @@ def test_break_wait_unblocks_a_marshal_wait():
 def test_cannot_change_deliver_on_worker_while_service_runs():
     require_uring()
 
-    with uring_api.Ring(deliver_on_worker=False) as ring:
-        ring.callback = lambda _completion: None
+    with uring_api.Ring(deliver_on_worker=False, callback=lambda _completion: None) as ring:
         threads = _serve(ring)
         try:
-            with pytest.raises(RuntimeError, match="cannot change deliver_on_worker"):
+            with pytest.raises(AttributeError):
                 ring.deliver_on_worker = True
         finally:
             _stop(ring, threads)
@@ -164,10 +166,9 @@ def test_wait_parks_until_break_wait_when_workers_invoke_the_callback():
             assert completion.res == 1
             delivered.set()
 
-        with uring_api.Ring(flags=0) as ring:
+        with uring_api.Ring(flags=0, callback=callback) as ring:
             threads: list[threading.Thread] = []
             try:
-                ring.callback = callback
                 threads = _serve(ring)
                 ring.prepare_recv(reader.fileno(), bytearray(1), 0, 4)
                 ring.submit()
@@ -202,10 +203,9 @@ def test_callback_error_on_the_waiter_leaves_the_worker_running():
         def callback(_completion: uring_api.Completion) -> None:
             raise RuntimeError("boom")
 
-        with uring_api.Ring(deliver_on_worker=False) as ring:
+        with uring_api.Ring(deliver_on_worker=False, callback=callback) as ring:
             threads: list[threading.Thread] = []
             try:
-                ring.callback = callback
                 threads = _serve(ring)
                 ring.prepare_recv(reader.fileno(), bytearray(1), 0, 1)
                 ring.submit()

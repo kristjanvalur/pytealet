@@ -925,12 +925,14 @@ The NOP is not a broadcast to worker threads. Serve workers that drain a wake CQ
 treat it as an empty/internal batch and continue.
 
 Serving workers use the same receive side as `wait()`. Call `wait()` in
-every mode. While workers are invoking the callback (`deliver_on_worker`
-is true, the default, and a callback is set), `wait()` publishes the queue
+every mode. `callback` and `deliver_on_worker` are constructor arguments
+and stay fixed for the life of the ring. Assigning either raises
+`AttributeError`. While workers are invoking the callback (`deliver_on_worker`
+is true, the default, and a callback was passed), `wait()` publishes the queue
 and parks until `break_wait`. It returns `None` and does not reap. A zero
-timeout publishes and returns. Set `deliver_on_worker` false, or start the
-workers with no callback, and a worker packages each completion instead of
-calling it. `wait()` on another thread then delivers: it runs the callback,
+timeout publishes and returns. Pass `deliver_on_worker=False`, or omit
+`callback`, and a worker packages each completion instead of calling it.
+`wait()` on another thread then delivers: it runs the callback,
 or returns the list when there is no callback. That `wait()` does not reap
 the kernel queue. The worker still fills a send-all next leg and publishes
 it before the waiting thread runs the callback. Each worker calls
@@ -973,9 +975,9 @@ continues serving. When no handler is set, or the handler itself raises,
 `serve_completions()` exits with the exception; only that worker stops — other
 serving workers keep running until `stop_serving()`.
 
-Native C clients can register a worker-thread callback through the C API. When a
-C callback is present, the serving worker calls it instead of `Ring.callback`;
-otherwise it falls back to the Python callback property.
+Native C clients register a worker-thread callback with `ring_set_c_callback()`
+before workers are active. When a C callback is present, the serving worker
+calls it instead of the Python callback passed to `Ring()`.
 
 ```python
 import uring_api
@@ -986,8 +988,7 @@ def delivered(completion):
     print(completion.user_data, completion.res, completion.result)
 
 
-with uring_api.Ring() as ring:
-    ring.callback = delivered
+with uring_api.Ring(callback=delivered) as ring:
     threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
     for thread in threads:
         thread.start()
@@ -1040,9 +1041,12 @@ The capsule currently exposes:
     `close`). Provided-buffer constructs take
     a Python `BufGroup` object; manage groups from Python until that surface is
     added (see `ROADMAP.md`);
-- `ring_set_callback()`, `ring_set_exception_handler()`, `ring_set_c_callback()`,
+- `ring_set_exception_handler()`, `ring_set_c_callback()`,
     `ring_serve_completions()`, `ring_stop_serving()`, and `ring_reset_serving()`
-    for completion-service control;
+    for completion-service control. The Python callback is `Ring(callback=...)`.
+    A C caller that needs that callback, or `deliver_on_worker=False`, constructs
+    the ring with a Python `Ring()` call. `ring_set_c_callback()` must not be
+    called while workers are active;
 - `completion_check()`, `completion_user_data()`, `completion_set_user_data()`,
     `completion_take_user_data()`,
     `completion_res()`, `completion_flags()`, `completion_sequence()`,

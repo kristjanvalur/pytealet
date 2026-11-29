@@ -807,8 +807,18 @@ def _resolve_uring_cq_entries(sq_entries: int, cq_entries: int | None) -> int:
     return max(DEFAULT_URING_CQ_ENTRIES, sq_entries * 2)
 
 
-def _default_uring_ring_factory(entries: int, flags: int, cq_entries: int | None = None) -> _UringRing:
-    return uring_api.Ring(entries=entries, flags=flags, cq_entries=_resolve_uring_cq_entries(entries, cq_entries))
+def _default_uring_ring_factory(
+    entries: int,
+    flags: int,
+    cq_entries: int | None = None,
+    callback: Callable[..., object] | None = None,
+) -> _UringRing:
+    return uring_api.Ring(
+        entries=entries,
+        flags=flags,
+        cq_entries=_resolve_uring_cq_entries(entries, cq_entries),
+        callback=callback,
+    )
 
 
 def _check_recv_timeout(timeout: float) -> None:
@@ -2735,13 +2745,17 @@ class UringProactor(ProactorBase):
     ) -> None:
         if completion_threads < 0:
             raise ValueError("completion_threads must be non-negative")
-        if ring_factory is None:
-            ring_factory = _default_uring_ring_factory
         super().__init__()
-        if ring_factory is _default_uring_ring_factory:
-            self._ring = ring_factory(entries, flags, cq_entries)
+        if ring_factory is None or ring_factory is _default_uring_ring_factory:
+            self._ring = _default_uring_ring_factory(
+                entries,
+                flags,
+                cq_entries,
+                self._deliver_uring_completion,
+            )
         else:
             self._ring = ring_factory(entries, flags)
+            self._ring.callback = self._deliver_uring_completion
         try:
             self._capabilities = uring_api.probe(entries=entries, flags=flags)
         except (OSError, RuntimeError, NotImplementedError):
@@ -2780,7 +2794,6 @@ class UringProactor(ProactorBase):
         # threaded async wait only: workers own CQ; EventWakeupManager mirrors
         # ThreadedSelectorProactor (no ring.wait on an executor thread).
         self._completed_wait: EventWakeupManager | None = None if self._inline_completions else EventWakeupManager()
-        self._ring.callback = self._deliver_uring_completion
         self._ring.nowait_error_handler = self._on_nowait_error
         # one sync wait. async still splits: inline reaps on an executor,
         # threaded parks on the event.
@@ -2801,8 +2814,9 @@ class UringProactor(ProactorBase):
             for thread in self._service_threads:
                 if thread.is_alive():
                     thread.join()
-            # drop proactor ↔ ring cycles (bound methods / hooks) before close
-            self._ring.callback = None
+            # callback is fixed on Ring. fakes still drop the hook.
+            if not isinstance(self._ring, uring_api.Ring):
+                self._ring.callback = None
             self._ring.nowait_error_handler = None
             self._ring.exception_handler = None
             self._ring.close()
@@ -3021,8 +3035,10 @@ class UringProactor(ProactorBase):
             except (OSError, RuntimeError, ValueError):
                 pass
         self.wake_wait()
-        # drop proactor ↔ ring cycles (bound methods / hooks) before close
-        self._ring.callback = None
+        # callback is fixed on Ring. the bound method is a cycle, and the
+        # ring's GC visit drops it. fakes still clear the hook.
+        if not isinstance(self._ring, uring_api.Ring):
+            self._ring.callback = None
         self._ring.nowait_error_handler = None
         self._ring.exception_handler = None
         # a lone nowait close is not waitable, so wait() never enters it.

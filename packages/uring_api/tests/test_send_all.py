@@ -269,8 +269,7 @@ def test_send_all_nowait_error_callback_mode():
     def on_complete(completion: uring_api.Completion) -> None:
         delivered.append(completion)
 
-    with uring_api.Ring() as ring:
-        ring.callback = on_complete
+    with uring_api.Ring(callback=on_complete) as ring:
         pending = ring.construct_send_all(1 << 24, b"x", 0, token)
         pending.skip_success = True
         ring.prepare(pending)
@@ -465,8 +464,7 @@ def test_abortive_nowait_close_arms_while_send_all_is_busy():
             seen["linger"] = so_linger(fd)
 
     try:
-        with uring_api.Ring(flags=0) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             send = ring.prepare_send_all(fd, b"hi")
             assert send.prepared is True
             assert ring.prepare_close_nowait(fd, abortive=True) is None
@@ -500,8 +498,7 @@ def test_nowait_send_all_failure_makes_queued_close_abortive():
             seen["close_res"] = completion.res
 
     try:
-        with uring_api.Ring(flags=0) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             ring.nowait_error_handler = on_error
             send = ring.construct_send_all(fd, b"hi")
             send.skip_all = True
@@ -537,8 +534,7 @@ def test_waitable_send_all_failure_leaves_queued_close_graceful():
             seen["close_res"] = completion.res
 
     try:
-        with uring_api.Ring(flags=0) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             send = ring.construct_send_all(fd, b"hi")
             close = ring.construct_close(fd)
             assert ring.prepare([send, close]) == 2
@@ -570,8 +566,7 @@ def test_skip_success_send_all_failure_leaves_queued_close_graceful():
             seen["close_res"] = completion.res
 
     try:
-        with uring_api.Ring(flags=0) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             send = ring.construct_send_all(fd, b"hi")
             send.skip_success = True
             assert send.skip_all is False
@@ -807,8 +802,7 @@ def test_abortive_pipeline_poisons_queued_ops_and_keeps_the_close():
             seen["close"] = completion.res
 
     try:
-        with uring_api.Ring(flags=0) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             ring.nowait_error_handler = on_error
             send_all = ring.construct_send_all(fd, b"hi")
             send_all.skip_all = True
@@ -915,8 +909,7 @@ def test_queued_send_all_on_abortive_fd_blocks_until_ebadf():
             seen["close"] = completion.res
 
     try:
-        with uring_api.Ring(flags=0) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             ring.nowait_error_handler = on_error
             first = ring.construct_send_all(fd, b"hi")
             first.skip_all = True
@@ -958,10 +951,9 @@ def test_send_all_on_idle_abortive_fd_is_poisoned_and_holds_the_slot():
             seen["close"] = completion.res
 
     try:
-        with uring_api.Ring(flags=0) as ring:
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             _fail_nowait_send_all(ring, fd)
             assert so_linger(fd) == (1, 0)
-            ring.callback = on_complete
             again = ring.prepare_send_all(fd, b"more")
             assert again.prepared is True
             close = ring.construct_close(fd)
@@ -1002,8 +994,7 @@ def test_abort_queue_cancels_the_send_all_and_leaves_the_close():
             seen["close"] = completion.res
 
     try:
-        with uring_api.Ring(flags=0) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             pending = ring.prepare_send_all(fd, b"x" * (256 * 1024))
             queued = ring.construct_send(fd, b"more")
             close = ring.construct_close(fd)
@@ -1132,9 +1123,8 @@ def test_idle_abortive_zero_copy_sends_are_submitted_poisoned():
             seen["close"] = completion.res
 
     try:
-        with uring_api.Ring(flags=0) as ring:
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             _fail_nowait_send_all(ring, fd)
-            ring.callback = on_complete
             send_zc = ring.prepare_send_zc(fd, view)
             sendmsg_zc = ring.prepare_sendmsg_zc(fd, msg_view)
             assert send_zc.prepared is True
@@ -1290,8 +1280,7 @@ def test_abortive_pipeline_poisons_queued_send_zc_without_a_notif():
             seen["zc"] = completion.res
 
     try:
-        with uring_api.Ring(flags=0) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             send_all = ring.construct_send_all(fd, b"hi")
             send_all.skip_all = True
             send_zc = ring.construct_send_zc(fd, view)
@@ -1329,8 +1318,7 @@ def test_send_all_success_leaves_queued_close_graceful():
             seen["close_res"] = completion.res
 
     try:
-        with uring_api.Ring(flags=0) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             send = ring.construct_send_all(fd, payload)
             close = ring.construct_close(fd)
             assert ring.prepare([send, close]) == 2
@@ -1362,8 +1350,7 @@ def test_send_all_success_keeps_explicit_abortive_close():
             seen["send_res"] = completion.res
 
     try:
-        with uring_api.Ring(flags=0) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(flags=0, callback=on_complete) as ring:
             send = ring.construct_send_all(fd, b"x")
             close = ring.construct_close(fd, abortive=True)
             assert ring.prepare([send, close]) == 2
@@ -1740,8 +1727,7 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
             except BaseException as exc:
                 worker_error.append(exc)
 
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
-            ring.callback = on_batch
+        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False, callback=on_batch) as ring:
             pending = ring.prepare_send_all(writer.fileno(), b"hello")
             assert ring.submit() >= 1
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
@@ -1794,8 +1780,7 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
             except BaseException as exc:
                 errors.append(exc)
 
-        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
-            ring.callback = on_batch
+        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=on_batch) as ring:
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
             assert second.prepared is False
@@ -1920,11 +1905,15 @@ def test_auto_submit_off_wait_callback_error_publishes_fd_queue_copy(ring_flags:
         reader.setblocking(False)
         writer.setblocking(False)
 
-        def on_complete(_completion: uring_api.Completion) -> None:
-            raise RuntimeError("callback failed")
+        calls = 0
 
-        with _ring_auto_submit_off(ring_flags) as ring:
-            ring.callback = on_complete
+        def on_complete(_completion: uring_api.Completion) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("callback failed")
+
+        with _ring_auto_submit_off(ring_flags, callback=on_complete) as ring:
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
             assert second.prepared is False
@@ -1935,18 +1924,20 @@ def test_auto_submit_off_wait_callback_error_publishes_fd_queue_copy(ring_flags:
             assert first.res == 5
             assert second.prepared is True
             assert ring.stats()["submit_main_sqes"] > published
-            ring.callback = None
-            assert _wait_handle(ring, second).res == 5
+            if second.result is None:
+                assert ring.wait(2.0) is None
+            assert second.res == 5
+            assert calls >= 2
             assert reader.recv(16) == b"helloworld"
     finally:
         reader.close()
         writer.close()
 
 
-def _ring_auto_submit_off(ring_flags: int | None) -> uring_api.Ring:
+def _ring_auto_submit_off(ring_flags: int | None, callback=None) -> uring_api.Ring:
     if ring_flags is None:
-        return uring_api.Ring(auto_submit=False)
-    return uring_api.Ring(flags=ring_flags, auto_submit=False)
+        return uring_api.Ring(auto_submit=False, callback=callback)
+    return uring_api.Ring(flags=ring_flags, auto_submit=False, callback=callback)
 
 
 @pytest.mark.parametrize(
@@ -2012,8 +2003,7 @@ def test_auto_submit_off_worker_publishes_fd_queue_copy(ring_flags: int | None):
             if second is not None and completion is second and completion.result is not None:
                 done.set()
 
-        with _ring_auto_submit_off(ring_flags) as ring:
-            ring.callback = on_complete
+        with _ring_auto_submit_off(ring_flags, callback=on_complete) as ring:
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
             parked["second"] = second
@@ -2066,8 +2056,7 @@ def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | No
             if completion.result is not None:
                 done.set()
 
-        with _ring_auto_submit_off(ring_flags) as ring:
-            ring.callback = on_complete
+        with _ring_auto_submit_off(ring_flags, callback=on_complete) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             worker = threading.Thread(target=ring.serve_completions)
@@ -2106,8 +2095,7 @@ def test_single_issuer_worker_next_leg_enter_fails():
             except BaseException as exc:
                 errors.append(exc)
 
-        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
-            ring.callback = lambda _completion: None
+        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=lambda _completion: None) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             worker = threading.Thread(target=run_worker, args=(ring,))
@@ -2151,8 +2139,7 @@ def test_worker_next_leg_flushes_when_sq_full():
         def on_complete(completion: uring_api.Completion) -> None:
             delivered.append(completion)
 
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False, callback=on_complete) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             for _ in range(ring.sq_entries):

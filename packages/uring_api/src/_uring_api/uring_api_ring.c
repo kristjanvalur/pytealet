@@ -114,6 +114,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
                                "skip_owner_break_wait",
                                "make_room",
                                "deliver_on_worker",
+                               "callback",
                                NULL};
     struct io_uring_params params;
     unsigned long entries_value = 8;
@@ -127,14 +128,22 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     int deliver_on_worker = 1;
     PyObject *flags_obj = NULL;
     PyObject *cq_entries_obj = NULL;
+    PyObject *callback_obj = NULL;
+    PyObject *new_callback = NULL;
+    PyObject *old_callback = NULL;
     int ret;
     int failed = 0;
 
     /* flags is an object so an omitted argument is distinct from flags=0.
      * omitted means IORING_SETUP_SQPOLL. an explicit integer is used as
      * given, including 0. the C API passes that integer positionally. */
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOpOppp", keywords, &entries_value, &flags_obj, &auto_submit,
-                                     &cq_entries_obj, &skip_owner_break_wait, &make_room, &deliver_on_worker)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOpOpppO", keywords, &entries_value, &flags_obj, &auto_submit,
+                                     &cq_entries_obj, &skip_owner_break_wait, &make_room, &deliver_on_worker,
+                                     &callback_obj)) {
+        return -1;
+    }
+    if (callback_obj != NULL && callback_obj != Py_None && !PyCallable_Check(callback_obj)) {
+        PyErr_SetString(PyExc_TypeError, "callback must be callable or None");
         return -1;
     }
     if (flags_obj == NULL) {
@@ -180,6 +189,9 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     if (delivery_check_not_running(self) < 0) {
         return -1;
     }
+    if (callback_obj != NULL && callback_obj != Py_None) {
+        new_callback = Py_NewRef(callback_obj);
+    }
     marshal_fifo_clear(self);
 
     Py_BEGIN_CRITICAL_SECTION(self);
@@ -203,6 +215,9 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->sq_waitable = false;
         self->skip_owner_break_wait = skip_owner_break_wait != 0;
         self->deliver_on_worker = deliver_on_worker != 0;
+        old_callback = self->delivery_callback;
+        self->delivery_callback = new_callback;
+        new_callback = NULL;
         self->cqe_queue.items = NULL;
         self->cqe_queue.head = 0;
         self->cqe_queue.count = 0;
@@ -236,6 +251,8 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     }
     Py_END_CRITICAL_SECTION();
 
+    Py_XDECREF(old_callback);
+    Py_XDECREF(new_callback);
     return failed ? -1 : 0;
 }
 
@@ -442,30 +459,6 @@ static PyObject *UringApiRing_get_deliver_on_worker(UringApiRing *self, void *cl
     Py_RETURN_FALSE;
 }
 
-static int UringApiRing_set_deliver_on_worker(UringApiRing *self, PyObject *value, void *closure) {
-    int enabled;
-    int ret = 0;
-
-    (void)closure;
-    if (!value) {
-        PyErr_SetString(PyExc_TypeError, "cannot delete deliver_on_worker");
-        return -1;
-    }
-    enabled = PyObject_IsTrue(value);
-    if (enabled < 0) {
-        return -1;
-    }
-    Py_BEGIN_CRITICAL_SECTION(self);
-    if (delivery_is_running_locked(self)) {
-        PyErr_SetString(PyExc_RuntimeError, "cannot change deliver_on_worker while completion service is active");
-        ret = -1;
-    } else {
-        self->deliver_on_worker = enabled != 0;
-    }
-    Py_END_CRITICAL_SECTION();
-    return ret;
-}
-
 static PyObject *UringApiRing_get_callback(UringApiRing *self, void *closure) {
     PyObject *callback;
 
@@ -477,37 +470,6 @@ static PyObject *UringApiRing_get_callback(UringApiRing *self, void *closure) {
         Py_RETURN_NONE;
     }
     return callback;
-}
-
-int UringApiRing_set_callback(UringApiRing *self, PyObject *value, void *closure) {
-    PyObject *callback;
-    PyObject *old_callback = NULL;
-    int ret = 0;
-
-    (void)closure;
-    if (!value) {
-        PyErr_SetString(PyExc_TypeError, "cannot delete callback");
-        return -1;
-    }
-    if (value != Py_None && !PyCallable_Check(value)) {
-        PyErr_SetString(PyExc_TypeError, "callback must be callable or None");
-        return -1;
-    }
-
-    callback = value == Py_None ? NULL : Py_NewRef(value);
-    Py_BEGIN_CRITICAL_SECTION(self);
-    if (delivery_is_running_locked(self)) {
-        PyErr_SetString(PyExc_RuntimeError, "cannot change callback while completion service is active");
-        ret = -1;
-    } else {
-        old_callback = self->delivery_callback;
-        self->delivery_callback = callback;
-        callback = NULL;
-    }
-    Py_END_CRITICAL_SECTION();
-    Py_XDECREF(callback);
-    Py_XDECREF(old_callback);
-    return ret;
 }
 
 static PyObject *UringApiRing_get_exception_handler(UringApiRing *self, void *closure) {
@@ -1116,14 +1078,11 @@ static PyGetSetDef UringApiRing_getset[] = {
      "FIFO copy that completion starts, still flush. "
      "An enter the kernel rejects is OSError.",
      NULL},
-    {"deliver_on_worker", (getter)UringApiRing_get_deliver_on_worker,
-     (setter)UringApiRing_set_deliver_on_worker,
-     "When true (the default), a serve_completions worker calls the delivery "
-     "callback and wait() parks until break_wait. When false, or when no "
-     "callback is installed, the worker packages the completion and the "
-     "thread in wait() delivers it. Set at construction or before service "
-     "starts. Assigning it while completion service is active raises "
-     "RuntimeError.",
+    {"deliver_on_worker", (getter)UringApiRing_get_deliver_on_worker, NULL,
+     "Fixed at construction (default true). When true, a serve_completions "
+     "worker calls the delivery callback and wait() parks until break_wait. "
+     "When false, or when no callback is installed, the worker packages the "
+     "completion and the thread in wait() delivers it.",
      NULL},
     {"skip_owner_break_wait", (getter)UringApiRing_get_skip_owner_break_wait, NULL,
      "Fixed at construction (default true). When true, break_wait() from the thread that "
@@ -1132,7 +1091,10 @@ static PyGetSetDef UringApiRing_getset[] = {
      "and this thread must arm that wake before the other thread parks. The "
      "latch sticks if it arrives first. stop_serving still posts a NOP.",
      NULL},
-    {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},
+    {"callback", (getter)UringApiRing_get_callback, NULL,
+     "Fixed at construction (default None). None means wait() returns the "
+     "ready list. A callable is the delivery callback for the life of the ring.",
+     NULL},
     {"exception_handler", (getter)UringApiRing_get_exception_handler, (setter)UringApiRing_set_exception_handler, NULL,
      NULL},
     {"nowait_error_handler", (getter)UringApiRing_get_nowait_error_handler,

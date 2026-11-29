@@ -39,8 +39,7 @@ def test_recv_callback_releases_slice_while_completion_is_live():
             target.release()
             seen.append(completion.res)
 
-        with uring_api.Ring() as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(callback=on_complete) as ring:
             ring.prepare_recv(reader.fileno(), target, 0)
             writer.send(b"ab")
             assert ring.wait(1.0) is None
@@ -75,8 +74,7 @@ def test_send_zc_callback_keeps_the_buffer_until_notif():
                 view.release()
             released = True
 
-        with uring_api.Ring() as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(callback=on_complete) as ring:
             ring.prepare_send_zc(writer.fileno(), view, 0, 0)
             assert ring.wait(1.0) is None
             assert ring.wait(1.0) is None
@@ -757,8 +755,7 @@ def test_ring_shutdown_nowait_no_completion():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring() as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(callback=on_complete) as ring:
             assert ring.prepare_shutdown_nowait(writer.fileno(), socket.SHUT_WR) is None
             buf = bytearray(1)
             pending = ring.prepare_recv(reader.fileno(), buf, 0, object())
@@ -782,8 +779,7 @@ def test_ring_cancel_nowait_no_completion():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring() as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(callback=on_complete) as ring:
             pending = ring.prepare_recv(reader.fileno(), bytearray(4), 0, object())
             assert ring.prepare_cancel_nowait(pending) is None
             writer.send(b"xxxx")
@@ -925,8 +921,7 @@ def test_ring_close_nowait_no_completion():
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     fd = sock.detach()
     marker = object()
-    with uring_api.Ring() as ring:
-        ring.callback = on_complete
+    with uring_api.Ring(callback=on_complete) as ring:
         result = ring.prepare_close_nowait(fd)
         assert result is None
         reader, writer = socket.socketpair()

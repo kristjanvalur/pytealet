@@ -225,7 +225,13 @@ def _fake_multishot_recv_payload(data: bytes) -> memoryview:
 
 
 class _FakeUringRing:
-    def __init__(self, entries: int, flags: int, cq_entries: int | None = None) -> None:
+    def __init__(
+        self,
+        entries: int,
+        flags: int,
+        cq_entries: int | None = None,
+        callback: object = None,
+    ) -> None:
         self.entries = entries
         self.flags = flags
         self.fd = 99
@@ -234,7 +240,7 @@ class _FakeUringRing:
         self.cq_entries = cq_entries if cq_entries is not None else entries * 2
         self.closed = False
         self.running = False
-        self.callback = None
+        self.callback = callback
         self.exception_handler = None
         self.nowait_error_handler = None
         self.submit_count = 0

@@ -120,9 +120,8 @@ def test_c_api_callback_is_preferred_over_python_callback_when_available():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(callback=python_deliveries.append) as ring:
             client.set_c_callback(ring, c_deliveries)
-            ring.callback = python_deliveries.append
             thread = threading.Thread(target=client.serve_completions, args=(ring,))
             thread.start()
             try:

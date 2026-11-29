@@ -276,8 +276,7 @@ def test_stats_parked_waiter_submits_send_all_next_leg():
                 ring.break_wait()
                 ring.stop_serving()
 
-        with uring_api.Ring() as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(callback=on_complete) as ring:
             thread = threading.Thread(target=ring.serve_completions)
             thread.start()
             wait_until_running(ring)
@@ -338,8 +337,7 @@ def test_stats_next_leg_flushes_when_the_sq_is_full():
         def on_complete(completion: object) -> None:
             delivered.append(completion)
 
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False, callback=on_complete) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             for _ in range(ring.sq_entries):

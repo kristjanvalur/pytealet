@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before. While ``serve_completions`` workers are calling the callback
   (``deliver_on_worker``, the default), ``wait()`` publishes the queue and
   parks until ``break_wait``. It returns ``None`` and does not reap. A
-  zero timeout publishes and returns. Set ``deliver_on_worker`` false, or
+  zero timeout publishes and returns. Pass ``deliver_on_worker=False``, or
   serve with no callback, and the worker packages the completion while
   ``wait()`` delivers it: the callback runs on that thread, or ``wait()``
   returns the list.
@@ -43,8 +43,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``skip_success`` failure does not mark the fd. An idle fd does not park
   those operations.
 
+### Changed
+
+- ``Ring.callback`` and ``Ring.deliver_on_worker`` are constructor arguments.
+  They stay fixed for the life of the ring. ``callback=None`` (the default)
+  is pull mode: ``wait()`` returns the ready list. ``deliver_on_worker``
+  still defaults to true. Assigning or deleting either attribute raises
+  ``AttributeError``. A C caller that needs a Python callback, or
+  ``deliver_on_worker=False``, constructs the ring with a Python ``Ring()``
+  call. ``ring_set_c_callback()`` is unchanged.
+
 ### Removed
 
+- The C API ``ring_set_callback`` slot. The Python callback is
+  ``Ring(callback=...)``. The capsule ABI stays 1. Rebuild a C client that
+  cached ``offsetof``.
 - ``Ring.wait_idle()`` and the C API ``ring_wait_idle`` slot. ``wait()`` is
   the only application wait. While workers call the callback it publishes
   and parks until ``break_wait``, and returns ``None``. With no workers,

@@ -47,6 +47,9 @@ def test_ring_constructor_still_uses_tuple_keywords():
     """tp_init cannot use METH_FASTCALL; keyword construction must keep working."""
     require_uring()
 
+    def callback(_completion):
+        return None
+
     with uring_api.Ring(
         entries=8,
         flags=0,
@@ -54,9 +57,11 @@ def test_ring_constructor_still_uses_tuple_keywords():
         skip_owner_break_wait=False,
         make_room=False,
         deliver_on_worker=False,
+        callback=callback,
     ) as ring:
         assert ring.closed is False
         assert ring.skip_owner_break_wait is False
         assert ring.make_room is False
         assert ring.auto_submit is True
         assert ring.deliver_on_worker is False
+        assert ring.callback is callback

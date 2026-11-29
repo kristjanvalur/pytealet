@@ -20,7 +20,6 @@ PyObject *UringApiRing_submit(UringApiRing *self, PyObject *ignored);
 int UringApiRing_abort_queue_impl(UringApiRing *self, PyObject *completion, int *cancelled);
 PyObject *UringApiRing_enter(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_exit(UringApiRing *self, PyObject *args);
-int UringApiRing_set_callback(UringApiRing *self, PyObject *value, void *closure);
 int UringApiRing_set_exception_handler(UringApiRing *self, PyObject *value, void *closure);
 int UringApiRing_set_nowait_error_handler(UringApiRing *self, PyObject *value, void *closure);
 

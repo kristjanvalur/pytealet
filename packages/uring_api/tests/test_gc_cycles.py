@@ -147,7 +147,7 @@ def test_two_workers_recv_multishot_take_keeps_token_on_every_leg():
             if completion is handle:
                 got_terminal.set()
 
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(callback=callback) as ring:
             threads: list[threading.Thread] = []
             try:
                 try:
@@ -158,7 +158,6 @@ def test_two_workers_recv_multishot_take_keeps_token_on_every_leg():
                         pytest.skip(f"recv multishot buffers are not supported: errno {exc.errno}")
                     raise
                 handle_box.append(handle)
-                ring.callback = callback
                 threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
                 for thread in threads:
                     thread.start()
@@ -240,7 +239,7 @@ def test_replace_user_data_while_multishot_shells_are_copied():
                 hammer_error.append(exc)
                 got_terminal.set()
 
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(callback=callback) as ring:
             threads: list[threading.Thread] = []
             hammer_thread: threading.Thread | None = None
             try:
@@ -252,7 +251,6 @@ def test_replace_user_data_while_multishot_shells_are_copied():
                         pytest.skip(f"recv multishot buffers are not supported: errno {exc.errno}")
                     raise
                 handle_box.append(handle)
-                ring.callback = callback
                 threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
                 for thread in threads:
                     thread.start()
@@ -392,15 +390,13 @@ def test_ring_callback_cycles_are_collectable():
         pass
 
     def make_cycle():
-        ring = uring_api.Ring(entries=4)
-        marker = Marker()
-        marker_ref = weakref.ref(marker)
-
         def callback(_completion):
             marker
             ring.closed
 
-        ring.callback = callback
+        ring = uring_api.Ring(entries=4, callback=callback)
+        marker = Marker()
+        marker_ref = weakref.ref(marker)
         return marker_ref
 
     marker_ref = make_cycle()
@@ -524,17 +520,15 @@ def test_buf_group_callback_cycles_are_collectable():
         pass
 
     def make_cycle():
-        ring = uring_api.Ring(entries=4)
-        buf_group = ring.create_buf_group(16, 4)
-        marker = Marker()
-        marker_ref = weakref.ref(marker)
-
         def callback(_completion):
             marker
             buf_group.buffer_size
             ring.closed
 
-        ring.callback = callback
+        ring = uring_api.Ring(entries=4, callback=callback)
+        buf_group = ring.create_buf_group(16, 4)
+        marker = Marker()
+        marker_ref = weakref.ref(marker)
         return marker_ref
 
     marker_ref = make_cycle()
