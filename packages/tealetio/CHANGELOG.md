@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- ``UringProactor`` sync ``wait()`` calls ``ring.wait()`` in inline and
+  threaded mode. Threaded mode parks inside that call until
+  ``break_wait``. ``wait_async()`` still parks on the event wakeup.
 - ``run_until_complete`` / ``arun_until_complete`` call ``stop()`` when the
   target finishes and then call ``run_forever`` / ``arun_forever``. A
   target that is already done returns its result without entering the loop.

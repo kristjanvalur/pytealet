@@ -82,7 +82,7 @@ typedef struct UringApiRingStats {
     uint64_t cqe;
     uint64_t sq_full;
     uint64_t next_leg;
-    /* submit(), ring.wait() flush, and the submit() a host does before wait_idle. */
+    /* submit(), and the flush inside ring.wait() before a reap or a park. */
     uint64_t submit_main_events;
     uint64_t submit_main_sqes;
     /* serve_completions harvest flush, a non-owner break_wait NOP, and the
@@ -213,6 +213,8 @@ typedef struct UringApi_CAPI {
      * tail they are already on. A send-all next leg, or a copy off a
      * per-fd FIFO, is still published. An enter the kernel rejects is
      * OSError.
+     * With serve workers calling the callback, this parks until break_wait
+     * (timeout 0 publishes and returns None) and does not reap.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);
 
@@ -258,10 +260,6 @@ typedef struct UringApi_CAPI {
 
     /* Seed completion.sequence (first multishot leg). Same as Completion.sequence = n. */
     int (*completion_set_sequence)(PyObject *completion, unsigned long long value);
-    /* Park until break_wait/close. timeout < 0 blocks, 0 polls, > 0 is seconds.
-     * Stores 1 if signalled, 0 on timeout. Returns -1 when a Python signal
-     * handler raises; *signaled is unchanged then. */
-    int (*ring_wait_idle)(PyObject *ring, double timeout, int *signaled);
     /* Synthetic drain: kernel sees IORING_OP_SEND legs. Later prepare of
      * send/close/shutdown/send_all on the same fd parks on the conflict FIFO. */
     PyObject *(*ring_construct_send_all)(PyObject *ring, int fd, PyObject *data, unsigned int flags,

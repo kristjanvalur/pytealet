@@ -308,7 +308,7 @@ static int consume_cqe(UringApiRing *self, struct io_uring_cqe *cqe, UringApiSta
 
 /*
  * Wake entry point:
- * - open the host idle park for wait_idle() immediately
+ * - open the host idle park for wait() immediately
  * - best-effort internal NOP when a wait() reaper may be blocked on an empty CQ
  *
  * While completion service workers are active they own CQ reaping, so the NOP is
@@ -329,7 +329,7 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
     } else {
         skip_owner = self->skip_owner_break_wait;
         if (!force_nop) {
-            /* workers already reap; host only needs wait_idle */
+            /* workers already reap; the host parks inside wait() */
             want_nop = !delivery_is_running_locked(self);
         }
     }
@@ -412,54 +412,8 @@ PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *Py_UNUSED(ignore
     Py_RETURN_NONE;
 }
 
-/*
- * Park until break_wait / close, or timeout. Host-side only: not CQ reaping.
- * timeout: None = forever, float/int seconds (0 = poll). Returns True if signalled.
- */
-PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"timeout", NULL};
-    PyObject *timeout_obj = Py_None;
-    double timeout_sec;
-    const double *timeout_ptr;
-    int signaled;
-
-    if (!URING_API_PARSE_KEYWORDS("|O", keywords, &timeout_obj)) {
-        return NULL;
-    }
-    if (timeout_obj == Py_None) {
-        timeout_ptr = NULL;
-    } else {
-        if (PyLong_Check(timeout_obj)) {
-            long value = PyLong_AsLong(timeout_obj);
-            if (value == -1 && PyErr_Occurred()) {
-                return NULL;
-            }
-            timeout_sec = (double)value;
-        } else {
-            timeout_sec = PyFloat_AsDouble(timeout_obj);
-            if (PyErr_Occurred()) {
-                return NULL;
-            }
-        }
-        if (timeout_sec < 0.0) {
-            PyErr_SetString(PyExc_ValueError, "timeout must be non-negative or None");
-            return NULL;
-        }
-        timeout_ptr = &timeout_sec;
-    }
-
-    signaled = UringApiIdlePark_wait(&self->idle, timeout_ptr);
-    if (signaled < 0) {
-        return NULL;
-    }
-    if (signaled) {
-        Py_RETURN_TRUE;
-    }
-    Py_RETURN_FALSE;
-}
-
-/* Host spans the submit-then-park in its blocking wait. True increments,
- * False decrements. wait_idle nests its own count around the acquire. */
+/* Host spans a park outside the ring. True increments, False decrements.
+ * wait() nests the same count while it parks and workers call the callback. */
 PyObject *UringApiRing_note_driver_waiting(UringApiRing *self, PyObject *arg) {
     int delta;
 
@@ -1860,12 +1814,152 @@ int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallb
     return ret;
 }
 
+/* 1 and the error is cleared when wait() lost the race with a service
+ * that invokes the callback on a worker. 0 leaves the error as it was. */
+static int take_service_active_error(void) {
+    PyObject *type = NULL;
+    PyObject *value = NULL;
+    PyObject *tb = NULL;
+    PyObject *text = NULL;
+    int match = 0;
+
+    if (!PyErr_ExceptionMatches(PyExc_RuntimeError)) {
+        return 0;
+    }
+    PyErr_Fetch(&type, &value, &tb);
+    if (value) {
+        text = PyObject_Str(value);
+        if (text && PyUnicode_CompareWithASCIIString(text, "completion service is active") == 0) {
+            match = 1;
+        }
+    }
+    Py_XDECREF(text);
+    if (!match) {
+        PyErr_Restore(type, value, tb);
+        return 0;
+    }
+    Py_DECREF(type);
+    Py_XDECREF(value);
+    Py_XDECREF(tb);
+    return 1;
+}
+
+enum {
+    WAIT_ROUTE_REAP = 0,
+    WAIT_ROUTE_PARK = 1,
+};
+
+/* REAP when this thread should enter the kernel. PARK when workers are
+ * calling the callback and this wait only blocks until break_wait. */
+static int wait_route(UringApiRing *self) {
+    int service;
+
+    Py_BEGIN_CRITICAL_SECTION(self);
+    service = self->receive_state == URING_API_RECEIVE_DELIVERING;
+    Py_END_CRITICAL_SECTION();
+    if (service) {
+        return WAIT_ROUTE_PARK;
+    }
+    return WAIT_ROUTE_REAP;
+}
+
+/* Publish the whole queue. This is the host turn while workers own the
+ * CQ: a plain ring's before-reap flush would leave a nowait-only queue
+ * unpublished, and the host will not enter again until the next wait.
+ * auto_submit off leaves the queue for submit(). */
+static int wait_flush_host_turn(UringApiRing *self) {
+    unsigned char saved_kind;
+    int ret = 0;
+
+    if (!ring_policy_before_reap(self)) {
+        return 0;
+    }
+    Py_BEGIN_CRITICAL_SECTION(self);
+    saved_kind = ring_submit_kind_push(self, URING_API_SUBMIT_MAIN);
+    if (ring_check_open(self) < 0) {
+        ret = -1;
+    } else if (ring_flush_pending(self, NULL) < 0) {
+        ret = -1;
+    }
+    ring_submit_kind_pop(self, saved_kind);
+    Py_END_CRITICAL_SECTION();
+    return ret;
+}
+
+/* Workers are calling the callback. Publish, then park on the idle gate.
+ * A zero timeout publishes and returns. It does not park and does not
+ * latch driver_blocks. Returns None: delivery already ran on a worker. */
+static PyObject *wait_while_workers_deliver(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
+    double seconds;
+    const double *timeout_ptr;
+    int signaled;
+    int marked = 0;
+
+    if (timeout_kind != URING_API_WAIT_PEEK) {
+        if (UringApiIdlePark_waiting_add(&self->idle, 1) < 0) {
+            assert(0);
+        }
+        UringApiIdlePark_latch_blocks(&self->idle);
+        marked = 1;
+    }
+    if (wait_flush_host_turn(self) < 0) {
+        if (marked && UringApiIdlePark_waiting_add(&self->idle, -1) < 0) {
+            assert(0);
+        }
+        return NULL;
+    }
+    if (timeout_kind == URING_API_WAIT_PEEK) {
+        Py_RETURN_NONE;
+    }
+    if (timeout_kind == URING_API_WAIT_BLOCKING) {
+        timeout_ptr = NULL;
+    } else {
+        seconds = (double)timeout->tv_sec + (double)timeout->tv_nsec / 1000000000.0;
+        timeout_ptr = &seconds;
+    }
+    signaled = UringApiIdlePark_wait(&self->idle, timeout_ptr);
+    if (UringApiIdlePark_waiting_add(&self->idle, -1) < 0) {
+        assert(0);
+    }
+    if (signaled < 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+/*
+ * One wait for every mode. No workers: reap and deliver here. Workers
+ * calling the callback: publish and park until break_wait. The two reap
+ * loops stay separate. The caller does not pick between them.
+ */
+PyObject *UringApiRing_wait_for(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
+    int route;
+    PyObject *ready;
+
+    if (ring_check_open(self) < 0) {
+        return NULL;
+    }
+    route = wait_route(self);
+    if (route == WAIT_ROUTE_PARK) {
+        return wait_while_workers_deliver(self, timeout_kind, timeout);
+    }
+
+    ready = UringApiRing_wait_impl(self, timeout_kind, timeout);
+    if (!ready && take_service_active_error()) {
+        route = wait_route(self);
+        if (route == WAIT_ROUTE_PARK) {
+            return wait_while_workers_deliver(self, timeout_kind, timeout);
+        }
+        ready = UringApiRing_wait_impl(self, timeout_kind, timeout);
+    }
+    return UringApiRing_wait_finish_with_optional_delivery(self, ready);
+}
+
 PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS) {
     static char *keywords[] = {"timeout", NULL};
     struct __kernel_timespec timeout;
     PyObject *timeout_obj = Py_None;
     int timeout_kind;
-    PyObject *ready;
 
     if (!URING_API_PARSE_KEYWORDS("|O", keywords, &timeout_obj)) {
         return NULL;
@@ -1874,9 +1968,7 @@ PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS) {
     if (timeout_kind < 0) {
         return NULL;
     }
-
-    ready = UringApiRing_wait_impl(self, timeout_kind, &timeout);
-    return UringApiRing_wait_finish_with_optional_delivery(self, ready);
+    return UringApiRing_wait_for(self, timeout_kind, &timeout);
 }
 
 static int cq_is_ready(UringApiRing *self) { return io_uring_cq_ready(&self->ring) != 0; }

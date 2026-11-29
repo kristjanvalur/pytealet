@@ -297,7 +297,7 @@ def test_stats_parked_waiter_submits_send_all_next_leg():
 
                 drainer = threading.Thread(target=drain)
                 drainer.start()
-                assert ring.wait_idle(2.0) is True
+                assert ring.wait(2.0) is None
                 drainer.join(1.0)
             finally:
                 ring.note_driver_waiting(False)

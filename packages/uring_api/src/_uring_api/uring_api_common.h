@@ -283,7 +283,7 @@ typedef struct UringApiSubmissionPolicy {
 } UringApiSubmissionPolicy;
 
 /* ring_flush_pending bucket. 0 is the owning thread so a zeroed ring needs
- * no init: submit(), the wait() flush, and the submit before wait_idle.
+ * no init: submit(), and the flush inside wait().
  * Nested flushes keep the pushed bucket. A full-SQ make-room flush pushes
  * SQ_FULL so it is not counted as that deliberate enter. poll() never submits. */
 enum {

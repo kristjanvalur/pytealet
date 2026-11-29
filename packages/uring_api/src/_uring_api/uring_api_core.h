@@ -174,8 +174,9 @@ int cqe_unique_waiter_active(UringApiRing *self);
  * the rule. WHEN_WAITER_HELD: the cared count must have moved and the
  * unique waiter role must already be held. On a plain ring that count is
  * waitable SQEs, so a direct nowait does not publish. Once the host has
- * blocked in its loop (wait_idle with a non-zero timeout, or
- * note_driver_waiting(True)), the host must also be inside that park.
+ * blocked in its loop (wait() with a non-zero timeout while workers
+ * call the callback, or note_driver_waiting(True)), the host must also
+ * be inside that park.
  * Before that first block the sleep flag is ignored. END_OF_TURN: the
  * same count moved. Under SQPOLL it includes a direct nowait. The waiter
  * and the host park are not checked. Does not enter by itself. */

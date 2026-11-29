@@ -604,12 +604,12 @@ blocks in `wait()` / `wait_async()`. Scheduler production code wakes through
 `IOWaiter` / `call_soon_threadsafe` → `proactor.wake_wait()` instead.
 
 `UringProactor.wake_wait()` always calls `ring.break_wait()`, which opens the
-host `wait_idle` park immediately. The ring submits an internal NOP only when
+park inside threaded `ring.wait()` immediately. The ring submits an internal NOP only when
 completion service is idle (inline `ring.wait()` on an empty CQ); with service
 workers the NOP is skipped. Threaded mode also signals an `EventWakeupManager`
 for async hosts.
 
-Threaded `wait()` parks on `ring.wait_idle()`; threaded `wait_async()` parks on
+Threaded `wait()` parks inside `ring.wait()`; threaded `wait_async()` parks on
 that `EventWakeupManager` only (workers already reap CQEs — call `bind_loop()`
 first). Inline mode (`completion_threads=0` / `SyncUringProactor`,
 `UringProactor.inline_completions`) uses `ring.wait()` for sync `wait()`,

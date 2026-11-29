@@ -12,14 +12,13 @@ enum {
 };
 
 /*
- * Opens wait_idle immediately. Submits a wake NOP unless completion service is
- * active (workers already reap the CQ). force_nop=1 always submits (stop_serving).
- * The owner skip returns before the park.
+ * Opens the park inside wait() immediately. Submits a wake NOP unless
+ * completion service is active (workers already reap the CQ). force_nop=1
+ * always submits (stop_serving). The owner skip returns before the park.
  * Returns 0 or -1 with exception set.
  */
 int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop);
 PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *ignored);
-PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS);
 PyObject *UringApiRing_note_driver_waiting(UringApiRing *self, PyObject *arg);
 PyObject *UringApiRing_get_driver_waiting(UringApiRing *self, void *closure);
 PyObject *UringApiRing_get_driver_blocks(UringApiRing *self, void *closure);
@@ -27,6 +26,9 @@ int UringApiRing_stop_delivery(UringApiRing *self);
 PyObject *UringApiRing_stop_serving(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_reset_serving(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
+/* Mode-independent wait. Reaps when no workers run. Parks until break_wait
+ * when workers are calling the callback. */
+PyObject *UringApiRing_wait_for(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
 void cqe_fifo_clear(UringApiCqeFifo *fifo);
 /* Drain returns None when this wait snapshotted a callback (already delivered
  * or empty); consume that, flush, and return None. A list is pull-mode. */

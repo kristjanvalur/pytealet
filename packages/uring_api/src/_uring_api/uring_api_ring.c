@@ -663,9 +663,9 @@ static PyMethodDef UringApiRing_methods[] = {
      "is how many SQEs liburing had not yet copied (sqe_tail minus its\n"
      "userspace head). A copy of nothing adds nothing, and the count is not\n"
      "how many the kernel thread has still not issued.\n"
-     "main is the owning thread: submit(), the\n"
-     "flush ring.wait() does before harvest (and after its callback), and the\n"
-     "submit() a host does before wait_idle. wait_idle itself does not enter.\n"
+     "main is the owning thread: submit(), and the flush ring.wait() does\n"
+     "before harvest, after its callback, and before it parks while workers\n"
+     "call the callback. An empty queue does not enter.\n"
      "poll() does not submit. worker is the serve_completions harvest flush,\n"
      "and one enter after a serve_completions callback when that thread\n"
      "prepared a waitable SQE and the unique waiter is already held. A handler\n"
@@ -705,8 +705,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "once when it prepared a waitable SQE and the unique waiter is already "
      "held. The whole queue is entered, so a non-waitable already queued rides "
      "along. A handler that prepared only non-waitables does not submit. Once "
-     "the host has blocked in wait_idle with a timeout other "
-     "than zero, or opened a note_driver_waiting span, the host must also be "
+     "the host has blocked in wait() with a timeout other "
+     "than zero while workers call the callback, or opened a note_driver_waiting span, the host must also be "
      "inside that span. Before that first block the sleep flag is ignored. A "
      "callback that queued nothing does not submit. After the latch, a callback "
      "that runs while the host is outside that wait does not submit either: the "
@@ -958,27 +958,19 @@ static PyMethodDef UringApiRing_methods[] = {
     {"prepare_socket", _PyCFunction_CAST(UringApiRing_prepare_socket), URING_API_METH_KEYWORDS,
      "Construct and prepare a socket creation (convenience for construct_socket + prepare)."},
     {"break_wait", (PyCFunction)UringApiRing_break_wait, METH_NOARGS,
-     "Open the wait_idle park immediately. When completion service is idle, latch a sync "
+     "Open the park inside wait() immediately. When completion service is idle, latch a sync "
      "ring.wait()/poll() wake and post a NOP only if that wait is already inside io_uring_enter "
      "(no Completion object; tagged wake user_data). Skipped while serve workers own reaping. "
      "With skip_owner_break_wait (default, fixed at construction), a call from the thread that "
      "created the ring does nothing: that thread looks at queued work before it parks. "
      "Ring(skip_owner_break_wait=False) keeps the latch, including a call that arrives before "
-     "another thread parks in wait() or wait_idle(). stop_serving still posts a NOP "
+     "another thread parks in wait(). stop_serving still posts a NOP "
      "to kick the unique waiter. NOP failure still succeeds after signalling."},
-    {"wait_idle", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS,
-     "Host-side park until break_wait/close or timeout. Returns True if signalled, False on timeout. "
-     "SIGINT during a blocking park raises KeyboardInterrupt. Any other interrupt "
-     "returns False and leaves the gate closed. "
-     "At most one concurrent waiter; many break_wait callers may signal the same park. "
-     "Marks the host as inside its blocking wait for the duration of the acquire. "
-     "A timeout of None or greater than zero latches driver_blocks. A zero timeout "
-     "is a poll and does not."},
     {"note_driver_waiting", (PyCFunction)UringApiRing_note_driver_waiting, METH_O,
-     "True or False. The host calls True before the submit that precedes a blocking "
-     "wait_idle, and False after that wait returns. Nested with the mark wait_idle "
-     "itself takes around the acquire. True also latches driver_blocks. Once that "
-     "latch is set, a callback submits only while this span or wait_idle is held, "
+     "True or False. A host that parks outside the ring calls True before that park "
+     "and False after it returns. wait() nests the same count while it parks and "
+     "workers call the callback. True also latches driver_blocks. Once that "
+     "latch is set, a callback submits only while this span or that wait() is held, "
      "because the host will submit again on the next blocking wait. Before the "
      "latch, the sleep flag is ignored. False without a matching True raises "
      "ValueError. False does not clear the latch."},
@@ -1006,7 +998,10 @@ static PyMethodDef UringApiRing_methods[] = {
      "a tail it is already on. wait() does not flush merely because the "
      "queue is full. A timed "
      "wait keeps its original deadline and parks again with the time still "
-     "left. A peek still returns."},
+     "left. A peek still returns. The same call covers a running completion "
+     "service. While workers are calling the callback, wait() publishes the "
+     "queue and parks until break_wait or the timeout. It does not reap, and "
+     "it returns None. A zero timeout publishes and returns."},
     {"__enter__", (PyCFunction)UringApiRing_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)UringApiRing_exit, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}};
@@ -1019,10 +1014,10 @@ static PyGetSetDef UringApiRing_getset[] = {
     {"closed", (getter)UringApiRing_get_closed, NULL, NULL, NULL},
     {"running", (getter)UringApiRing_get_running, NULL, NULL, NULL},
     {"driver_waiting", (getter)UringApiRing_get_driver_waiting, NULL,
-     "True while the host is inside wait_idle or a note_driver_waiting span.", NULL},
+     "True while wait() is parked and workers are calling the callback, or during a note_driver_waiting span.", NULL},
     {"driver_blocks", (getter)UringApiRing_get_driver_blocks, NULL,
-     "True after the host has blocked in wait_idle with a timeout other than zero, "
-     "or has called note_driver_waiting(True). Stays true. A zero timeout does not set it.",
+     "True after wait() has blocked with a timeout other than zero while workers "
+     "call the callback, or after note_driver_waiting(True). Stays true. A zero timeout does not set it.",
      NULL},
     {"auto_submit", (getter)UringApiRing_get_auto_submit, NULL,
      "Fixed at construction (default true). Independent of make_room. When "
@@ -1045,7 +1040,7 @@ static PyGetSetDef UringApiRing_getset[] = {
      "Fixed at construction (default true). When true, break_wait() from the thread that "
      "created the ring does nothing. That thread looks at queued work before it parks, so a "
      "wake from itself only adds an empty wait. Pass false when another thread will wait() "
-     "or wait_idle() and this thread must arm that wake before the other thread parks. The "
+     "and this thread must arm that wake before the other thread parks. The "
      "latch sticks if it arrives first. stop_serving still posts a NOP.",
      NULL},
     {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},

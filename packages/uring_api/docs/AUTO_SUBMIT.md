@@ -87,7 +87,7 @@ can submit at that moment:
 
 Every thread tries to publish those, even if `auto_submit` is off. The
 application is not in a call that can `submit()` when the SQE appears.
-Leaving it unpublished stalls a driver inside `wait_idle`: the driver
+Leaving it unpublished stalls a driver parked in `wait()`: the driver
 will not `submit()` again until some completion wakes it, and the
 completion is the one that was never published. An enter the kernel
 rejects is `OSError` and stops that worker. A next leg that cannot be
@@ -172,7 +172,7 @@ prepare is already on the tail. Otherwise the driving thread calls
 The classes are the same. Who is awake is not.
 
 Every thread tries the housekeeping publish. The host may already be
-inside `wait_idle`. The serve waiter also publishes a copy it places
+inside `wait()`. The serve waiter also publishes a copy it places
 before it blocks in the kernel, so a slot that frees between
 completions does not leave the SQE in userspace.
 

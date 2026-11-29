@@ -244,7 +244,6 @@ static const UringApi_CAPI uring_api_capi_table = {
     UringApiCapi_RingAutoSubmit,
     UringApiCapi_RingPendingCount,
     UringApiCapi_CompletionSetSequence,
-    UringApiCapi_RingWaitIdle,
     UringApiCapi_RingConstructSendAll,
     UringApiCapi_CompletionTakeUserData,
     UringApiCapi_CompletionSkipAll,

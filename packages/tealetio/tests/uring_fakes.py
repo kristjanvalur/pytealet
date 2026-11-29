@@ -475,23 +475,6 @@ class _FakeUringRing:
     def driver_blocks(self) -> bool:
         return self._driver_blocks
 
-    def wait_idle(self, timeout: float | None = None) -> bool:
-        """Park until ``break_wait`` (matches ``uring_api.Ring.wait_idle``)."""
-
-        if self.closed:
-            raise RuntimeError("ring is closed")
-        if timeout != 0:
-            self._driver_blocks = True
-        if timeout == 0:
-            if self._idle_event.is_set():
-                self._idle_event.clear()
-                return True
-            return False
-        woke = self._idle_event.wait(timeout=timeout)
-        if woke:
-            self._idle_event.clear()
-        return woke
-
     def submit(self) -> int:
         """Flush prepared SQEs (no-op for fakes that arm work at prepare_*)."""
 
@@ -1445,10 +1428,27 @@ class _FakeUringRing:
 
         With a callback: deliver each CQE and return None (empty skips
         the callback). Without: return a list (possibly empty).
+
+        While ``serve_completions`` is running and a callback is set, this
+        does not take CQEs. It publishes and parks until ``break_wait``,
+        the same as a real ring whose workers call the callback.
         """
 
         if self.closed:
             raise RuntimeError("ring is closed")
+        if self.running and self.callback is not None:
+            self.submit_count += 1
+            if timeout == 0:
+                return None
+            self._driver_blocks = True
+            self._driver_waiting_depth += 1
+            try:
+                woke = self._idle_event.wait(timeout=timeout)
+            finally:
+                self._driver_waiting_depth -= 1
+            if woke:
+                self._idle_event.clear()
+            return None
         batch: list[SimpleNamespace]
         completion = self._pop_completion()
         if completion is not None:
