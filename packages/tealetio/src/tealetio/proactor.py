@@ -2718,7 +2718,7 @@ class UringProactor(ProactorBase):
 
     Default mode starts Python completion service threads that call
     ``ring.serve_completions()`` and deliver via ``Ring.callback``. Sync
-    ``wait()`` is ``ring.wait()`` in every mode. With workers calling the
+    ``wait()`` calls ``ring.wait()``. With workers calling the
     callback, that call publishes the queue and parks until
     ``wake_wait()`` → ``ring.break_wait()``. Async ``wait_async()`` parks
     on an ``EventWakeupManager`` (same shape as ``ThreadedSelectorProactor``)
@@ -2726,7 +2726,7 @@ class UringProactor(ProactorBase):
     the ring.
 
     With ``completion_threads=0`` (see also ``SyncUringProactor``), there are no
-    service threads: the same ``ring.wait()`` reaps and runs the completion
+    service threads: ``ring.wait()`` reaps and runs the completion
     processor on the calling thread. Async ``wait_async()`` runs that path in
     a thread-pool executor so the event-loop thread is not blocked while still
     reaping CQEs. ``wake_wait()`` still calls ``break_wait()`` (internal NOP)
@@ -2787,16 +2787,16 @@ class UringProactor(ProactorBase):
         # IORING_BUF_RING is 5.19; IORING_RECV_MULTISHOT is 6.0 and requires it.
         # Synthetic pools are only for kernels without buf rings — never for multishot.
         self._provided_buffers_supported = bool(self._capabilities.get("IORING_BUF_RING", False))
-        # both modes call ring.wait(). no workers: this thread reaps.
+        # no workers: this thread reaps inside ring.wait().
         # workers that call the callback: wait() publishes and parks until
         # wake_wait → break_wait.
         self._inline_completions = completion_threads == 0
-        # threaded async wait only: workers own CQ; EventWakeupManager mirrors
-        # ThreadedSelectorProactor (no ring.wait on an executor thread).
+        # workers own the CQ, so async wait parks on an event rather than
+        # calling ring.wait() on an executor thread.
         self._completed_wait: EventWakeupManager | None = None if self._inline_completions else EventWakeupManager()
         self._ring.nowait_error_handler = self._on_nowait_error
-        # one sync wait. async still splits: inline reaps on an executor,
-        # threaded parks on the event.
+        # sync wait is ring.wait(). async reaps on an executor when there
+        # are no workers, and parks on the event when there are.
         self.wait = self._wait_on_ring
         self.wait_async = self._wait_async_inline if self._inline_completions else self._wait_async_workers
         self._service_threads = [

@@ -924,8 +924,8 @@ enough. The idle park does not wait on the NOP path.
 The NOP is not a broadcast to worker threads. Serve workers that drain a wake CQE
 treat it as an empty/internal batch and continue.
 
-Serving workers use the same receive side as `wait()`. Call `wait()` in
-every mode. `callback` and `deliver_on_worker` are constructor arguments
+Serving workers use the same receive side as `wait()`. `callback` and
+`deliver_on_worker` are constructor arguments
 and stay fixed for the life of the ring. Assigning either raises
 `AttributeError`. While workers are invoking the callback (`deliver_on_worker`
 is true, the default, and a callback was passed), `wait()` publishes the queue

@@ -331,8 +331,8 @@ pointer), not a second stored `user_data`.
   `no_deliver_multi`. A direct close, shutdown, or poll_remove does not. One
   copied out of a park does, so with ``auto_submit`` on the wait that
   releases the tail submits it.
-  tealetio sync ``wait`` is ``ring.wait`` in both modes. The worker-callback
-  path publishes inside that wait. Threaded async still calls ``ring.submit()``
+  tealetio sync ``wait`` calls ``ring.wait``. The worker-callback
+  path publishes inside that wait. Threaded async calls ``ring.submit()``
   before its event park, because that path does not enter ``ring.wait``.
   SQPOLL `get_sqe_try` may hold the
   ring CS while waiting for a slot (GIL released); intended for
@@ -541,7 +541,7 @@ get_sqe_try/re-validate protocol across prepare).
   `Ring(skip_owner_break_wait=False)` keeps the sticky wake for a waiter on
   another thread (inline `wait_async`). The latch must stick before that
   thread parks. There is no setter.
-- `wait()` is the only host wait. With no workers it reaps. `callback` and
+- With no workers, `wait()` reaps. `callback` and
   `deliver_on_worker` are fixed at construction (defaults `None` and true).
   There is no setter and no `ring_set_callback` slot. `ring_set_c_callback()`
   still installs the C function pointer and must not be called while workers

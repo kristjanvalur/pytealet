@@ -2276,10 +2276,9 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
 }
 
 /*
- * One wait for every mode. No workers: reap and deliver here. Workers
- * calling the callback: publish and park until break_wait. Workers that
- * only package: deliver the fifo on this thread. The two reap loops stay
- * separate. The caller does not pick between them.
+ * No workers: reap and deliver here. Workers calling the callback:
+ * publish and park until break_wait. Workers that only package: deliver
+ * the fifo on this thread. The reap loop and the serve loop stay separate.
  */
 PyObject *UringApiRing_wait_for(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     int route;
