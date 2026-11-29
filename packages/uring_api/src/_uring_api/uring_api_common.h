@@ -368,6 +368,25 @@ struct UringApiRing {
      * when another thread waits: the owner's break_wait must stick even
      * if it arrives before that wait parks. */
     bool skip_owner_break_wait;
+    /* default true. settable until serve_completions is running.
+     * when false, or when no callback is installed, a serve worker
+     * packages the completion and queues it for the thread in wait().
+     * the worker does not call the callback. */
+    bool deliver_on_worker;
+    /* packaged completions for wait(). under cqe_mu. a Python list
+     * would need that lock on every append, and the owner could not
+     * walk it on a free-threaded build while a worker resizes it.
+     * the owner builds its list after detaching this fifo. */
+    PyObject **marshal_items;
+    size_t marshal_head;
+    size_t marshal_count;
+    size_t marshal_cap;
+    int marshal_waiting;
+    int marshal_wake;
+    /* delivery_active_workers as published for the marshal waiter.
+     * written under the ring critical section, read with acquire
+     * while cqe_mu is held, so a waiter cannot miss the last exit. */
+    _Atomic unsigned marshal_workers;
     /* waitable Completions with an in-flight prepare ref (not construct-only;
      * ordinary nowait is excluded, nowait send_all is counted until terminal).
      * ++ at that INCREF, -- when the ref is dropped. */

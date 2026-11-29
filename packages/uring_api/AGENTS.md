@@ -542,10 +542,14 @@ get_sqe_try/re-validate protocol across prepare).
   another thread (inline `wait_async`). The latch must stick before that
   thread parks. There is no setter.
 - `wait()` is the only host wait. With no workers it reaps. While
-  `serve_completions()` workers are invoking the callback, `wait()`
+  `serve_completions()` workers are invoking the callback
+  (`deliver_on_worker` and a callback are both set; the default), `wait()`
   publishes the queue and parks until `break_wait`. It returns `None` and
   does not reap, so it does not increment `wait_calls`. A zero timeout
-  publishes and returns. The idle gate is private to that park and to
+  publishes and returns. When `deliver_on_worker` is false, or no callback
+  is installed, those workers package each completion and `wait()` delivers
+  it on the calling thread (callback there, or the returned list). That
+  wait does not reap either. The idle gate is private to that park and to
   `note_driver_waiting`. Join worker threads and call `stop_serving()` before `close()`.
 - Delivery callback exceptions invoke `exception_handler` when set; handler
   failures (or no handler) propagate from `serve_completions()` and stop only

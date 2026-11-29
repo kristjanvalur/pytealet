@@ -53,8 +53,10 @@ def test_ring_constructor_still_uses_tuple_keywords():
         auto_submit=True,
         skip_owner_break_wait=False,
         make_room=False,
+        deliver_on_worker=False,
     ) as ring:
         assert ring.closed is False
         assert ring.skip_owner_break_wait is False
         assert ring.make_room is False
         assert ring.auto_submit is True
+        assert ring.deliver_on_worker is False

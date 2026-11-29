@@ -27,7 +27,8 @@ PyObject *UringApiRing_stop_serving(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_reset_serving(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
 /* Mode-independent wait. Reaps when no workers run. Parks until break_wait
- * when workers are calling the callback. */
+ * when workers are calling the callback. Delivers a packaged fifo when
+ * they are not. */
 PyObject *UringApiRing_wait_for(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
 void cqe_fifo_clear(UringApiCqeFifo *fifo);
 /* Drain returns None when this wait snapshotted a callback (already delivered
@@ -36,6 +37,9 @@ PyObject *UringApiRing_wait_finish_with_optional_delivery(UringApiRing *self, Py
 PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *ignored);
 int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallback callback, void *user_data);
 PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS);
+/* Drop packaged completions queued for wait(). Safe on an empty fifo. */
+void marshal_fifo_clear(UringApiRing *self);
+int marshal_fifo_traverse(UringApiRing *self, visitproc visit, void *arg);
 /* Same park as wait() without harvest (no cqe_seen). 0 success (*ready is 1 if
  * the CQ has an entry, 0 on timeout/empty), -1 exception. */
 int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout, int *ready);

@@ -1483,12 +1483,37 @@ def test_ring_callback_property_validation_when_available():
         with pytest.raises(TypeError, match="cannot delete callback"):
             del ring.callback
 
-def test_ring_serve_completions_requires_callback_when_available():
+def test_ring_serve_without_callback_packages_for_wait_when_available():
+    """No callback: the worker packages, and wait() on this thread returns the list."""
+
     require_uring()
 
-    with uring_api.Ring() as ring:
-        with pytest.raises(RuntimeError, match="delivery callback is not set"):
-            ring.serve_completions()
+    reader, writer = socket.socketpair()
+    try:
+        reader.setblocking(False)
+        writer.setblocking(False)
+        with uring_api.Ring() as ring:
+            assert ring.deliver_on_worker is True
+            worker = threading.Thread(target=ring.serve_completions)
+            worker.start()
+            try:
+                wait_until_running(ring)
+                ring.prepare_recv(reader.fileno(), bytearray(4), 0, 404)
+                ring.submit()
+                writer.send(b"ping")
+                batch = ring.wait(1.0)
+                assert len(batch) == 1
+                assert batch[0].user_data == 404
+                assert batch[0].res == 4
+                assert ring.stats()["wait_calls"] == 0
+                assert ring.stats()["wait_back_cqes"] >= 1
+            finally:
+                ring.stop_serving()
+                worker.join(1.0)
+            assert not worker.is_alive()
+    finally:
+        reader.close()
+        writer.close()
 
 def test_ring_reset_serving_clears_stop_flag_when_available():
     require_uring()

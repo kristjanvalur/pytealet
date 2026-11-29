@@ -214,7 +214,9 @@ typedef struct UringApi_CAPI {
      * per-fd FIFO, is still published. An enter the kernel rejects is
      * OSError.
      * With serve workers calling the callback, this parks until break_wait
-     * (timeout 0 publishes and returns None) and does not reap.
+     * (timeout 0 publishes and returns None) and does not reap. With
+     * deliver_on_worker false, or with no callback, workers package and
+     * this wait delivers on the caller.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);
 

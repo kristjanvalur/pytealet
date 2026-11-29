@@ -925,9 +925,15 @@ The NOP is not a broadcast to worker threads. Serve workers that drain a wake CQ
 treat it as an empty/internal batch and continue.
 
 Serving workers use the same receive side as `wait()`. Call `wait()` in
-every mode. While workers are invoking the callback, `wait()` publishes
-the queue and parks until `break_wait`. It returns `None` and does not
-reap. A zero timeout publishes and returns. Each worker calls
+every mode. While workers are invoking the callback (`deliver_on_worker`
+is true, the default, and a callback is set), `wait()` publishes the queue
+and parks until `break_wait`. It returns `None` and does not reap. A zero
+timeout publishes and returns. Set `deliver_on_worker` false, or start the
+workers with no callback, and a worker packages each completion instead of
+calling it. `wait()` on another thread then delivers: it runs the callback,
+or returns the list when there is no callback. That `wait()` does not reap
+the kernel queue. The worker still fills a send-all next leg and publishes
+it before the waiting thread runs the callback. Each worker calls
 `serve_completions()`, then loops until `stop_serving()` asks the service to
 exit. One thread is the unique kernel waiter: it waits, consumes each ready CQE,
 and either packs it or pushes a copy onto a work FIFO so other threads never

@@ -24,7 +24,8 @@ static int publish_after_callback(UringApiRing *self, uint64_t prepared_at_entry
 static int deliver_staged_one(UringApiRing *self, const UringApiStagedCQE *staged,
                               UringApiCompletionCallback c_callback, void *c_callback_user_data, PyObject *py_callback);
 static int process_staged_cqe(UringApiRing *self, const UringApiStagedCQE *staged,
-                              UringApiCompletionCallback c_callback, void *c_callback_user_data, PyObject *py_callback);
+                              UringApiCompletionCallback c_callback, void *c_callback_user_data, PyObject *py_callback,
+                              int invoke_on_worker);
 static int delivery_invoke_one(UringApiRing *self, PyObject *completion, UringApiCompletionCallback c_callback,
                                void *c_callback_user_data, PyObject *py_callback);
 
@@ -352,6 +353,14 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
     UringApiIdlePark_signal(&self->idle);
 
     if (!want_nop) {
+        /* workers own the kernel queue. the idle signal above opens a
+         * wait() whose workers call the callback. the fifo latch opens a
+         * wait() that delivers packaged completions. either sticks if
+         * that wait has not parked yet. */
+        pthread_mutex_lock(&self->cqe_mu);
+        self->marshal_wake = 1;
+        pthread_cond_broadcast(&self->cqe_cv);
+        pthread_mutex_unlock(&self->cqe_mu);
         return 0;
     }
 
@@ -412,8 +421,8 @@ PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *Py_UNUSED(ignore
     Py_RETURN_NONE;
 }
 
-/* Host spans a park outside the ring. True increments, False decrements.
- * wait() nests the same count while it parks and workers call the callback. */
+/* Host spans a park that is not inside wait(). True increments,
+ * False decrements. wait() nests its own count while workers call the callback. */
 PyObject *UringApiRing_note_driver_waiting(UringApiRing *self, PyObject *arg) {
     int delta;
 
@@ -1472,16 +1481,140 @@ static int publish_after_callback(UringApiRing *self, uint64_t prepared_at_entry
     return ret;
 }
 
-/* One copied CQE: package, callback, then publish. The send_all
- * completion copies its FIFO inside package. */
-static int process_staged_cqe(UringApiRing *self, const UringApiStagedCQE *staged,
-                              UringApiCompletionCallback c_callback, void *c_callback_user_data,
-                              PyObject *py_callback) {
-    /* before deliver: package may fill a next leg and copy the FIFO.
-     * the callback runs after that. all of those are this thread. */
+/* Packaged completions for wait(). A Python list shared with the worker
+ * would need this same lock on every append, and the owner could not walk
+ * it on a free-threaded build while a worker resizes it. The owner builds
+ * the list it returns after detaching this fifo. */
+
+static int marshal_fifo_grow_locked(UringApiRing *self) {
+    size_t new_cap = self->marshal_cap ? self->marshal_cap * 2 : 4;
+    PyObject **items = PyMem_Malloc(new_cap * sizeof(*items));
+    size_t i;
+
+    if (!items) {
+        return -1;
+    }
+    for (i = 0; i < self->marshal_count; i++) {
+        items[i] = self->marshal_items[(self->marshal_head + i) % self->marshal_cap];
+    }
+    PyMem_Free(self->marshal_items);
+    self->marshal_items = items;
+    self->marshal_head = 0;
+    self->marshal_cap = new_cap;
+    return 0;
+}
+
+static int marshal_push(UringApiRing *self, PyObject *result) {
+    pthread_mutex_lock(&self->cqe_mu);
+    if (self->marshal_count == self->marshal_cap && marshal_fifo_grow_locked(self) < 0) {
+        pthread_mutex_unlock(&self->cqe_mu);
+        PyErr_NoMemory();
+        return -1;
+    }
+    self->marshal_items[(self->marshal_head + self->marshal_count) % self->marshal_cap] = result;
+    self->marshal_count++;
+    pthread_cond_broadcast(&self->cqe_cv);
+    pthread_mutex_unlock(&self->cqe_mu);
+    return 0;
+}
+
+void marshal_fifo_clear(UringApiRing *self) {
+    PyObject **items;
+    size_t head;
+    size_t count;
+    size_t cap;
+    size_t i;
+
+    pthread_mutex_lock(&self->cqe_mu);
+    items = self->marshal_items;
+    head = self->marshal_head;
+    count = self->marshal_count;
+    cap = self->marshal_cap;
+    self->marshal_items = NULL;
+    self->marshal_head = 0;
+    self->marshal_count = 0;
+    self->marshal_cap = 0;
+    self->marshal_wake = 0;
+    pthread_mutex_unlock(&self->cqe_mu);
+    if (!items) {
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        Py_DECREF(items[(head + i) % cap]);
+    }
+    PyMem_Free(items);
+}
+
+int marshal_fifo_traverse(UringApiRing *self, visitproc visit, void *arg) {
+    PyObject **copy;
+    size_t count;
+    size_t i;
+    int ret = 0;
+
+    pthread_mutex_lock(&self->cqe_mu);
+    count = self->marshal_count;
+    if (count == 0) {
+        pthread_mutex_unlock(&self->cqe_mu);
+        return 0;
+    }
+    copy = PyMem_Malloc(count * sizeof(*copy));
+    if (!copy) {
+        pthread_mutex_unlock(&self->cqe_mu);
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        copy[i] = self->marshal_items[(self->marshal_head + i) % self->marshal_cap];
+        Py_INCREF(copy[i]);
+    }
+    pthread_mutex_unlock(&self->cqe_mu);
+    for (i = 0; i < count; i++) {
+        if (ret == 0) {
+            ret = visit(copy[i], arg);
+        }
+        Py_DECREF(copy[i]);
+    }
+    PyMem_Free(copy);
+    return ret;
+}
+
+/* Package on this worker, queue the object for wait(), then publish SQEs
+ * this package filled. The callback, when there is one, runs on the waiter. */
+static int marshal_staged_one(UringApiRing *self, const UringApiStagedCQE *staged) {
+    PyObject *result = NULL;
     uint64_t prepared_at_entry = ring_thread_publish_sqes();
     uint64_t internal_at = ring_thread_housekeeping_sqes();
     int failed = 0;
+
+    if (package_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index, &result) <
+        0) {
+        failed = 1;
+    } else if (result && marshal_push(self, result) < 0) {
+        Py_DECREF(result);
+        failed = 1;
+    }
+    if (publish_after_callback(self, prepared_at_entry, internal_at) < 0) {
+        failed = 1;
+    }
+    return failed ? -1 : 0;
+}
+
+/* One copied CQE: package, callback, then publish. The send_all
+ * completion copies its FIFO inside package. invoke_on_worker is 0 when
+ * the object is queued for the thread in wait() instead. */
+static int process_staged_cqe(UringApiRing *self, const UringApiStagedCQE *staged,
+                              UringApiCompletionCallback c_callback, void *c_callback_user_data,
+                              PyObject *py_callback, int invoke_on_worker) {
+    uint64_t prepared_at_entry;
+    uint64_t internal_at;
+    int failed = 0;
+
+    if (!invoke_on_worker) {
+        return marshal_staged_one(self, staged);
+    }
+    /* before deliver: package may fill a next leg and copy the FIFO.
+     * the callback runs after that. all of those are this thread. */
+    prepared_at_entry = ring_thread_publish_sqes();
+    internal_at = ring_thread_housekeeping_sqes();
 
     if (deliver_staged_one(self, staged, c_callback, c_callback_user_data, py_callback) < 0) {
         failed = 1;
@@ -1577,7 +1710,8 @@ static unsigned delivery_worker_count(UringApiRing *self) {
 }
 
 static int finish_leftover_cqes(UringApiRing *self, UringApiCqeFifo *fifo, UringApiCompletionCallback c_callback,
-                                void *c_callback_user_data, PyObject *py_callback, int already_failed) {
+                                void *c_callback_user_data, PyObject *py_callback, int invoke_on_worker,
+                                int already_failed) {
     PyObject *exc_type = NULL;
     PyObject *exc_value = NULL;
     PyObject *exc_tb = NULL;
@@ -1588,7 +1722,7 @@ static int finish_leftover_cqes(UringApiRing *self, UringApiCqeFifo *fifo, Uring
         PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
     }
     while (cqe_fifo_pop(fifo, &item)) {
-        if (process_staged_cqe(self, &item, c_callback, c_callback_user_data, py_callback) < 0) {
+        if (process_staged_cqe(self, &item, c_callback, c_callback_user_data, py_callback, invoke_on_worker) < 0) {
             if (already_failed || first_fail) {
                 PyErr_WriteUnraisable(py_callback != NULL ? py_callback : (PyObject *)self);
             } else {
@@ -1610,7 +1744,8 @@ static int finish_leftover_cqes(UringApiRing *self, UringApiCqeFifo *fifo, Uring
 }
 
 static int waiter_consume_burst(UringApiRing *self, struct io_uring_cqe *first, UringApiCompletionCallback c_callback,
-                                void *c_callback_user_data, PyObject *py_callback, int *join_take) {
+                                void *c_callback_user_data, PyObject *py_callback, int invoke_on_worker,
+                                int *join_take) {
     unsigned n = delivery_worker_count(self);
     int first_cqe = 1;
     int pushed = 0;
@@ -1645,8 +1780,15 @@ static int waiter_consume_burst(UringApiRing *self, struct io_uring_cqe *first, 
             continue;
         }
         if (n <= 1) {
-            if (apply_ready_cqe(self, &staged, 1, c_callback, c_callback_user_data, py_callback, NULL, &callback_failed,
-                                &exc_type, &exc_value, &exc_tb) < 0) {
+            int handled;
+
+            if (!invoke_on_worker) {
+                handled = marshal_staged_one(self, &staged);
+            } else {
+                handled = apply_ready_cqe(self, &staged, 1, c_callback, c_callback_user_data, py_callback, NULL,
+                                          &callback_failed, &exc_type, &exc_value, &exc_tb);
+            }
+            if (handled < 0) {
                 ring_note_wait_burst(&self->stats.wait_back_events, &self->stats.wait_back_cqes, harvested);
                 Py_XDECREF(exc_type);
                 Py_XDECREF(exc_value);
@@ -1681,6 +1823,7 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
     PyObject *py_callback = NULL;
     bool failed = false;
     bool wait_failed = false;
+    int invoke_on_worker = 0;
 
     if (ring_check_open(self) < 0) {
         return NULL;
@@ -1690,15 +1833,18 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
     if (!self->initialized) {
         PyErr_SetString(PyExc_RuntimeError, "ring is closed");
         failed = true;
-    } else if (!self->delivery_callback && !self->c_delivery_callback) {
-        PyErr_SetString(PyExc_RuntimeError, "delivery callback is not set");
-        failed = true;
     } else if (self->receive_state != URING_API_RECEIVE_IDLE && self->receive_state != URING_API_RECEIVE_DELIVERING) {
         PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
         failed = true;
     } else {
+        /* no callback, or deliver_on_worker false: package here and let
+         * wait() deliver. the park loop stays this one. inline wait() has
+         * a timeout and a silent-CQE retry, and this loop has the claim. */
         self->receive_state = URING_API_RECEIVE_DELIVERING;
         self->delivery_active_workers++;
+        atomic_store_explicit(&self->marshal_workers, self->delivery_active_workers, memory_order_release);
+        invoke_on_worker =
+            self->deliver_on_worker && (self->delivery_callback != NULL || self->c_delivery_callback != NULL);
     }
     Py_END_CRITICAL_SECTION();
 
@@ -1706,7 +1852,9 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
         return NULL;
     }
 
-    (void)delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
+    if (invoke_on_worker) {
+        (void)delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
+    }
 
     while (!wait_failed) {
         UringApiStagedCQE item;
@@ -1720,7 +1868,7 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
             break;
         }
         if (claim == CQE_CLAIM_TAKE) {
-            if (process_staged_cqe(self, &item, c_callback, c_callback_user_data, py_callback) < 0) {
+            if (process_staged_cqe(self, &item, c_callback, c_callback_user_data, py_callback, invoke_on_worker) < 0) {
                 wait_failed = true;
                 break;
             }
@@ -1761,7 +1909,8 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
                 }
                 continue;
             }
-            if (waiter_consume_burst(self, cqe, c_callback, c_callback_user_data, py_callback, &join_take) < 0) {
+            if (waiter_consume_burst(self, cqe, c_callback, c_callback_user_data, py_callback, invoke_on_worker,
+                                     &join_take) < 0) {
                 wait_failed = true;
                 break;
             }
@@ -1786,13 +1935,21 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
         Py_BEGIN_ALLOW_THREADS;
         cqe_queue_take_all(self, &leftover);
         Py_END_ALLOW_THREADS;
-        if (finish_leftover_cqes(self, &leftover, c_callback, c_callback_user_data, py_callback, wait_failed) < 0) {
+        if (finish_leftover_cqes(self, &leftover, c_callback, c_callback_user_data, py_callback, invoke_on_worker,
+                                 wait_failed) < 0) {
             wait_failed = true;
         }
     }
 
     Py_XDECREF(py_callback);
     delivery_mark_exited(self);
+    /* after the worker count hits zero. a host blocked in wait() reads
+     * that count under cqe_mu and must not miss the wake. */
+    Py_BEGIN_ALLOW_THREADS;
+    pthread_mutex_lock(&self->cqe_mu);
+    pthread_cond_broadcast(&self->cqe_cv);
+    pthread_mutex_unlock(&self->cqe_mu);
+    Py_END_ALLOW_THREADS;
     if (wait_failed) {
         return NULL;
     }
@@ -1814,8 +1971,56 @@ int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallb
     return ret;
 }
 
+/* 1 if *deadline is due, 0 if time remains, -1 if the clock fails. */
+static int timespec_reached(const struct timespec *deadline) {
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return -1;
+    }
+    if (now.tv_sec > deadline->tv_sec || (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec)) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Caller holds cqe_mu. Detaches every packaged completion. 1 when there
+ * was one, 0 when the fifo was empty. */
+static int marshal_detach(UringApiRing *self, PyObject ***items, size_t *head, size_t *count, size_t *cap) {
+    if (self->marshal_count == 0) {
+        return 0;
+    }
+    *items = self->marshal_items;
+    *head = self->marshal_head;
+    *count = self->marshal_count;
+    *cap = self->marshal_cap;
+    self->marshal_items = NULL;
+    self->marshal_head = 0;
+    self->marshal_count = 0;
+    self->marshal_cap = 0;
+    return 1;
+}
+
+static PyObject *marshal_list_from_detached(PyObject **items, size_t head, size_t count, size_t cap) {
+    PyObject *list = PyList_New((Py_ssize_t)count);
+    size_t i;
+
+    if (!list) {
+        for (i = 0; i < count; i++) {
+            Py_DECREF(items[(head + i) % cap]);
+        }
+        PyMem_Free(items);
+        return NULL;
+    }
+    for (i = 0; i < count; i++) {
+        PyList_SET_ITEM(list, (Py_ssize_t)i, items[(head + i) % cap]);
+    }
+    PyMem_Free(items);
+    return list;
+}
+
 /* 1 and the error is cleared when wait() lost the race with a service
- * that invokes the callback on a worker. 0 leaves the error as it was. */
+ * that does not invoke on the worker. 0 leaves the error as it was. */
 static int take_service_active_error(void) {
     PyObject *type = NULL;
     PyObject *value = NULL;
@@ -1846,19 +2051,33 @@ static int take_service_active_error(void) {
 
 enum {
     WAIT_ROUTE_REAP = 0,
-    WAIT_ROUTE_PARK = 1,
+    WAIT_ROUTE_MARSHAL = 1,
+    WAIT_ROUTE_PARK = 2,
 };
 
-/* REAP when this thread should enter the kernel. PARK when workers are
- * calling the callback and this wait only blocks until break_wait. */
+/* REAP when this thread should enter the kernel. MARSHAL when workers
+ * have packaged completions for this wait. PARK when workers are calling
+ * the callback and this wait only blocks until break_wait. */
 static int wait_route(UringApiRing *self) {
     int service;
+    int invoke;
+    int pending;
 
     Py_BEGIN_CRITICAL_SECTION(self);
     service = self->receive_state == URING_API_RECEIVE_DELIVERING;
+    invoke = self->deliver_on_worker && (self->delivery_callback != NULL || self->c_delivery_callback != NULL);
     Py_END_CRITICAL_SECTION();
-    if (service) {
+    if (service && invoke) {
         return WAIT_ROUTE_PARK;
+    }
+    if (service) {
+        return WAIT_ROUTE_MARSHAL;
+    }
+    pthread_mutex_lock(&self->cqe_mu);
+    pending = self->marshal_count > 0;
+    pthread_mutex_unlock(&self->cqe_mu);
+    if (pending) {
+        return WAIT_ROUTE_MARSHAL;
     }
     return WAIT_ROUTE_REAP;
 }
@@ -1927,10 +2146,140 @@ static PyObject *wait_while_workers_deliver(UringApiRing *self, int timeout_kind
     Py_RETURN_NONE;
 }
 
+/* Workers already reaped. Block until they have packaged something, the
+ * service exits, break_wait latches, or the timeout passes. A callback
+ * runs on this thread. No callback returns the list. */
+static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
+    UringApiCompletionCallback c_callback = NULL;
+    void *c_callback_user_data = NULL;
+    PyObject *py_callback = NULL;
+    PyObject **detached = NULL;
+    PyObject *ready = NULL;
+    size_t head = 0;
+    size_t count = 0;
+    size_t cap = 0;
+    int deliver;
+    int clock_failed = 0;
+    struct timespec deadline;
+    int have_deadline = 0;
+    uint64_t prepared_at;
+    uint64_t internal_at;
+    Py_ssize_t index;
+    int callback_failed = 0;
+    PyObject *exc_type = NULL;
+    PyObject *exc_value = NULL;
+    PyObject *exc_tb = NULL;
+
+    deliver = delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
+    if (wait_flush_pending_sqes(self, URING_API_SUBMIT_MAIN) < 0) {
+        Py_XDECREF(py_callback);
+        return NULL;
+    }
+    if (timeout_kind == URING_API_WAIT_TIMEOUT && timeout != NULL) {
+        wait_deadline_from_timeout(&deadline, timeout);
+        have_deadline = 1;
+    }
+
+    pthread_mutex_lock(&self->cqe_mu);
+    if (self->marshal_waiting) {
+        pthread_mutex_unlock(&self->cqe_mu);
+        Py_XDECREF(py_callback);
+        PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
+        return NULL;
+    }
+    self->marshal_waiting = 1;
+    for (;;) {
+        if (marshal_detach(self, &detached, &head, &count, &cap)) {
+            if (timeout_kind != URING_API_WAIT_PEEK) {
+                self->marshal_wake = 0;
+            }
+            break;
+        }
+        if (timeout_kind != URING_API_WAIT_PEEK && self->marshal_wake) {
+            self->marshal_wake = 0;
+            break;
+        }
+        if (timeout_kind == URING_API_WAIT_PEEK) {
+            break;
+        }
+        if (atomic_load_explicit(&self->marshal_workers, memory_order_acquire) == 0) {
+            break;
+        }
+        if (have_deadline) {
+            int reached = timespec_reached(&deadline);
+
+            if (reached < 0) {
+                clock_failed = 1;
+                break;
+            }
+            if (reached) {
+                break;
+            }
+            Py_BEGIN_ALLOW_THREADS;
+            pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &deadline);
+            Py_END_ALLOW_THREADS;
+            continue;
+        }
+        Py_BEGIN_ALLOW_THREADS;
+        pthread_cond_wait(&self->cqe_cv, &self->cqe_mu);
+        Py_END_ALLOW_THREADS;
+    }
+    self->marshal_waiting = 0;
+    pthread_mutex_unlock(&self->cqe_mu);
+
+    if (clock_failed) {
+        Py_XDECREF(py_callback);
+        PyErr_SetFromErrno(PyExc_OSError);
+        return NULL;
+    }
+    if (detached) {
+        ready = marshal_list_from_detached(detached, head, count, cap);
+        if (!ready) {
+            Py_XDECREF(py_callback);
+            return NULL;
+        }
+    }
+    if (!ready) {
+        Py_XDECREF(py_callback);
+        return drain_empty_result(deliver);
+    }
+    if (!deliver) {
+        Py_XDECREF(py_callback);
+        return ready;
+    }
+
+    prepared_at = ring_thread_publish_sqes();
+    internal_at = ring_thread_housekeeping_sqes();
+    for (index = 0; index < PyList_GET_SIZE(ready); index++) {
+        PyObject *item = PyList_GET_ITEM(ready, index);
+
+        if (delivery_invoke_one(self, item, c_callback, c_callback_user_data, py_callback) < 0) {
+            if (!callback_failed) {
+                callback_failed = 1;
+                PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
+            } else {
+                PyErr_WriteUnraisable(item);
+            }
+        }
+    }
+    Py_DECREF(ready);
+    Py_XDECREF(py_callback);
+    if (callback_failed) {
+        PyErr_Restore(exc_type, exc_value, exc_tb);
+        (void)wait_flush_keeping_error(self, prepared_at, internal_at);
+        return NULL;
+    }
+    if (driver_flush_if_prepared(self, prepared_at, internal_at) < 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 /*
  * One wait for every mode. No workers: reap and deliver here. Workers
- * calling the callback: publish and park until break_wait. The two reap
- * loops stay separate. The caller does not pick between them.
+ * calling the callback: publish and park until break_wait. Workers that
+ * only package: deliver the fifo on this thread. The two reap loops stay
+ * separate. The caller does not pick between them.
  */
 PyObject *UringApiRing_wait_for(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     int route;
@@ -1943,12 +2292,18 @@ PyObject *UringApiRing_wait_for(UringApiRing *self, int timeout_kind, struct __k
     if (route == WAIT_ROUTE_PARK) {
         return wait_while_workers_deliver(self, timeout_kind, timeout);
     }
+    if (route == WAIT_ROUTE_MARSHAL) {
+        return wait_marshalled(self, timeout_kind, timeout);
+    }
 
     ready = UringApiRing_wait_impl(self, timeout_kind, timeout);
     if (!ready && take_service_active_error()) {
         route = wait_route(self);
         if (route == WAIT_ROUTE_PARK) {
             return wait_while_workers_deliver(self, timeout_kind, timeout);
+        }
+        if (route == WAIT_ROUTE_MARSHAL) {
+            return wait_marshalled(self, timeout_kind, timeout);
         }
         ready = UringApiRing_wait_impl(self, timeout_kind, timeout);
     }

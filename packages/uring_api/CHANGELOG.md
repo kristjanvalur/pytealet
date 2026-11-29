@@ -12,10 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - ``wait()`` is the host wait in every mode. With no workers it reaps, as
-  before. While ``serve_completions`` workers are calling the callback,
-  ``wait()`` publishes the queue and parks until ``break_wait``. It
-  returns ``None`` and does not reap. A zero timeout publishes and
-  returns.
+  before. While ``serve_completions`` workers are calling the callback
+  (``deliver_on_worker``, the default), ``wait()`` publishes the queue and
+  parks until ``break_wait``. It returns ``None`` and does not reap. A
+  zero timeout publishes and returns. Set ``deliver_on_worker`` false, or
+  serve with no callback, and the worker packages the completion while
+  ``wait()`` delivers it: the callback runs on that thread, or ``wait()``
+  returns the list.
 - ``ACCEPT_TCP_NODELAY`` in the ``prepare_accept`` / ``prepare_accept_multishot``
   flags word. The bit is removed before ``accept4``. On success the extension
   sets ``TCP_NODELAY`` before the accepted fd is delivered, including a
@@ -44,11 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - ``Ring.wait_idle()`` and the C API ``ring_wait_idle`` slot. ``wait()`` is
   the only application wait. While workers call the callback it publishes
-  and parks until ``break_wait``, and returns ``None``. With no workers
-  that same call reaps: it returns the list, or runs the installed
-  callback. ``note_driver_waiting()`` remains for a host that parks on
-  something other than the ring. The capsule ABI stays 1. Rebuild a C
-  client that cached ``offsetof``.
+  and parks until ``break_wait``, and returns ``None``. With no workers,
+  or with ``deliver_on_worker`` false, that same call reaps or delivers:
+  it returns the list, or runs the installed callback. ``note_driver_waiting()``
+  remains for a host that parks on something other than the ring. The
+  capsule ABI stays 1. Rebuild a C client that cached ``offsetof``.
 
 ### Fixed
 
