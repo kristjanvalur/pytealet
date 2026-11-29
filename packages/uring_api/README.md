@@ -927,16 +927,23 @@ treat it as an empty/internal batch and continue.
 Serving workers use the same receive side as `wait()`. `callback` and
 `deliver_on_worker` are constructor arguments
 and stay fixed for the life of the ring. Assigning either raises
-`AttributeError`. While workers are invoking the callback (`deliver_on_worker`
+`AttributeError`. A callback does not end `wait()`. After the batch, a
+timed or blocking `wait()` parks again with the time still left.
+`break_wait` during that callback, a wake NOP, or a sticky latch makes
+`wait()` return once the batch is done. A peek returns. With no callback,
+`wait()` returns the ready list.
+
+While workers are invoking the callback (`deliver_on_worker`
 is true, the default, and a callback was passed), `wait()` publishes the queue
 and parks until `break_wait`. It returns `None` and does not reap. A zero
 timeout publishes and returns. Pass `deliver_on_worker=False`, or omit
 `callback`, and a worker packages each completion instead of calling it.
 `wait()` on another thread then delivers: it runs the callback,
 or returns the list when there is no callback. That `wait()` does not reap
-the kernel queue. The worker fills a send-all next leg, queues the
-completion, and then publishes that leg. A free-threaded waiter can run
-the callback before that publish. Each worker calls
+the kernel queue. With a callback it parks again after the batch. The
+worker fills a send-all next leg, queues the completion, and then
+publishes that leg. A free-threaded waiter can run the callback before
+that publish. Each worker calls
 `serve_completions()`, then loops until `stop_serving()` asks the service to
 exit. One thread is the unique kernel waiter: it waits, consumes each ready CQE,
 and either packs it or pushes a copy onto a work FIFO so other threads never

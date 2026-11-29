@@ -1912,6 +1912,7 @@ def test_auto_submit_off_wait_callback_error_publishes_fd_queue_copy(ring_flags:
             calls += 1
             if calls == 1:
                 raise RuntimeError("callback failed")
+            ring.break_wait()
 
         with _ring_auto_submit_off(ring_flags, callback=on_complete) as ring:
             first = ring.prepare_send_all(writer.fileno(), b"hello")

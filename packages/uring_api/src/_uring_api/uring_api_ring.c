@@ -225,6 +225,8 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->cqe_waiting = 0;
         self->cqe_wake_sticky = 0;
         self->cqe_waiter_in_enter = 0;
+        self->owner_callback_depth = 0;
+        self->callback_break = 0;
 
         memset(&self->ring, 0, sizeof(self->ring));
         memset(&params, 0, sizeof(params));
@@ -1037,13 +1039,17 @@ static PyMethodDef UringApiRing_methods[] = {
      "a tail it is already on. wait() does not flush merely because the "
      "queue is full. A timed "
      "wait keeps its original deadline and parks again with the time still "
-     "left. A peek still returns. While workers are calling the callback, wait() "
+     "left. A peek still returns. A callback does not end the wait. After "
+     "that batch, a timed or blocking wait parks again with the time still "
+     "left. break_wait during the callback, a wake NOP, or a sticky latch "
+     "returns once the batch is done. With no callback, wait() returns the "
+     "ready list. While workers are calling the callback, wait() "
      "publishes the queue and parks until break_wait or the timeout. It does "
      "not reap, and "
      "it returns None. A zero timeout publishes and returns. When "
      "deliver_on_worker is false, or no callback is set, those workers "
      "package completions and this wait delivers them on the calling thread. "
-     "That wait does not reap."},
+     "That wait does not reap. With a callback it parks again after the batch."},
     {"__enter__", (PyCFunction)UringApiRing_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)UringApiRing_exit, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}};

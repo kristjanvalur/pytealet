@@ -42,6 +42,22 @@ static int break_wait_from_owner_thread(UringApiRing *self) {
     return owner != 0 && owner == (unsigned long long)PyThread_get_thread_ident();
 }
 
+/* Only the creating thread. A waiter on another thread already latches
+ * through the normal break_wait path. Depth is same-thread with the
+ * callback, so it needs no lock. */
+static void owner_callback_enter(UringApiRing *self) {
+    if (break_wait_from_owner_thread(self)) {
+        self->owner_callback_depth++;
+    }
+}
+
+static void owner_callback_leave(UringApiRing *self) {
+    if (break_wait_from_owner_thread(self)) {
+        assert(self->owner_callback_depth > 0);
+        self->owner_callback_depth--;
+    }
+}
+
 static int reap_one_cqe(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout,
                         struct io_uring_cqe **cqe_out) {
     if (timeout_kind == URING_API_WAIT_BLOCKING) {
@@ -338,6 +354,14 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
 
     if (fatal) {
         return -1;
+    }
+
+    /* the creating thread is inside its own wait() callback. it is not
+     * parked, so the latch below would not end this call. remember the
+     * break and let the batch finish. */
+    if (!force_nop && break_wait_from_owner_thread(self) && self->owner_callback_depth > 0) {
+        self->callback_break = 1;
+        return 0;
     }
 
     /* the owning thread inspects queued work before it parks, so a
@@ -805,6 +829,7 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
     /* every Ring.wait() that reaches the reap, including an empty return.
      * an internal retry is the same call: it does not count again. */
     ring_note_relaxed(&self->stats.wait_calls, 1);
+    self->callback_break = 0;
     if (timeout_kind == URING_API_WAIT_TIMEOUT && timeout != NULL) {
         wait_deadline_from_timeout(&deadline, timeout);
         have_deadline = 1;
@@ -841,6 +866,9 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
          * is the caller's blind spot: a next leg, or a parked copy. */
         prepared_at = ring_thread_publish_sqes();
         internal_at = ring_thread_housekeeping_sqes();
+        if (deliver) {
+            owner_callback_enter(self);
+        }
 
         for (;;) {
             UringApiStagedCQE staged;
@@ -869,6 +897,10 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
                 if (saw < 0) {
                     /* packaging can queue a copy and then fail. that copy
                      * still belongs to this burst's flush. */
+                    if (deliver) {
+                        owner_callback_leave(self);
+                    }
+                    self->callback_break = 0;
                     ring_note_wait_burst(&self->stats.wait_front_events, &self->stats.wait_front_cqes, harvested);
                     (void)wait_flush_keeping_error(self, prepared_at, internal_at);
                     Py_XDECREF(ready_list);
@@ -882,11 +914,15 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
                 }
             }
         }
+        if (deliver) {
+            owner_callback_leave(self);
+        }
         ring_note_wait_burst(&self->stats.wait_front_events, &self->stats.wait_front_cqes, harvested);
 
         if (callback_failed) {
             /* same flush as the success path. the callback error stays
              * the one wait() raises. */
+            self->callback_break = 0;
             Py_XDECREF(ready_list);
             PyErr_Restore(exc_type, exc_value, exc_tb);
             (void)wait_flush_keeping_error(self, prepared_at, internal_at);
@@ -898,23 +934,36 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
          * prepared nothing does not enter. peek returns after this, so a
          * leg filled here is not left for the next wait(). */
         if (driver_flush_if_prepared(self, prepared_at, internal_at) < 0) {
+            self->callback_break = 0;
             Py_XDECREF(ready_list);
             return NULL;
         }
-        /* nothing user-visible, and not a break_wait (wake NOP, or the
-         * sticky latch when the reaper was not yet inside io_uring_enter).
-         * park again. the post-burst flush already published this thread's
-         * SQEs. a timed wait keeps the original deadline and parks with the
-         * time still left; if that has run out it returns. auto_submit off
-         * still reparks when this burst filled housekeeping: the caller is
-         * inside this wait and will not submit() for that leg. */
-        if (timeout_kind != URING_API_WAIT_PEEK && delivered == 0 && !saw_wake && !from_sticky &&
-            (ring_policy_before_reap(self) || ring_thread_housekeeping_sqes() != internal_at)) {
-            if (have_deadline && !wait_timeout_remaining(timeout, &deadline)) {
-                Py_XDECREF(ready_list);
-                return drain_empty_result(deliver);
+        /* a callback does not end the wait. park again unless this was a
+         * peek, a break_wait (wake NOP, sticky latch, or break_wait from
+         * this thread during the callback), or pull mode with something
+         * to return. a timed wait keeps the original deadline. pull mode
+         * with nothing user-visible reparks only when the next enter can
+         * publish, or when this burst filled housekeeping. */
+        {
+            int callback_break = self->callback_break;
+            int repark = 0;
+
+            self->callback_break = 0;
+            if (timeout_kind != URING_API_WAIT_PEEK && !saw_wake && !from_sticky && !callback_break) {
+                if (deliver) {
+                    repark = 1;
+                } else if (delivered == 0 && (ring_policy_before_reap(self) ||
+                                              ring_thread_housekeeping_sqes() != internal_at)) {
+                    repark = 1;
+                }
             }
-            continue;
+            if (repark) {
+                if (have_deadline && !wait_timeout_remaining(timeout, &deadline)) {
+                    Py_XDECREF(ready_list);
+                    return drain_empty_result(deliver);
+                }
+                continue;
+            }
         }
         break;
     }
@@ -2146,29 +2195,24 @@ static PyObject *wait_while_workers_deliver(UringApiRing *self, int timeout_kind
     Py_RETURN_NONE;
 }
 
+static void marshal_wait_end(UringApiRing *self) {
+    pthread_mutex_lock(&self->cqe_mu);
+    self->marshal_waiting = 0;
+    pthread_mutex_unlock(&self->cqe_mu);
+    self->callback_break = 0;
+}
+
 /* Workers already reaped. Block until they have packaged something, the
  * service exits, break_wait latches, or the timeout passes. A callback
- * runs on this thread. No callback returns the list. */
+ * runs on this thread and does not end the wait. No callback returns
+ * the list after one batch. */
 static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     UringApiCompletionCallback c_callback = NULL;
     void *c_callback_user_data = NULL;
     PyObject *py_callback = NULL;
-    PyObject **detached = NULL;
-    PyObject *ready = NULL;
-    size_t head = 0;
-    size_t count = 0;
-    size_t cap = 0;
     int deliver;
-    int clock_failed = 0;
     struct timespec deadline;
     int have_deadline = 0;
-    uint64_t prepared_at;
-    uint64_t internal_at;
-    Py_ssize_t index;
-    int callback_failed = 0;
-    PyObject *exc_type = NULL;
-    PyObject *exc_value = NULL;
-    PyObject *exc_tb = NULL;
 
     deliver = delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
     if (wait_flush_pending_sqes(self, URING_API_SUBMIT_MAIN) < 0) {
@@ -2188,97 +2232,163 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
         return NULL;
     }
     self->marshal_waiting = 1;
+    self->callback_break = 0;
     for (;;) {
-        if (marshal_detach(self, &detached, &head, &count, &cap)) {
-            if (timeout_kind != URING_API_WAIT_PEEK) {
-                self->marshal_wake = 0;
-            }
-            break;
-        }
-        if (timeout_kind != URING_API_WAIT_PEEK && self->marshal_wake) {
-            self->marshal_wake = 0;
-            break;
-        }
-        if (timeout_kind == URING_API_WAIT_PEEK) {
-            break;
-        }
-        if (atomic_load_explicit(&self->marshal_workers, memory_order_acquire) == 0) {
-            break;
-        }
-        if (have_deadline) {
-            int reached = timespec_reached(&deadline);
+        PyObject **detached = NULL;
+        PyObject *ready = NULL;
+        size_t head = 0;
+        size_t count = 0;
+        size_t cap = 0;
+        int clock_failed = 0;
+        int woke = 0;
 
-            if (reached < 0) {
-                clock_failed = 1;
+        for (;;) {
+            if (marshal_detach(self, &detached, &head, &count, &cap)) {
+                if (timeout_kind != URING_API_WAIT_PEEK && self->marshal_wake) {
+                    woke = 1;
+                    self->marshal_wake = 0;
+                }
                 break;
             }
-            if (reached) {
+            if (timeout_kind != URING_API_WAIT_PEEK && self->marshal_wake) {
+                self->marshal_wake = 0;
+                woke = 1;
                 break;
+            }
+            if (timeout_kind == URING_API_WAIT_PEEK) {
+                break;
+            }
+            if (atomic_load_explicit(&self->marshal_workers, memory_order_acquire) == 0) {
+                break;
+            }
+            if (have_deadline) {
+                int reached = timespec_reached(&deadline);
+
+                if (reached < 0) {
+                    clock_failed = 1;
+                    break;
+                }
+                if (reached) {
+                    break;
+                }
+                Py_BEGIN_ALLOW_THREADS;
+                pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &deadline);
+                Py_END_ALLOW_THREADS;
+                continue;
             }
             Py_BEGIN_ALLOW_THREADS;
-            pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &deadline);
+            pthread_cond_wait(&self->cqe_cv, &self->cqe_mu);
             Py_END_ALLOW_THREADS;
-            continue;
         }
-        Py_BEGIN_ALLOW_THREADS;
-        pthread_cond_wait(&self->cqe_cv, &self->cqe_mu);
-        Py_END_ALLOW_THREADS;
-    }
-    self->marshal_waiting = 0;
-    pthread_mutex_unlock(&self->cqe_mu);
+        pthread_mutex_unlock(&self->cqe_mu);
 
-    if (clock_failed) {
-        Py_XDECREF(py_callback);
-        PyErr_SetFromErrno(PyExc_OSError);
-        return NULL;
-    }
-    if (detached) {
-        ready = marshal_list_from_detached(detached, head, count, cap);
-        if (!ready) {
+        if (clock_failed) {
+            marshal_wait_end(self);
             Py_XDECREF(py_callback);
+            PyErr_SetFromErrno(PyExc_OSError);
             return NULL;
         }
-    }
-    if (!ready) {
-        Py_XDECREF(py_callback);
-        return drain_empty_result(deliver);
-    }
-    if (!deliver) {
-        Py_XDECREF(py_callback);
-        return ready;
-    }
-
-    prepared_at = ring_thread_publish_sqes();
-    internal_at = ring_thread_housekeeping_sqes();
-    for (index = 0; index < PyList_GET_SIZE(ready); index++) {
-        PyObject *item = PyList_GET_ITEM(ready, index);
-
-        if (delivery_invoke_one(self, item, c_callback, c_callback_user_data, py_callback) < 0) {
-            if (!callback_failed) {
-                callback_failed = 1;
-                PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
-            } else {
-                PyErr_WriteUnraisable(item);
+        if (detached) {
+            ready = marshal_list_from_detached(detached, head, count, cap);
+            if (!ready) {
+                marshal_wait_end(self);
+                Py_XDECREF(py_callback);
+                return NULL;
             }
         }
+        if (!ready) {
+            marshal_wait_end(self);
+            Py_XDECREF(py_callback);
+            return drain_empty_result(deliver);
+        }
+        if (!deliver) {
+            marshal_wait_end(self);
+            Py_XDECREF(py_callback);
+            return ready;
+        }
+
+        {
+            uint64_t prepared_at = ring_thread_publish_sqes();
+            uint64_t internal_at = ring_thread_housekeeping_sqes();
+            Py_ssize_t index;
+            int callback_failed = 0;
+            PyObject *exc_type = NULL;
+            PyObject *exc_value = NULL;
+            PyObject *exc_tb = NULL;
+            int callback_break;
+            int stop;
+
+            owner_callback_enter(self);
+            for (index = 0; index < PyList_GET_SIZE(ready); index++) {
+                PyObject *item = PyList_GET_ITEM(ready, index);
+
+                if (delivery_invoke_one(self, item, c_callback, c_callback_user_data, py_callback) < 0) {
+                    if (!callback_failed) {
+                        callback_failed = 1;
+                        PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
+                    } else {
+                        PyErr_WriteUnraisable(item);
+                    }
+                }
+            }
+            owner_callback_leave(self);
+            Py_DECREF(ready);
+            callback_break = self->callback_break;
+            self->callback_break = 0;
+            if (callback_failed) {
+                marshal_wait_end(self);
+                Py_XDECREF(py_callback);
+                PyErr_Restore(exc_type, exc_value, exc_tb);
+                (void)wait_flush_keeping_error(self, prepared_at, internal_at);
+                return NULL;
+            }
+            if (driver_flush_if_prepared(self, prepared_at, internal_at) < 0) {
+                marshal_wait_end(self);
+                Py_XDECREF(py_callback);
+                return NULL;
+            }
+
+            /* peek, break_wait, or the deadline ends the call after this
+             * batch. a callback on its own does not. items packaged during
+             * the callbacks stay queued when the call returns. */
+            stop = timeout_kind == URING_API_WAIT_PEEK || callback_break || woke;
+            if (!stop && have_deadline) {
+                int reached = timespec_reached(&deadline);
+
+                if (reached < 0) {
+                    marshal_wait_end(self);
+                    Py_XDECREF(py_callback);
+                    PyErr_SetFromErrno(PyExc_OSError);
+                    return NULL;
+                }
+                stop = reached;
+            }
+            if (stop) {
+                marshal_wait_end(self);
+                Py_XDECREF(py_callback);
+                Py_RETURN_NONE;
+            }
+
+            pthread_mutex_lock(&self->cqe_mu);
+            if (self->marshal_wake || (atomic_load_explicit(&self->marshal_workers, memory_order_acquire) == 0 &&
+                                       self->marshal_count == 0)) {
+                self->marshal_wake = 0;
+                self->marshal_waiting = 0;
+                pthread_mutex_unlock(&self->cqe_mu);
+                Py_XDECREF(py_callback);
+                Py_RETURN_NONE;
+            }
+            /* the lock stays held. the next pass waits for another batch. */
+        }
     }
-    Py_DECREF(ready);
-    Py_XDECREF(py_callback);
-    if (callback_failed) {
-        PyErr_Restore(exc_type, exc_value, exc_tb);
-        (void)wait_flush_keeping_error(self, prepared_at, internal_at);
-        return NULL;
-    }
-    if (driver_flush_if_prepared(self, prepared_at, internal_at) < 0) {
-        return NULL;
-    }
-    Py_RETURN_NONE;
 }
 
 /*
- * No workers: reap and deliver here. Workers calling the callback:
- * publish and park until break_wait. Workers that only package: deliver
- * the fifo on this thread. The reap loop and the serve loop stay separate.
+ * No workers: reap and deliver here. A callback does not end that wait.
+ * Workers calling the callback: publish and park until break_wait.
+ * Workers that only package: deliver the fifo on this thread, and a
+ * callback there does not end the wait either. The reap loop and the
+ * serve loop stay separate.
  */
 PyObject *UringApiRing_wait_for(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     int route;

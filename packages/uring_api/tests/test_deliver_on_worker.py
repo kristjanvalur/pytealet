@@ -2,6 +2,7 @@
 
 import socket
 import threading
+import time
 
 import pytest
 
@@ -50,7 +51,12 @@ def test_inline_wait_still_delivers_on_the_caller_when_flag_is_false():
         reader.setblocking(False)
         writer.setblocking(False)
         seen: list[int] = []
-        with uring_api.Ring(deliver_on_worker=False, callback=lambda _completion: seen.append(threading.get_ident())) as ring:
+
+        def callback(_completion: uring_api.Completion) -> None:
+            seen.append(threading.get_ident())
+            ring.break_wait()
+
+        with uring_api.Ring(deliver_on_worker=False, callback=callback) as ring:
             ring.prepare_recv(reader.fileno(), bytearray(1), 0, 7)
             writer.send(b"z")
             assert ring.wait(1.0) is None
@@ -72,6 +78,7 @@ def test_worker_packages_and_wait_invokes_the_callback_on_the_waiter():
 
         def callback(completion: uring_api.Completion) -> None:
             seen.append((threading.get_ident(), completion.user_data, completion.res))
+            ring.break_wait()
 
         with uring_api.Ring(flags=0, deliver_on_worker=False, callback=callback) as ring:
             threads: list[threading.Thread] = []
@@ -216,6 +223,131 @@ def test_callback_error_on_the_waiter_leaves_the_worker_running():
             finally:
                 if threads:
                     _stop(ring, threads)
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_inline_callback_does_not_end_wait():
+    """A callback leaves the original deadline in force."""
+
+    require_uring()
+
+    reader, writer = socket.socketpair()
+    try:
+        reader.setblocking(False)
+        writer.setblocking(False)
+        seen: list[int] = []
+
+        def callback(completion: uring_api.Completion) -> None:
+            seen.append(completion.res)
+
+        with uring_api.Ring(callback=callback) as ring:
+            ring.prepare_recv(reader.fileno(), bytearray(1), 0, 1)
+            writer.send(b"z")
+            started = time.monotonic()
+            assert ring.wait(0.2) is None
+            elapsed = time.monotonic() - started
+        assert seen == [1]
+        assert elapsed >= 0.15
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_inline_owner_break_wait_finishes_the_ready_batch():
+    """break_wait on the creating thread during a callback returns after that batch."""
+
+    require_uring()
+
+    reader, writer = socket.socketpair()
+    try:
+        reader.setblocking(False)
+        writer.setblocking(False)
+        seen: list[object] = []
+
+        def callback(completion: uring_api.Completion) -> None:
+            seen.append(completion.user_data)
+            ring.break_wait()
+
+        with uring_api.Ring(callback=callback) as ring:
+            ring.prepare_recv(reader.fileno(), bytearray(1), 0, 1)
+            ring.prepare_recv(reader.fileno(), bytearray(1), 0, 2)
+            writer.send(b"xy")
+            time.sleep(0.05)
+            started = time.monotonic()
+            assert ring.wait(2.0) is None
+            assert time.monotonic() - started < 0.5
+        assert sorted(seen) == [1, 2]
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_marshalled_callback_does_not_end_wait():
+    require_uring()
+
+    reader, writer = socket.socketpair()
+    try:
+        reader.setblocking(False)
+        writer.setblocking(False)
+        seen: list[int] = []
+
+        def callback(completion: uring_api.Completion) -> None:
+            seen.append(completion.res)
+
+        with uring_api.Ring(flags=0, deliver_on_worker=False, callback=callback) as ring:
+            threads: list[threading.Thread] = []
+            try:
+                threads = _serve(ring)
+                ring.prepare_recv(reader.fileno(), bytearray(1), 0, 3)
+                ring.submit()
+
+                def send_later() -> None:
+                    time.sleep(0.05)
+                    writer.send(b"q")
+
+                threading.Thread(target=send_later, daemon=True).start()
+                started = time.monotonic()
+                assert ring.wait(0.25) is None
+                assert time.monotonic() - started >= 0.2
+            finally:
+                if threads:
+                    _stop(ring, threads)
+        assert seen == [1]
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_marshalled_owner_break_wait_returns_after_the_batch():
+    require_uring()
+
+    reader, writer = socket.socketpair()
+    try:
+        reader.setblocking(False)
+        writer.setblocking(False)
+        seen: list[int] = []
+
+        def callback(completion: uring_api.Completion) -> None:
+            seen.append(completion.res)
+            ring.break_wait()
+
+        with uring_api.Ring(flags=0, deliver_on_worker=False, callback=callback) as ring:
+            threads: list[threading.Thread] = []
+            try:
+                threads = _serve(ring)
+                ring.prepare_recv(reader.fileno(), bytearray(1), 0, 4)
+                ring.submit()
+                writer.send(b"q")
+                started = time.monotonic()
+                assert ring.wait(2.0) is None
+                assert time.monotonic() - started < 0.5
+                assert ring.stats()["wait_calls"] == 0
+            finally:
+                if threads:
+                    _stop(ring, threads)
+        assert seen == [1]
     finally:
         reader.close()
         writer.close()

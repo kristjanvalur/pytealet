@@ -2727,10 +2727,12 @@ class UringProactor(ProactorBase):
 
     With ``completion_threads=0`` (see also ``SyncUringProactor``), there are no
     service threads: ``ring.wait()`` reaps and runs the completion
-    processor on the calling thread. Async ``wait_async()`` runs that path in
-    a thread-pool executor so the event-loop thread is not blocked while still
-    reaping CQEs. ``wake_wait()`` still calls ``break_wait()`` (internal NOP)
-    so a blocked inline reaper can return.
+    processor on the calling thread. A completion callback does not end that
+    ``ring.wait()``. ``wake_wait()`` calls ``break_wait()``. On the thread
+    inside the callback, the wait returns after the current batch. From
+    another thread, ``break_wait()`` wakes a parked inline reaper (internal
+    NOP). Async ``wait_async()`` runs the inline path in a thread-pool
+    executor so the event-loop thread is not blocked while it reaps CQEs.
     """
 
     def __init__(

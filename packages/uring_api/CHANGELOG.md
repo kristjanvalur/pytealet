@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A callback does not end ``wait()``. With no workers, and when workers
+  package completions for the caller, ``wait()`` keeps its deadline and
+  parks again after the batch. ``break_wait`` from the creating thread
+  during that callback makes ``wait()`` return once the batch is done.
+  A wake NOP or a sticky latch does the same. A peek returns. With no
+  callback, ``wait()`` returns the ready list. While workers call the
+  callback, ``wait()`` parks until ``break_wait``.
 - ``Ring.callback`` and ``Ring.deliver_on_worker`` are constructor arguments.
   They stay fixed for the life of the ring. ``callback=None`` (the default)
   is pull mode: ``wait()`` returns the ready list. ``deliver_on_worker``

@@ -545,14 +545,20 @@ get_sqe_try/re-validate protocol across prepare).
   `deliver_on_worker` are fixed at construction (defaults `None` and true).
   There is no setter and no `ring_set_callback` slot. `ring_set_c_callback()`
   still installs the C function pointer and must not be called while workers
-  are active. While `serve_completions()` workers are invoking the callback
+  are active. A callback does not end `wait()`. After the batch, a timed or
+  blocking wait parks again with the time still left. `break_wait` from the
+  creating thread during that callback sets a flag and `wait()` returns
+  once the batch is done. A wake NOP or a sticky latch does the same. A
+  peek returns. With no callback, `wait()` returns the ready list. While
+  `serve_completions()` workers are invoking the callback
   (`deliver_on_worker` and a callback are both set; the default), `wait()`
   publishes the queue and parks until `break_wait`. It returns `None` and
   does not reap, so it does not increment `wait_calls`. A zero timeout
   publishes and returns. When `deliver_on_worker` is false, or no callback
   is installed, those workers package each completion and `wait()` delivers
   it on the calling thread (callback there, or the returned list). That
-  wait does not reap either. The idle gate is private to that park and to
+  wait does not reap either. With a callback it parks again after the batch.
+  The idle gate is private to the worker-callback park and to
   `note_driver_waiting`. Join worker threads and call `stop_serving()` before `close()`.
 - Delivery callback exceptions invoke `exception_handler` when set; handler
   failures (or no handler) propagate from `serve_completions()` and stop only
