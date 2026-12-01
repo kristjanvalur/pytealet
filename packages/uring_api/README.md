@@ -934,8 +934,9 @@ timeout publishes and returns. Pass `deliver_on_worker=False`, or omit
 `callback`, and a worker packages each completion instead of calling it.
 `wait()` on another thread then delivers: it runs the callback,
 or returns the list when there is no callback. That `wait()` does not reap
-the kernel queue. The worker still fills a send-all next leg and publishes
-it before the waiting thread runs the callback. Each worker calls
+the kernel queue. The worker fills a send-all next leg, queues the
+completion, and then publishes that leg. A free-threaded waiter can run
+the callback before that publish. Each worker calls
 `serve_completions()`, then loops until `stop_serving()` asks the service to
 exit. One thread is the unique kernel waiter: it waits, consumes each ready CQE,
 and either packs it or pushes a copy onto a work FIFO so other threads never

@@ -368,10 +368,10 @@ struct UringApiRing {
      * when another thread waits: the owner's break_wait must stick even
      * if it arrives before that wait parks. */
     bool skip_owner_break_wait;
-    /* default true. settable until serve_completions is running.
-     * when false, or when no callback is installed, a serve worker
-     * packages the completion and queues it for the thread in wait().
-     * the worker does not call the callback. */
+    /* fixed at construction (default true). when false, or when no
+     * callback is installed, a serve worker packages the completion
+     * and queues it for the thread in wait(). the worker does not
+     * call the callback. */
     bool deliver_on_worker;
     /* packaged completions for wait(). under cqe_mu. a Python list
      * would need that lock on every append, and the owner could not
