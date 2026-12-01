@@ -172,36 +172,6 @@ int UringApiCapi_RingPoll(PyObject *ring, double timeout, int *ready) {
                                   timeout_kind == URING_API_WAIT_TIMEOUT ? &timeout_value : NULL, ready);
 }
 
-int UringApiCapi_RingWaitIdle(PyObject *ring, double timeout, int *signaled) {
-    UringApiRing *self;
-    const double *timeout_ptr;
-
-    if (!ring_type_check(ring)) {
-        return -1;
-    }
-    if (!signaled) {
-        PyErr_SetString(PyExc_ValueError, "signaled must not be NULL");
-        return -1;
-    }
-    self = (UringApiRing *)ring;
-    if (!self->initialized) {
-        PyErr_SetString(PyExc_RuntimeError, "ring is closed");
-        return -1;
-    }
-    if (timeout < 0.0) {
-        timeout_ptr = NULL;
-    } else {
-        timeout_ptr = &timeout;
-    }
-    int waited = UringApiIdlePark_wait(&self->idle, timeout_ptr);
-
-    if (waited < 0) {
-        return -1;
-    }
-    *signaled = waited;
-    return 0;
-}
-
 int UringApiCapi_RingRunning(PyObject *ring) {
     if (!ring_type_check(ring)) {
         return -1;
@@ -218,15 +188,15 @@ int UringApiCapi_RingBreakWait(PyObject *ring) {
 
 PyObject *UringApiCapi_RingWait(PyObject *ring, double timeout) {
     struct __kernel_timespec timeout_value;
-    PyObject *ready;
+    int timeout_kind;
 
     if (!ring_type_check(ring)) {
         return NULL;
     }
     if (timeout < 0.0) {
-        ready = UringApiRing_wait_impl((UringApiRing *)ring, URING_API_WAIT_BLOCKING, NULL);
+        timeout_kind = URING_API_WAIT_BLOCKING;
     } else if (timeout == 0.0) {
-        ready = UringApiRing_wait_impl((UringApiRing *)ring, URING_API_WAIT_PEEK, NULL);
+        timeout_kind = URING_API_WAIT_PEEK;
     } else {
         timeout_value.tv_sec = (long long)timeout;
         timeout_value.tv_nsec = (long long)((timeout - (double)timeout_value.tv_sec) * 1000000000.0);
@@ -236,16 +206,10 @@ PyObject *UringApiCapi_RingWait(PyObject *ring, double timeout) {
         if (timeout_value.tv_nsec > 999999999) {
             timeout_value.tv_nsec = 999999999;
         }
-        ready = UringApiRing_wait_impl((UringApiRing *)ring, URING_API_WAIT_TIMEOUT, &timeout_value);
+        timeout_kind = URING_API_WAIT_TIMEOUT;
     }
-    return UringApiRing_wait_finish_with_optional_delivery((UringApiRing *)ring, ready);
-}
-
-int UringApiCapi_RingSetCallback(PyObject *ring, PyObject *callback) {
-    if (!ring_type_check(ring)) {
-        return -1;
-    }
-    return UringApiRing_set_callback((UringApiRing *)ring, callback ? callback : Py_None, NULL);
+    return UringApiRing_wait_for((UringApiRing *)ring, timeout_kind,
+                                 timeout_kind == URING_API_WAIT_TIMEOUT ? &timeout_value : NULL);
 }
 
 int UringApiCapi_RingSetExceptionHandler(PyObject *ring, PyObject *handler) {

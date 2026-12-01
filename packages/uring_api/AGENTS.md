@@ -237,8 +237,9 @@ pointer), not a second stored `user_data`.
   unique waiter. `sq_full` is the first peek of a fill attempt, not the
   post-flush retry or an `SQPOLL` spin. A continuation that cannot be
   submitted fails that send-all. It is not a counter.
-  `submit_main` is the owning thread: `submit()`, the `wait()` flush, and
-  the `submit()` before `wait_idle`. `wait_idle` itself does not enter.
+  `submit_main` is the owning thread: `submit()`, and the flush inside
+  `wait()` before a reap or before it parks while workers call the
+  callback. An empty queue does not enter.
   `poll()` does not submit. `submit_worker` is the `serve_completions`
   harvest flush (not inline `wait()`), and one enter after a
   `serve_completions` callback on a non-owner thread when that thread
@@ -267,15 +268,15 @@ pointer), not a second stored `user_data`.
 - **Lazy submit:** ordinary `prepare_*` and all nowait helpers only fill SQEs
   (including cancel / poll_remove). Flush with `Ring.submit()`, or — when
   `auto_submit` is on (default) — **`wait()` / host `submit()`** (the
-  `submit()` before `wait_idle`; `wait_idle` itself does not enter).
+  flush inside `wait()` before that park; an empty queue does not enter).
   **`poll()` does not submit.** A peek that does not enter does not fail a
   setup flag. SQ-full `get_sqe_try` with `make_room` on still enters. The **unique CQ waiter**
   also `io_uring_submit` before harvest when `auto_submit` is on. After a
   `serve_completions` callback returns, that thread submits once if it
   prepared a waitable SQE during the handling and the unique waiter is already
   held (`cqe_waiting`), including while it is inside `io_uring_wait_cqe`.
-  Once the host has blocked in `wait_idle` with a timeout other than
-  zero, or opened a `note_driver_waiting(True)` span, the host must also
+  Once the host has blocked in `wait()` with a timeout other than
+  zero while workers call the callback, or opened a `note_driver_waiting(True)` span, the host must also
   be inside that span. `driver_blocks` stays set. Before it is set the
   sleep flag is ignored, so a host that only polls still gets the enter
   for a waitable SQE. A non-waitable-only batch does not enter even then.
@@ -330,9 +331,9 @@ pointer), not a second stored `user_data`.
   `no_deliver_multi`. A direct close, shutdown, or poll_remove does not. One
   copied out of a park does, so with ``auto_submit`` on the wait that
   releases the tail submits it.
-  tealetio
-  threaded parks (`wait_idle` / async event) call `ring.submit()` because they
-  never enter `ring.wait`; inline `ring.wait` flushes itself under that rule.
+  tealetio sync ``wait`` calls ``ring.wait``. The worker-callback
+  path publishes inside that wait. Threaded async calls ``ring.submit()``
+  before its event park, because that path does not enter ``ring.wait``.
   SQPOLL `get_sqe_try` may hold the
   ring CS while waiting for a slot (GIL released); intended for
   SINGLE_ISSUER-style exclusive prep.
@@ -529,10 +530,10 @@ get_sqe_try/re-validate protocol across prepare).
   threads. `poll()` is the same park as `wait()` without `cqe_seen` /
   packaging; a later `wait()` harvests. A peek that does not enter does
   not fail a setup flag.
-- `break_wait()` opens the `wait_idle` park immediately. When completion service
+- `break_wait()` opens the park inside `wait()` immediately. When completion service
   is idle it also best-effort submits one internal NOP to wake `wait()` on an
-  empty CQ; while serve workers are active the NOP is skipped (idle only).
-  `stop_serving()` forces a NOP. SQ-full NOP failure still wakes `wait_idle`.
+  empty CQ; while serve workers are active the NOP is skipped (the park only).
+  `stop_serving()` forces a NOP. SQ-full NOP failure still opens that park.
   There is no setup-flag pre-check. A NOP the kernel rejects is cleared,
   and `break_wait()` does not raise.
   `skip_owner_break_wait` is fixed at init (default true): `break_wait` from
@@ -540,8 +541,19 @@ get_sqe_try/re-validate protocol across prepare).
   `Ring(skip_owner_break_wait=False)` keeps the sticky wake for a waiter on
   another thread (inline `wait_async`). The latch must stick before that
   thread parks. There is no setter.
-- While `serve_completions()` workers are running, public `wait()` raises
-  `RuntimeError`. Join worker threads and call `stop_serving()` before `close()`.
+- With no workers, `wait()` reaps. `callback` and
+  `deliver_on_worker` are fixed at construction (defaults `None` and true).
+  There is no setter and no `ring_set_callback` slot. `ring_set_c_callback()`
+  still installs the C function pointer and must not be called while workers
+  are active. While `serve_completions()` workers are invoking the callback
+  (`deliver_on_worker` and a callback are both set; the default), `wait()`
+  publishes the queue and parks until `break_wait`. It returns `None` and
+  does not reap, so it does not increment `wait_calls`. A zero timeout
+  publishes and returns. When `deliver_on_worker` is false, or no callback
+  is installed, those workers package each completion and `wait()` delivers
+  it on the calling thread (callback there, or the returned list). That
+  wait does not reap either. The idle gate is private to that park and to
+  `note_driver_waiting`. Join worker threads and call `stop_serving()` before `close()`.
 - Delivery callback exceptions invoke `exception_handler` when set; handler
   failures (or no handler) propagate from `serve_completions()` and stop only
   that worker.
@@ -644,7 +656,7 @@ Native sources live under `src/_uring_api/` (mirroring core `tealet`'s
 | Completions | `uring_api_completion.c` |
 | Provided buffers | `uring_api_bufgroup.c`, `uring_api_bufview.c` |
 | statx buffer helper | `uring_api_statx.c` |
-| `wait_idle` park | `uring_api_idle.c` |
+| idle park inside `wait()` | `uring_api_idle.c` |
 | Kernel version gates | `uring_api_kernel_version.c` |
 | Probing | `uring_api_probe.c` |
 | Wait, consume, callbacks | `uring_api_dispatch.c` (`skip_success_omit_delivery` lives with consume) |

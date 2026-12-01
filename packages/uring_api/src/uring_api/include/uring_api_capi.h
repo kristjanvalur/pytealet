@@ -67,10 +67,11 @@ typedef struct UringApiTimespec {
  * Return 0 on success; set a Python exception and return -1 so the current
  * serving worker exits with that error (unless exception_handler recovers).
  *
- * ring_set_callback() and ring_set_c_callback() must not be called while
- * serve_completions() workers are active. ring_set_exception_handler() may be
- * called at any time; delivery threads read the current handler under the ring
- * critical section when reporting callback failures.
+ * The Python callback is Ring(callback=...) and stays for the life of the ring.
+ * ring_set_c_callback() must not be called while serve_completions() workers
+ * are active. ring_set_exception_handler() may be called at any time; delivery
+ * threads read the current handler under the ring critical section when
+ * reporting callback failures.
  */
 typedef int (*UringApi_CCompletionCallback)(PyObject *ring, PyObject *completion, void *user_data);
 
@@ -82,7 +83,7 @@ typedef struct UringApiRingStats {
     uint64_t cqe;
     uint64_t sq_full;
     uint64_t next_leg;
-    /* submit(), ring.wait() flush, and the submit() a host does before wait_idle. */
+    /* submit(), and the flush inside ring.wait() before a reap or a park. */
     uint64_t submit_main_events;
     uint64_t submit_main_sqes;
     /* serve_completions harvest flush, a non-owner break_wait NOP, and the
@@ -213,11 +214,16 @@ typedef struct UringApi_CAPI {
      * tail they are already on. A send-all next leg, or a copy off a
      * per-fd FIFO, is still published. An enter the kernel rejects is
      * OSError.
+     * With serve workers calling the callback, this parks until break_wait
+     * (timeout 0 publishes and returns None) and does not reap. With
+     * deliver_on_worker false, or with no callback, workers package and
+     * this wait delivers on the caller.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);
 
-    /* Completion service control. C callback is preferred over Python callback when both are set. */
-    int (*ring_set_callback)(PyObject *ring, PyObject *callback);
+    /* Completion service control. The C callback is preferred over the Python
+     * callback when both are set. The Python callback is Ring(callback=...).
+     * ring_set_c_callback() must not be called while workers are active. */
     int (*ring_set_exception_handler)(PyObject *ring, PyObject *handler);
     int (*ring_set_c_callback)(PyObject *ring, UringApi_CCompletionCallback callback, void *user_data);
     int (*ring_serve_completions)(PyObject *ring);
@@ -258,10 +264,6 @@ typedef struct UringApi_CAPI {
 
     /* Seed completion.sequence (first multishot leg). Same as Completion.sequence = n. */
     int (*completion_set_sequence)(PyObject *completion, unsigned long long value);
-    /* Park until break_wait/close. timeout < 0 blocks, 0 polls, > 0 is seconds.
-     * Stores 1 if signalled, 0 on timeout. Returns -1 when a Python signal
-     * handler raises; *signaled is unchanged then. */
-    int (*ring_wait_idle)(PyObject *ring, double timeout, int *signaled);
     /* Synthetic drain: kernel sees IORING_OP_SEND legs. Later prepare of
      * send/close/shutdown/send_all on the same fd parks on the conflict FIFO. */
     PyObject *(*ring_construct_send_all)(PyObject *ring, int fd, PyObject *data, unsigned int flags,

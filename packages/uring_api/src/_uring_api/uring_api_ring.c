@@ -5,6 +5,7 @@
 #include "uring_api_ring.h"
 
 #include <stdlib.h>
+#include <time.h>
 
 #include "uring_api_bufgroup.h"
 #include "uring_api_bufview.h"
@@ -41,15 +42,32 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         PyObject_GC_Del(self);
         return NULL;
     }
-    if (pthread_cond_init(&self->cqe_cv, NULL) != 0) {
-        pthread_mutex_destroy(&self->cqe_mu);
+    {
+        pthread_condattr_t cond_attr;
+
+        if (pthread_condattr_init(&cond_attr) != 0) {
+            pthread_mutex_destroy(&self->cqe_mu);
 #ifdef URING_API_USE_PYTHREAD_RING_LOCK
-        PyThread_free_lock(self->ring_lock);
-        self->ring_lock = NULL;
+            PyThread_free_lock(self->ring_lock);
+            self->ring_lock = NULL;
 #endif
-        PyErr_NoMemory();
-        PyObject_GC_Del(self);
-        return NULL;
+            PyErr_NoMemory();
+            PyObject_GC_Del(self);
+            return NULL;
+        }
+        if (pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC) != 0 ||
+            pthread_cond_init(&self->cqe_cv, &cond_attr) != 0) {
+            pthread_condattr_destroy(&cond_attr);
+            pthread_mutex_destroy(&self->cqe_mu);
+#ifdef URING_API_USE_PYTHREAD_RING_LOCK
+            PyThread_free_lock(self->ring_lock);
+            self->ring_lock = NULL;
+#endif
+            PyErr_NoMemory();
+            PyObject_GC_Del(self);
+            return NULL;
+        }
+        pthread_condattr_destroy(&cond_attr);
     }
     self->cqe_waiting = 0;
 #ifdef URING_API_USE_PYTHREAD_MUTEX
@@ -84,12 +102,20 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     ring_submission_policy_apply(self, 1, 1);
     self->sq_waitable = false;
     self->skip_owner_break_wait = true;
+    self->deliver_on_worker = true;
     return (PyObject *)self;
 }
 
 int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
-    static char *keywords[] = {"entries",   "flags", "auto_submit", "cq_entries", "skip_owner_break_wait",
-                               "make_room", NULL};
+    static char *keywords[] = {"entries",
+                               "flags",
+                               "auto_submit",
+                               "cq_entries",
+                               "skip_owner_break_wait",
+                               "make_room",
+                               "deliver_on_worker",
+                               "callback",
+                               NULL};
     struct io_uring_params params;
     unsigned long entries_value = 8;
     unsigned long flags_value = 0;
@@ -99,16 +125,25 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     int auto_submit = 1;
     int skip_owner_break_wait = 1;
     int make_room = 1;
+    int deliver_on_worker = 1;
     PyObject *flags_obj = NULL;
     PyObject *cq_entries_obj = NULL;
+    PyObject *callback_obj = NULL;
+    PyObject *new_callback = NULL;
+    PyObject *old_callback = NULL;
     int ret;
     int failed = 0;
 
     /* flags is an object so an omitted argument is distinct from flags=0.
      * omitted means IORING_SETUP_SQPOLL. an explicit integer is used as
      * given, including 0. the C API passes that integer positionally. */
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOpOpp", keywords, &entries_value, &flags_obj, &auto_submit,
-                                     &cq_entries_obj, &skip_owner_break_wait, &make_room)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOpOpppO", keywords, &entries_value, &flags_obj, &auto_submit,
+                                     &cq_entries_obj, &skip_owner_break_wait, &make_room, &deliver_on_worker,
+                                     &callback_obj)) {
+        return -1;
+    }
+    if (callback_obj != NULL && callback_obj != Py_None && !PyCallable_Check(callback_obj)) {
+        PyErr_SetString(PyExc_TypeError, "callback must be callable or None");
         return -1;
     }
     if (flags_obj == NULL) {
@@ -154,6 +189,10 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     if (delivery_check_not_running(self) < 0) {
         return -1;
     }
+    if (callback_obj != NULL && callback_obj != Py_None) {
+        new_callback = Py_NewRef(callback_obj);
+    }
+    marshal_fifo_clear(self);
 
     Py_BEGIN_CRITICAL_SECTION(self);
     if (self->initialized) {
@@ -168,12 +207,17 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->receive_state = URING_API_RECEIVE_IDLE;
         self->delivery_stop_requested = false;
         self->delivery_active_workers = 0;
+        atomic_store_explicit(&self->marshal_workers, 0, memory_order_release);
         self->next_buf_group = 1;
         self->setup_flags = flags;
         self->owner_thread_id = 0;
         ring_submission_policy_apply(self, auto_submit, make_room);
         self->sq_waitable = false;
         self->skip_owner_break_wait = skip_owner_break_wait != 0;
+        self->deliver_on_worker = deliver_on_worker != 0;
+        old_callback = self->delivery_callback;
+        self->delivery_callback = new_callback;
+        new_callback = NULL;
         self->cqe_queue.items = NULL;
         self->cqe_queue.head = 0;
         self->cqe_queue.count = 0;
@@ -207,6 +251,8 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     }
     Py_END_CRITICAL_SECTION();
 
+    Py_XDECREF(old_callback);
+    Py_XDECREF(new_callback);
     return failed ? -1 : 0;
 }
 
@@ -250,9 +296,15 @@ void UringApiRing_dealloc(UringApiRing *self) {
 }
 
 int UringApiRing_traverse(UringApiRing *self, visitproc visit, void *arg) {
+    int ret;
+
     Py_VISIT(self->delivery_callback);
     Py_VISIT(self->delivery_exception_handler);
     Py_VISIT(self->nowait_error_handler);
+    ret = marshal_fifo_traverse(self, visit, arg);
+    if (ret) {
+        return ret;
+    }
     return fd_table_traverse(self, visit, arg);
 }
 
@@ -260,6 +312,7 @@ int UringApiRing_clear(UringApiRing *self) {
     Py_CLEAR(self->delivery_callback);
     Py_CLEAR(self->delivery_exception_handler);
     Py_CLEAR(self->nowait_error_handler);
+    marshal_fifo_clear(self);
     clear_parked(self);
     return 0;
 }
@@ -286,6 +339,7 @@ PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
         self->receive_state = URING_API_RECEIVE_IDLE;
         self->delivery_stop_requested = false;
         self->delivery_active_workers = 0;
+        atomic_store_explicit(&self->marshal_workers, 0, memory_order_release);
         self->next_buf_group = 1;
         UringApiRing_clear_free_buf_group_ids(self);
         self->setup_flags = 0;
@@ -392,6 +446,19 @@ static PyObject *UringApiRing_get_skip_owner_break_wait(UringApiRing *self, void
     Py_RETURN_FALSE;
 }
 
+static PyObject *UringApiRing_get_deliver_on_worker(UringApiRing *self, void *closure) {
+    int enabled;
+
+    (void)closure;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    enabled = self->deliver_on_worker;
+    Py_END_CRITICAL_SECTION();
+    if (enabled) {
+        Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
+}
+
 static PyObject *UringApiRing_get_callback(UringApiRing *self, void *closure) {
     PyObject *callback;
 
@@ -403,37 +470,6 @@ static PyObject *UringApiRing_get_callback(UringApiRing *self, void *closure) {
         Py_RETURN_NONE;
     }
     return callback;
-}
-
-int UringApiRing_set_callback(UringApiRing *self, PyObject *value, void *closure) {
-    PyObject *callback;
-    PyObject *old_callback = NULL;
-    int ret = 0;
-
-    (void)closure;
-    if (!value) {
-        PyErr_SetString(PyExc_TypeError, "cannot delete callback");
-        return -1;
-    }
-    if (value != Py_None && !PyCallable_Check(value)) {
-        PyErr_SetString(PyExc_TypeError, "callback must be callable or None");
-        return -1;
-    }
-
-    callback = value == Py_None ? NULL : Py_NewRef(value);
-    Py_BEGIN_CRITICAL_SECTION(self);
-    if (delivery_is_running_locked(self)) {
-        PyErr_SetString(PyExc_RuntimeError, "cannot change callback while completion service is active");
-        ret = -1;
-    } else {
-        old_callback = self->delivery_callback;
-        self->delivery_callback = callback;
-        callback = NULL;
-    }
-    Py_END_CRITICAL_SECTION();
-    Py_XDECREF(callback);
-    Py_XDECREF(old_callback);
-    return ret;
 }
 
 static PyObject *UringApiRing_get_exception_handler(UringApiRing *self, void *closure) {
@@ -663,9 +699,9 @@ static PyMethodDef UringApiRing_methods[] = {
      "is how many SQEs liburing had not yet copied (sqe_tail minus its\n"
      "userspace head). A copy of nothing adds nothing, and the count is not\n"
      "how many the kernel thread has still not issued.\n"
-     "main is the owning thread: submit(), the\n"
-     "flush ring.wait() does before harvest (and after its callback), and the\n"
-     "submit() a host does before wait_idle. wait_idle itself does not enter.\n"
+     "main is the owning thread: submit(), and the flush ring.wait() does\n"
+     "before harvest, after its callback, and before it parks while workers\n"
+     "call the callback. An empty queue does not enter.\n"
      "poll() does not submit. worker is the serve_completions harvest flush,\n"
      "and one enter after a serve_completions callback when that thread\n"
      "prepared a waitable SQE and the unique waiter is already held. A handler\n"
@@ -705,8 +741,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "once when it prepared a waitable SQE and the unique waiter is already "
      "held. The whole queue is entered, so a non-waitable already queued rides "
      "along. A handler that prepared only non-waitables does not submit. Once "
-     "the host has blocked in wait_idle with a timeout other "
-     "than zero, or opened a note_driver_waiting span, the host must also be "
+     "the host has blocked in wait() with a timeout other "
+     "than zero while workers call the callback, or opened a note_driver_waiting span, the host must also be "
      "inside that span. Before that first block the sleep flag is ignored. A "
      "callback that queued nothing does not submit. After the latch, a callback "
      "that runs while the host is outside that wait does not submit either: the "
@@ -721,7 +757,10 @@ static PyMethodDef UringApiRing_methods[] = {
      "publishes SQEs already in the queue and never raises "
      "SubmissionQueueFull."},
     {"serve_completions", (PyCFunction)UringApiRing_serve_completions, METH_NOARGS,
-     "Serve completions until stop_serving is called."},
+     "Serve completions until stop_serving is called. With a callback and "
+     "deliver_on_worker (the default), the worker calls the callback and "
+     "wait() parks until break_wait. With deliver_on_worker false, or with "
+     "no callback, the worker packages the completion and wait() delivers it."},
     {"stop_serving", (PyCFunction)UringApiRing_stop_serving, METH_NOARGS, "Ask completion workers to stop."},
     {"reset_serving", (PyCFunction)UringApiRing_reset_serving, METH_NOARGS, "Clear the completion service stop flag."},
     {"create_buf_group", _PyCFunction_CAST(UringApiRing_create_buf_group), URING_API_METH_KEYWORDS,
@@ -958,27 +997,19 @@ static PyMethodDef UringApiRing_methods[] = {
     {"prepare_socket", _PyCFunction_CAST(UringApiRing_prepare_socket), URING_API_METH_KEYWORDS,
      "Construct and prepare a socket creation (convenience for construct_socket + prepare)."},
     {"break_wait", (PyCFunction)UringApiRing_break_wait, METH_NOARGS,
-     "Open the wait_idle park immediately. When completion service is idle, latch a sync "
+     "Open the park inside wait() immediately. When completion service is idle, latch a sync "
      "ring.wait()/poll() wake and post a NOP only if that wait is already inside io_uring_enter "
      "(no Completion object; tagged wake user_data). Skipped while serve workers own reaping. "
      "With skip_owner_break_wait (default, fixed at construction), a call from the thread that "
      "created the ring does nothing: that thread looks at queued work before it parks. "
      "Ring(skip_owner_break_wait=False) keeps the latch, including a call that arrives before "
-     "another thread parks in wait() or wait_idle(). stop_serving still posts a NOP "
+     "another thread parks in wait(). stop_serving still posts a NOP "
      "to kick the unique waiter. NOP failure still succeeds after signalling."},
-    {"wait_idle", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS,
-     "Host-side park until break_wait/close or timeout. Returns True if signalled, False on timeout. "
-     "SIGINT during a blocking park raises KeyboardInterrupt. Any other interrupt "
-     "returns False and leaves the gate closed. "
-     "At most one concurrent waiter; many break_wait callers may signal the same park. "
-     "Marks the host as inside its blocking wait for the duration of the acquire. "
-     "A timeout of None or greater than zero latches driver_blocks. A zero timeout "
-     "is a poll and does not."},
     {"note_driver_waiting", (PyCFunction)UringApiRing_note_driver_waiting, METH_O,
-     "True or False. The host calls True before the submit that precedes a blocking "
-     "wait_idle, and False after that wait returns. Nested with the mark wait_idle "
-     "itself takes around the acquire. True also latches driver_blocks. Once that "
-     "latch is set, a callback submits only while this span or wait_idle is held, "
+     "True or False. A host that parks outside the ring calls True before that park "
+     "and False after it returns. wait() nests the same count while it parks and "
+     "workers call the callback. True also latches driver_blocks. Once that latch "
+     "is set, a callback submits only while this span or that wait() is held, "
      "because the host will submit again on the next blocking wait. Before the "
      "latch, the sleep flag is ignored. False without a matching True raises "
      "ValueError. False does not clear the latch."},
@@ -1006,7 +1037,13 @@ static PyMethodDef UringApiRing_methods[] = {
      "a tail it is already on. wait() does not flush merely because the "
      "queue is full. A timed "
      "wait keeps its original deadline and parks again with the time still "
-     "left. A peek still returns."},
+     "left. A peek still returns. While workers are calling the callback, wait() "
+     "publishes the queue and parks until break_wait or the timeout. It does "
+     "not reap, and "
+     "it returns None. A zero timeout publishes and returns. When "
+     "deliver_on_worker is false, or no callback is set, those workers "
+     "package completions and this wait delivers them on the calling thread. "
+     "That wait does not reap."},
     {"__enter__", (PyCFunction)UringApiRing_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)UringApiRing_exit, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}};
@@ -1019,10 +1056,10 @@ static PyGetSetDef UringApiRing_getset[] = {
     {"closed", (getter)UringApiRing_get_closed, NULL, NULL, NULL},
     {"running", (getter)UringApiRing_get_running, NULL, NULL, NULL},
     {"driver_waiting", (getter)UringApiRing_get_driver_waiting, NULL,
-     "True while the host is inside wait_idle or a note_driver_waiting span.", NULL},
+     "True while wait() is parked and workers are calling the callback, or during a note_driver_waiting span.", NULL},
     {"driver_blocks", (getter)UringApiRing_get_driver_blocks, NULL,
-     "True after the host has blocked in wait_idle with a timeout other than zero, "
-     "or has called note_driver_waiting(True). Stays true. A zero timeout does not set it.",
+     "True after wait() has blocked with a timeout other than zero while workers "
+     "call the callback, or after note_driver_waiting(True). Stays true. A zero timeout does not set it.",
      NULL},
     {"auto_submit", (getter)UringApiRing_get_auto_submit, NULL,
      "Fixed at construction (default true). Independent of make_room. When "
@@ -1041,14 +1078,23 @@ static PyGetSetDef UringApiRing_getset[] = {
      "FIFO copy that completion starts, still flush. "
      "An enter the kernel rejects is OSError.",
      NULL},
+    {"deliver_on_worker", (getter)UringApiRing_get_deliver_on_worker, NULL,
+     "Fixed at construction (default true). When true, a serve_completions "
+     "worker calls the delivery callback and wait() parks until break_wait. "
+     "When false, or when no callback is installed, the worker packages the "
+     "completion and the thread in wait() delivers it.",
+     NULL},
     {"skip_owner_break_wait", (getter)UringApiRing_get_skip_owner_break_wait, NULL,
      "Fixed at construction (default true). When true, break_wait() from the thread that "
      "created the ring does nothing. That thread looks at queued work before it parks, so a "
      "wake from itself only adds an empty wait. Pass false when another thread will wait() "
-     "or wait_idle() and this thread must arm that wake before the other thread parks. The "
+     "and this thread must arm that wake before the other thread parks. The "
      "latch sticks if it arrives first. stop_serving still posts a NOP.",
      NULL},
-    {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},
+    {"callback", (getter)UringApiRing_get_callback, NULL,
+     "Fixed at construction (default None). None means wait() returns the "
+     "ready list. A callable is the delivery callback for the life of the ring.",
+     NULL},
     {"exception_handler", (getter)UringApiRing_get_exception_handler, (setter)UringApiRing_set_exception_handler, NULL,
      NULL},
     {"nowait_error_handler", (getter)UringApiRing_get_nowait_error_handler,

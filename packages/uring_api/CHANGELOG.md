@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- With no workers, ``wait()`` reaps. While ``serve_completions`` workers
+  are calling the callback (``deliver_on_worker``, the default), ``wait()``
+  publishes the queue and parks until ``break_wait``. It returns ``None``
+  and does not reap. A zero timeout publishes and returns. Pass
+  ``deliver_on_worker=False``, or serve with no callback, and the worker
+  packages the completion while ``wait()`` delivers it: the callback runs
+  on that thread, or ``wait()`` returns the list.
 - ``ACCEPT_TCP_NODELAY`` in the ``prepare_accept`` / ``prepare_accept_multishot``
   flags word. The bit is removed before ``accept4``. On success the extension
   sets ``TCP_NODELAY`` before the accepted fd is delivered, including a
@@ -35,11 +42,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``skip_success`` failure does not mark the fd. An idle fd does not park
   those operations.
 
+### Changed
+
+- ``Ring.callback`` and ``Ring.deliver_on_worker`` are constructor arguments.
+  They stay fixed for the life of the ring. ``callback=None`` (the default)
+  is pull mode: ``wait()`` returns the ready list. ``deliver_on_worker``
+  still defaults to true. Assigning or deleting either attribute raises
+  ``AttributeError``. A C caller that needs a Python callback, or
+  ``deliver_on_worker=False``, constructs the ring with a Python ``Ring()``
+  call. ``ring_set_c_callback()`` is unchanged.
+
+### Removed
+
+- The C API ``ring_set_callback`` slot. The Python callback is
+  ``Ring(callback=...)``. The capsule ABI stays 1. Rebuild a C client that
+  cached ``offsetof``.
+- ``Ring.wait_idle()`` and the C API ``ring_wait_idle`` slot. A host that
+  parks outside the ring uses ``note_driver_waiting()``. The capsule ABI
+  stays 1. Rebuild a C client that cached ``offsetof``.
+
 ### Fixed
 
-- ``wait_idle()`` delivers ``KeyboardInterrupt`` when ``SIGINT`` interrupts
-  the park, including a park with no timeout. Any other interrupt returns
-  false and leaves the gate closed.
+- ``wait()`` delivers ``KeyboardInterrupt`` when ``SIGINT`` interrupts
+  the park while workers are calling the callback, including a park with
+  no timeout. Any other interrupt returns and leaves the gate closed.
 - Cancelling an in-flight ``send_all`` sets abandon before the cancel
   is queued. The leg completion reads that bit under the ring lock
   before it arms another send, so a cancel from another thread is not
@@ -133,7 +159,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ``skip_owner_break_wait`` is fixed when the ring is created. The default
   stays true, so ``break_wait()`` from the creating thread does nothing.
   ``Ring(skip_owner_break_wait=False)`` keeps that wake sticky for a later
-  ``wait()`` or ``wait_idle()`` on another thread. Assigning the attribute
+  ``wait()`` on another thread. Assigning the attribute
   raises ``AttributeError``. ``URING_API_SKIP_OWNER_BREAK_WAIT`` no longer
   overrides the constructor.
 - With ``auto_submit`` off, the application calls ``submit()`` for SQEs
@@ -214,7 +240,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a waitable SQE. That waiter flushes, then blocks in
   ``io_uring_wait_cqe``. Work the callback queued afterwards — the next
   send, or a send-all's first leg — used to sit in the userspace queue.
-  The host parked in ``wait_idle`` does not submit again until something
+  The host parked in ``wait()`` does not submit again until something
   completes, so the operation never started. Free-threaded builds hit
   this whenever a callback arms the next operation. A callback that
   drops the GIL before ``prepare()`` can hit it on a GIL build too.
@@ -222,8 +248,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   callback share that single enter. The thread counts waitable SQEs it
   committed during the handling. A callback that committed none does
   not enter, so another thread's queued SQEs stay for the harvest flush
-  or for ``submit()``. Once the host has blocked in ``wait_idle`` with
-  a timeout other than zero, or opened a ``note_driver_waiting(True)``
+  or for ``submit()``. Once the host has blocked in ``wait()`` with
+  a timeout other than zero while workers call the callback, or opened a ``note_driver_waiting(True)``
   span, that enter also requires the host to be inside the span. The
   host submits on the way into the next blocking wait, so the callback
   leaves the queue alone while the host is running. Until that first

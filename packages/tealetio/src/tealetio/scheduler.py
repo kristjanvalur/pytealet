@@ -473,7 +473,7 @@ class BaseDrivingMixin:
         asyncio ``_run_once`` sets ``select`` timeout 0 when ``_ready`` is
         non-empty so leftover callbacks do not sleep on the IO wait. Drain
         snapshots ``_ready_callbacks`` (``len()`` at entry); items queued
-        during that drain must not go through a blocking ``wait_idle`` /
+        during that drain must not go through a blocking ``ring.wait`` /
         ``break_wait`` even if their wake was already consumed. In-flight IO
         and executor jobs are *not* local ready work.
         """

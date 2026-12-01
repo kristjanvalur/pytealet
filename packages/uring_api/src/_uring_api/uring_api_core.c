@@ -600,6 +600,7 @@ void delivery_mark_exited(UringApiRing *self) {
     if (self->delivery_active_workers == 0 && self->receive_state == URING_API_RECEIVE_DELIVERING) {
         self->receive_state = URING_API_RECEIVE_IDLE;
     }
+    atomic_store_explicit(&self->marshal_workers, self->delivery_active_workers, memory_order_release);
     Py_END_CRITICAL_SECTION();
 }
 

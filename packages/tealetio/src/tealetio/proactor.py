@@ -807,8 +807,18 @@ def _resolve_uring_cq_entries(sq_entries: int, cq_entries: int | None) -> int:
     return max(DEFAULT_URING_CQ_ENTRIES, sq_entries * 2)
 
 
-def _default_uring_ring_factory(entries: int, flags: int, cq_entries: int | None = None) -> _UringRing:
-    return uring_api.Ring(entries=entries, flags=flags, cq_entries=_resolve_uring_cq_entries(entries, cq_entries))
+def _default_uring_ring_factory(
+    entries: int,
+    flags: int,
+    cq_entries: int | None = None,
+    callback: Callable[..., object] | None = None,
+) -> _UringRing:
+    return uring_api.Ring(
+        entries=entries,
+        flags=flags,
+        cq_entries=_resolve_uring_cq_entries(entries, cq_entries),
+        callback=callback,
+    )
 
 
 def _check_recv_timeout(timeout: float) -> None:
@@ -2708,18 +2718,19 @@ class UringProactor(ProactorBase):
 
     Default mode starts Python completion service threads that call
     ``ring.serve_completions()`` and deliver via ``Ring.callback``. Sync
-    ``wait()`` parks on ``ring.wait_idle()`` until workers deliver and
-    ``wake_wait()`` → ``ring.break_wait()`` opens that park. Async
-    ``wait_async()`` parks on an ``EventWakeupManager`` (same shape as
-    ``ThreadedSelectorProactor``) — workers already own CQ reaping, so the
-    asyncio loop need not service the ring.
+    ``wait()`` calls ``ring.wait()``. With workers calling the
+    callback, that call publishes the queue and parks until
+    ``wake_wait()`` → ``ring.break_wait()``. Async ``wait_async()`` parks
+    on an ``EventWakeupManager`` (same shape as ``ThreadedSelectorProactor``)
+    — workers already own CQ reaping, so the asyncio loop need not service
+    the ring.
 
     With ``completion_threads=0`` (see also ``SyncUringProactor``), there are no
-    service threads: sync ``wait()`` blocks in ``ring.wait()`` and runs the same
-    completion processor on the calling thread. Async ``wait_async()`` runs that
-    same ``ring.wait`` path in a thread-pool executor so the event-loop thread
-    is not blocked while still reaping CQEs. ``wake_wait()`` still calls
-    ``break_wait()`` (internal NOP) so a blocked inline reaper can return.
+    service threads: ``ring.wait()`` reaps and runs the completion
+    processor on the calling thread. Async ``wait_async()`` runs that path in
+    a thread-pool executor so the event-loop thread is not blocked while still
+    reaping CQEs. ``wake_wait()`` still calls ``break_wait()`` (internal NOP)
+    so a blocked inline reaper can return.
     """
 
     def __init__(
@@ -2734,13 +2745,17 @@ class UringProactor(ProactorBase):
     ) -> None:
         if completion_threads < 0:
             raise ValueError("completion_threads must be non-negative")
-        if ring_factory is None:
-            ring_factory = _default_uring_ring_factory
         super().__init__()
-        if ring_factory is _default_uring_ring_factory:
-            self._ring = ring_factory(entries, flags, cq_entries)
+        if ring_factory is None or ring_factory is _default_uring_ring_factory:
+            self._ring = _default_uring_ring_factory(
+                entries,
+                flags,
+                cq_entries,
+                self._deliver_uring_completion,
+            )
         else:
             self._ring = ring_factory(entries, flags)
+            self._ring.callback = self._deliver_uring_completion
         try:
             self._capabilities = uring_api.probe(entries=entries, flags=flags)
         except (OSError, RuntimeError, NotImplementedError):
@@ -2772,17 +2787,17 @@ class UringProactor(ProactorBase):
         # IORING_BUF_RING is 5.19; IORING_RECV_MULTISHOT is 6.0 and requires it.
         # Synthetic pools are only for kernels without buf rings — never for multishot.
         self._provided_buffers_supported = bool(self._capabilities.get("IORING_BUF_RING", False))
-        # inline: driver thread reaps via ring.wait() (callback delivers in-process).
-        # threaded: workers serve_completions() → same callback off the driver;
-        # driver parks on ring.wait_idle() until wake_wait → break_wait.
+        # no workers: this thread reaps inside ring.wait().
+        # workers that call the callback: wait() publishes and parks until
+        # wake_wait → break_wait.
         self._inline_completions = completion_threads == 0
-        # threaded async wait only: workers own CQ; EventWakeupManager mirrors
-        # ThreadedSelectorProactor (no ring.wait on an executor thread).
+        # workers own the CQ, so async wait parks on an event rather than
+        # calling ring.wait() on an executor thread.
         self._completed_wait: EventWakeupManager | None = None if self._inline_completions else EventWakeupManager()
-        self._ring.callback = self._deliver_uring_completion
         self._ring.nowait_error_handler = self._on_nowait_error
-        # bind once: avoid a mode check on every scheduler wait() / wait_async()
-        self.wait = self._wait_inline if self._inline_completions else self._wait_workers
+        # sync wait is ring.wait(). async reaps on an executor when there
+        # are no workers, and parks on the event when there are.
+        self.wait = self._wait_on_ring
         self.wait_async = self._wait_async_inline if self._inline_completions else self._wait_async_workers
         self._service_threads = [
             threading.Thread(target=self._service_thread_main, name=f"tealetio-uring-{index}")
@@ -2799,8 +2814,9 @@ class UringProactor(ProactorBase):
             for thread in self._service_threads:
                 if thread.is_alive():
                     thread.join()
-            # drop proactor ↔ ring cycles (bound methods / hooks) before close
-            self._ring.callback = None
+            # callback is fixed on Ring. fakes still drop the hook.
+            if not isinstance(self._ring, uring_api.Ring):
+                self._ring.callback = None
             self._ring.nowait_error_handler = None
             self._ring.exception_handler = None
             self._ring.close()
@@ -3019,8 +3035,10 @@ class UringProactor(ProactorBase):
             except (OSError, RuntimeError, ValueError):
                 pass
         self.wake_wait()
-        # drop proactor ↔ ring cycles (bound methods / hooks) before close
-        self._ring.callback = None
+        # callback is fixed on Ring. the bound method is a cycle, and the
+        # ring's GC visit drops it. fakes still clear the hook.
+        if not isinstance(self._ring, uring_api.Ring):
+            self._ring.callback = None
         self._ring.nowait_error_handler = None
         self._ring.exception_handler = None
         # a lone nowait close is not waitable, so wait() never enters it.
@@ -3042,11 +3060,11 @@ class UringProactor(ProactorBase):
     def wake_wait(self) -> None:
         """Unblock sync ``wait`` and threaded async ``wait_async``.
 
-        Always calls ``ring.break_wait()``: opens ``wait_idle`` (threaded sync)
-        or submits an internal NOP when completion service is idle (inline
-        ``ring.wait()`` on an empty CQ). With service workers the NOP is
-        skipped. Threaded mode also signals ``EventWakeupManager`` for
-        ``wait_async`` parkers that do not sit on the ring.
+        Always calls ``ring.break_wait()``: opens the park inside threaded
+        ``ring.wait()``, or submits an internal NOP when completion service
+        is idle (inline ``ring.wait()`` on an empty CQ). With service workers
+        the NOP is skipped. Threaded mode also signals ``EventWakeupManager``
+        for ``wait_async`` parkers that do not sit on the ring.
         """
 
         try:
@@ -3057,55 +3075,21 @@ class UringProactor(ProactorBase):
         if completed is not None:
             completed.wakeup()
 
-    def _wait_inline(self, deadline: float | None = None) -> None:
-        """Block in ``ring.wait``; delivery runs via the registered ring callback.
+    def _wait_on_ring(self, deadline: float | None = None) -> None:
+        """Block in ``ring.wait`` whether or not completion workers are running.
 
-        ``ring.wait`` flushes prepared SQEs itself when this thread may submit
-        and ``sq_waitable`` is set. A cancel sets that bit unless it is nowait
-        and the target is a ``recv_multishot`` with ``no_deliver_multi``.
-        No separate ``ring.submit()`` before wait.
+        No workers: ``wait`` reaps and runs the callback on this thread.
+        Workers that call the callback: ``wait`` publishes the queue and
+        parks until ``break_wait``. A zero deadline publishes and returns.
+        With no workers it also peeks the completion queue.
+
+        One host parks at a time. Do not park a second thread on the same ring.
 
         Wait after ``close()`` is undefined (misuse), not a recovery path.
         Submit methods likewise skip ``_check_open()``; the closed ring fails.
         """
 
-        # deadline==0: one non-blocking harvest (selector wait(0) analogue)
-        # callback mode: wait delivers non-empty batches and returns None
         self._ring.wait(self._timeout_until_deadline(deadline))
-
-    def _wait_workers(self, deadline: float | None = None) -> None:
-        """Park on ``ring.wait_idle`` while completion workers own CQ reaping.
-
-        The ring idle park allows many ``wake_wait`` / ``break_wait`` signallers
-        but only one concurrent waiter — the proactor driver. Do not park a
-        second host (or dual ``wait`` / ``wait_async`` threads) on the same ring.
-
-        Always flush prepared SQEs first (including ``deadline == 0`` / expired
-        timeout) so workers blocked in ``wait_cqe`` see new work, cancels, and
-        poll_removes. Then park only when there is time left.
-
-        Wait after ``close()`` is undefined (misuse); same as ``_wait_inline``.
-        """
-
-        # a poll returns to the scheduler, which will submit again. do not
-        # tell workers the driver is stuck in the park.
-        if deadline == 0:
-            self._ring.submit()
-            return
-
-        timeout = self._timeout_until_deadline(deadline)
-        if timeout == 0:
-            self._ring.submit()
-            return
-        # span the submit and the park. a worker that fills an SQE in
-        # either half still enters: after the submit the host will not
-        # publish again until this call returns.
-        self._ring.note_driver_waiting(True)
-        try:
-            self._ring.submit()
-            self._ring.wait_idle(timeout)
-        finally:
-            self._ring.note_driver_waiting(False)
 
     async def _wait_async_inline(self, deadline: float | None = None) -> None:
         """Inline mode: reap CQEs via ``ring.wait`` on an executor thread.
@@ -3137,9 +3121,9 @@ class UringProactor(ProactorBase):
         wakeup when ``wake_wait()`` runs (via ``call_soon_threadsafe`` →
         ``break_wait`` path, or direct ``wake_wait``).
 
-        Always flush prepared SQEs first (same as ``_wait_workers``), including
-        zero-timeout polls, then park only when there is time left. A blocking
-        park marks the driver asleep across that submit, same as ``_wait_workers``.
+        Always flush prepared SQEs first, including zero-timeout polls, then
+        park only when there is time left. A blocking park marks the driver
+        asleep across that submit. Sync ``wait`` does this inside ``ring.wait``.
         """
 
         if deadline == 0:
@@ -3734,7 +3718,7 @@ class UringProactor(ProactorBase):
             assert type(op) is tuple
             _run_cqe_handler(completion, op)
             delivered = True
-        # threaded mode: workers deliver off the driver; open wait_idle via break_wait.
+        # threaded mode: workers already delivered; break_wait opens ring.wait().
         # inline mode: the driver is already inside wait() processing this CQE.
         if not self._inline_completions and not delivered and not self.has_pending_operations():
             self.wake_wait()

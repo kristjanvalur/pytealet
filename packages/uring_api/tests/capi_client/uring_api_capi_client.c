@@ -1217,12 +1217,12 @@ static int client_exec(PyObject *module) {
         !api->ring_construct_openat || !api->ring_construct_statx || !api->ring_construct_statx_fdsize ||
         !api->statx_st_size || !api->ring_construct_socket || !api->ring_prepare || !api->completion_prepared ||
         !api->completion_skip_success || !api->completion_set_skip_success || !api->ring_break_wait ||
-        !api->ring_wait || !api->ring_set_callback || !api->ring_set_exception_handler || !api->ring_set_c_callback ||
+        !api->ring_wait || !api->ring_set_exception_handler || !api->ring_set_c_callback ||
         !api->ring_serve_completions || !api->ring_stop_serving || !api->ring_reset_serving || !api->completion_check ||
         !api->completion_user_data || !api->completion_res || !api->completion_flags || !api->completion_sequence ||
         !api->completion_result || !api->completion_kind || !api->completion_set_user_data ||
         !api->ring_set_nowait_error_handler || !api->ring_submit || !api->ring_auto_submit ||
-        !api->ring_pending_count || !api->completion_set_sequence || !api->ring_wait_idle ||
+        !api->ring_pending_count || !api->completion_set_sequence ||
         !api->completion_take_user_data || !api->completion_skip_all || !api->completion_set_skip_all ||
         !api->ring_poll || !api->ring_stats || !api->completion_arm_link_timeout || !api->ring_make_room ||
         !api->ring_abort_queue) {

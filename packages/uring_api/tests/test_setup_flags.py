@@ -289,8 +289,7 @@ def test_defer_taskrun_rejects_cross_thread_serve_completions():
     require_setup_flags(flags)
     reader, writer = connected_tcp_pair()
     try:
-        with uring_api.Ring(entries=4, flags=flags) as ring:
-            ring.callback = lambda _completion: None
+        with uring_api.Ring(entries=4, flags=flags, callback=lambda _completion: None) as ring:
             ring.prepare_recv(reader.fileno(), bytearray(8))
             errors: list[OSError] = []
 

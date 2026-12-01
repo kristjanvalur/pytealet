@@ -139,8 +139,7 @@ def test_ring_poll_remove_nowait_no_completion():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring() as ring:
-            ring.callback = on_complete
+        with uring_api.Ring(callback=on_complete) as ring:
             handle = ring.prepare_poll_multishot(reader.fileno(), select.POLLIN, object())
             assert ring.prepare_poll_remove_nowait(handle) is None
             writer.send(b"z")
