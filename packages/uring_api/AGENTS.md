@@ -558,6 +558,9 @@ get_sqe_try/re-validate protocol across prepare).
   is installed, those workers package each completion and `wait()` delivers
   it on the calling thread (callback there, or the returned list). That
   wait does not reap either. With a callback it parks again after the batch.
+  The cond wait returns about every 100ms to check signals, including a
+  wait with no timeout. `PyErr_CheckSignals()` ends the wait when it sets
+  an exception.
   The idle gate is private to the worker-callback park and to
   `note_driver_waiting`. Join worker threads and call `stop_serving()` before `close()`.
 - Delivery callback exceptions invoke `exception_handler` when set; handler

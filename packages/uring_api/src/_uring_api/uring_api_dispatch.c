@@ -2020,6 +2020,11 @@ int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallb
     return ret;
 }
 
+/* 100ms. an idle packaged wait is not a poll loop. PyErr_CheckSignals()
+ * still runs, so a handler that sets an exception ends the wait. the
+ * queue stays on the condvar. */
+#define URING_API_MARSHAL_SIGNAL_SLICE_NS 100000000L
+
 /* 1 if *deadline is due, 0 if time remains, -1 if the clock fails. */
 static int timespec_reached(const struct timespec *deadline) {
     struct timespec now;
@@ -2029,6 +2034,32 @@ static int timespec_reached(const struct timespec *deadline) {
     }
     if (now.tv_sec > deadline->tv_sec || (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec)) {
         return 1;
+    }
+    return 0;
+}
+
+/* Next cond wait. 1 if the caller deadline is already due. 0 and *slice is
+ * the sooner of that deadline and now+100ms, or now+100ms when there is no
+ * deadline. -1 if the clock fails. */
+static int marshal_signal_slice(struct timespec *slice, const struct timespec *deadline, int have_deadline) {
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return -1;
+    }
+    if (have_deadline &&
+        (now.tv_sec > deadline->tv_sec || (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec))) {
+        return 1;
+    }
+    slice->tv_sec = now.tv_sec;
+    slice->tv_nsec = now.tv_nsec + URING_API_MARSHAL_SIGNAL_SLICE_NS;
+    if (slice->tv_nsec >= 1000000000L) {
+        slice->tv_sec++;
+        slice->tv_nsec -= 1000000000L;
+    }
+    if (have_deadline && (slice->tv_sec > deadline->tv_sec ||
+                          (slice->tv_sec == deadline->tv_sec && slice->tv_nsec > deadline->tv_nsec))) {
+        *slice = *deadline;
     }
     return 0;
 }
@@ -2205,7 +2236,8 @@ static void marshal_wait_end(UringApiRing *self) {
 /* Workers already reaped. Block until they have packaged something, the
  * service exits, break_wait latches, or the timeout passes. A callback
  * runs on this thread and does not end the wait. No callback returns
- * the list after one batch. */
+ * the list after one batch. The cond wait is sliced so
+ * PyErr_CheckSignals() can raise. */
 static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     UringApiCompletionCallback c_callback = NULL;
     void *c_callback_user_data = NULL;
@@ -2241,6 +2273,8 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
         size_t cap = 0;
         int clock_failed = 0;
         int woke = 0;
+        int interrupted = 0;
+        int unlocked = 0;
 
         for (;;) {
             if (marshal_detach(self, &detached, &head, &count, &cap)) {
@@ -2261,27 +2295,41 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
             if (atomic_load_explicit(&self->marshal_workers, memory_order_acquire) == 0) {
                 break;
             }
-            if (have_deadline) {
-                int reached = timespec_reached(&deadline);
+            {
+                struct timespec slice;
+                int slice_ret;
 
-                if (reached < 0) {
+                slice_ret = marshal_signal_slice(&slice, &deadline, have_deadline);
+                if (slice_ret < 0) {
                     clock_failed = 1;
                     break;
                 }
-                if (reached) {
+                if (slice_ret > 0) {
                     break;
                 }
                 Py_BEGIN_ALLOW_THREADS;
-                pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &deadline);
+                pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &slice);
                 Py_END_ALLOW_THREADS;
+                /* drop the mutex before the signal handler can re-enter. */
+                pthread_mutex_unlock(&self->cqe_mu);
+                if (PyErr_CheckSignals() < 0) {
+                    interrupted = 1;
+                    unlocked = 1;
+                    break;
+                }
+                pthread_mutex_lock(&self->cqe_mu);
                 continue;
             }
-            Py_BEGIN_ALLOW_THREADS;
-            pthread_cond_wait(&self->cqe_cv, &self->cqe_mu);
-            Py_END_ALLOW_THREADS;
         }
-        pthread_mutex_unlock(&self->cqe_mu);
+        if (!unlocked) {
+            pthread_mutex_unlock(&self->cqe_mu);
+        }
 
+        if (interrupted) {
+            marshal_wait_end(self);
+            Py_XDECREF(py_callback);
+            return NULL;
+        }
         if (clock_failed) {
             marshal_wait_end(self);
             Py_XDECREF(py_callback);

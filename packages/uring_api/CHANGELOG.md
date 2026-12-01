@@ -70,6 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A ``wait()`` that delivers packaged completions checks for signals
+  about every 100ms, including a wait with no timeout. A signal handler
+  that sets an exception ends the wait with that exception.
 - ``wait()`` delivers ``KeyboardInterrupt`` when ``SIGINT`` interrupts
   the park while workers are calling the callback, including a park with
   no timeout. Any other interrupt returns and leaves the gate closed.

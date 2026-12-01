@@ -195,6 +195,47 @@ def test_ring_wait_sigint_raises_keyboardinterrupt_while_workers_call_the_callba
         signal.signal(signal.SIGINT, previous)
 
 
+def test_ring_wait_sigint_raises_keyboardinterrupt_while_workers_package():
+    """A packaged wait() returns the exception PyErr_CheckSignals() set.
+
+    The default SIGINT handler sets KeyboardInterrupt. The slice is 100ms.
+    """
+
+    require_uring()
+
+    previous = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with uring_api.Ring() as ring:
+            worker = threading.Thread(target=ring.serve_completions)
+            worker.start()
+            try:
+                wait_until_running(ring)
+                done = threading.Event()
+
+                def interrupt() -> None:
+                    time.sleep(0.05)
+                    os.kill(os.getpid(), signal.SIGINT)
+                    done.wait(2.0)
+
+                thread = threading.Thread(target=interrupt, daemon=True)
+                started = time.monotonic()
+                thread.start()
+                with pytest.raises(KeyboardInterrupt):
+                    ring.wait(None)
+                elapsed = time.monotonic() - started
+                done.set()
+                thread.join(1.0)
+                assert elapsed < 1.0
+                assert ring.wait(0) == []
+            finally:
+                ring.stop_serving()
+                worker.join(1.0)
+            assert not worker.is_alive()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def test_ring_wait_signal_without_exception_returns_while_workers_call_the_callback():
     """A handler that returns ends the park and leaves the gate closed."""
 
