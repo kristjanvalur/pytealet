@@ -798,7 +798,13 @@ def _leased_synthetic_memoryview(data: bytes | bytearray, pool: SyntheticRecvBuf
     return memoryview(_LeasedChunk(payload, pool))
 
 
-_UringRingFactory = Callable[[int, int], _UringRing]
+class _UringRingFactory(Protocol):
+    def __call__(
+        self,
+        entries: int,
+        flags: int,
+        callback: Callable[..., object] | None = None,
+    ) -> _UringRing: ...
 
 
 def _resolve_uring_cq_entries(sq_entries: int, cq_entries: int | None) -> int:
@@ -2756,8 +2762,7 @@ class UringProactor(ProactorBase):
                 self._deliver_uring_completion,
             )
         else:
-            self._ring = ring_factory(entries, flags)
-            self._ring.callback = self._deliver_uring_completion
+            self._ring = ring_factory(entries, flags, callback=self._deliver_uring_completion)
         try:
             self._capabilities = uring_api.probe(entries=entries, flags=flags)
         except (OSError, RuntimeError, NotImplementedError):
