@@ -88,8 +88,13 @@ def test_worker_packages_and_wait_invokes_the_callback_on_the_waiter():
                 ring.submit()
                 writer.send(b"abc")
                 assert ring.wait(1.0) is None
-                assert ring.stats()["wait_calls"] == 0
-                assert ring.stats()["wait_back_cqes"] >= 1
+                stats = ring.stats()
+                assert stats["wait_calls"] == 0
+                # same sample window as a packaged wait with no callback:
+                # wait_back_cqes lands after the wake.
+                assert stats["cqe"] >= 1
+                assert stats["wait_front_cqes"] == 0
+                assert 0 <= stats["cqe"] - stats["wait_back_cqes"] <= 1
             finally:
                 if threads:
                     _stop(ring, threads)
@@ -188,8 +193,12 @@ def test_wait_parks_until_break_wait_when_workers_invoke_the_callback():
                 host.join(1.0)
                 assert not host.is_alive()
                 assert results == [None]
-                assert ring.stats()["wait_calls"] == 0
-                assert ring.stats()["wait_back_cqes"] >= 1
+                stats = ring.stats()
+                assert stats["wait_calls"] == 0
+                # the callback runs before the reaper stores wait_back_cqes.
+                assert stats["cqe"] >= 1
+                assert stats["wait_front_cqes"] == 0
+                assert 0 <= stats["cqe"] - stats["wait_back_cqes"] <= 1
                 assert seen == [threads[0].ident]
             finally:
                 if threads:

@@ -1491,8 +1491,13 @@ def test_ring_serve_without_callback_packages_for_wait_when_available():
                 assert len(batch) == 1
                 assert batch[0].user_data == 404
                 assert batch[0].res == 4
-                assert ring.stats()["wait_calls"] == 0
-                assert ring.stats()["wait_back_cqes"] >= 1
+                stats = ring.stats()
+                assert stats["wait_calls"] == 0
+                # the reaper stores wait_back_cqes after it wakes this wait.
+                # a free-threaded stats() can see cqe one completion ahead.
+                assert stats["cqe"] >= 1
+                assert stats["wait_front_cqes"] == 0
+                assert 0 <= stats["cqe"] - stats["wait_back_cqes"] <= 1
             finally:
                 ring.stop_serving()
                 worker.join(1.0)
