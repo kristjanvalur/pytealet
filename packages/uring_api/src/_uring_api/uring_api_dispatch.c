@@ -2311,9 +2311,10 @@ static PyObject *wait_while_workers_serve(UringApiRing *self, int timeout_kind, 
                     unlocked = 1;
                     break;
                 }
-                Py_BEGIN_ALLOW_THREADS;
+                /* GIL is already held. lock after it, same order as
+                 * break_wait. locking inside ALLOW_THREADS would take
+                 * the GIL back while this mutex is held. */
                 pthread_mutex_lock(&self->cqe_mu);
-                Py_END_ALLOW_THREADS;
                 continue;
             }
         }
