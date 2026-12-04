@@ -45,6 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``break_wait`` from that callback, and the wait returns after the batch.
 - A custom ``ring_factory`` is called with the completion ``callback``.
   The factory passes that callable into ``Ring()``.
+- ``UringProactor`` creates the ring with ``workers=True`` when
+  ``completion_threads`` is greater than zero, and ``workers=False`` for
+  the inline reaper (``completion_threads=0``, including
+  ``SyncUringProactor``). A custom ``ring_factory`` must accept
+  ``workers``. ``wait()`` on a worker ring never reaps.
 - ``run_until_complete`` / ``arun_until_complete`` call ``stop()`` when the
   target finishes and then call ``run_forever`` / ``arun_forever``. A
   target that is already done returns its result without entering the loop.
