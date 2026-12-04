@@ -1002,8 +1002,10 @@ static PyMethodDef UringApiRing_methods[] = {
      "Open the park inside wait() immediately. When completion service is idle, latch a sync "
      "ring.wait()/poll() wake and post a NOP only if that wait is already inside io_uring_enter "
      "(no Completion object; tagged wake user_data). Skipped while serve workers own reaping. "
-     "With skip_owner_break_wait (default, fixed at construction), a call from the thread that "
-     "created the ring does nothing: that thread looks at queued work before it parks. "
+     "While the creating thread is inside a callback this wait() invoked, the call ends "
+     "that wait after the current batch and does not latch a wake. "
+     "With skip_owner_break_wait (default, fixed at construction), a call from that thread "
+     "otherwise does nothing: it looks at queued work before it parks. "
      "Ring(skip_owner_break_wait=False) keeps the latch, including a call that arrives before "
      "another thread parks in wait(). stop_serving still posts a NOP "
      "to kick the unique waiter. NOP failure still succeeds after signalling."},
@@ -1096,8 +1098,10 @@ static PyGetSetDef UringApiRing_getset[] = {
      NULL},
     {"skip_owner_break_wait", (getter)UringApiRing_get_skip_owner_break_wait, NULL,
      "Fixed at construction (default true). When true, break_wait() from the thread that "
-     "created the ring does nothing. That thread looks at queued work before it parks, so a "
-     "wake from itself only adds an empty wait. Pass false when another thread will wait() "
+     "created the ring does nothing, except during a callback that wait() is running on "
+     "that thread: the call ends the wait after the batch and does not latch a wake. "
+     "That thread looks at queued work before it parks, so a wake from itself only adds "
+     "an empty wait. Pass false when another thread will wait() "
      "and this thread must arm that wake before the other thread parks. The "
      "latch sticks if it arrives first. stop_serving still posts a NOP.",
      NULL},
