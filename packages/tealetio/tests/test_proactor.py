@@ -3149,8 +3149,8 @@ class TestUringProactor:
     def test_initializes_ring_with_entries_and_flags(self):
         created: list[_FakeUringRing] = []
 
-        def ring_factory(entries: int, flags: int) -> _FakeUringRing:
-            ring = _FakeUringRing(entries, flags)
+        def ring_factory(entries: int, flags: int, callback: object = None) -> _FakeUringRing:
+            ring = _FakeUringRing(entries, flags, callback=callback)
             created.append(ring)
             return ring
 
@@ -3161,6 +3161,8 @@ class TestUringProactor:
             assert proactor.ring.sq_entries == 32
             assert proactor.ring.cq_entries == 64
             assert created[0].flags == 7
+            assert created[0].callback.__self__ is proactor
+            assert created[0].callback.__func__ is UringProactor._deliver_uring_completion
         finally:
             proactor.close()
 
@@ -3557,8 +3559,8 @@ class TestUringProactor:
         async def run() -> bytes:
             created: list[_DeferredUringRing] = []
 
-            def ring_factory(entries: int, flags: int) -> _DeferredUringRing:
-                ring = _DeferredUringRing(entries, flags)
+            def ring_factory(entries: int, flags: int, callback: object = None) -> _DeferredUringRing:
+                ring = _DeferredUringRing(entries, flags, callback=callback)
                 created.append(ring)
                 return ring
 
@@ -4894,8 +4896,14 @@ class TestUringProactor:
         _patch_uring_capabilities(monkeypatch, IORING_BUF_RING=False, IORING_RECV_MULTISHOT=False)
 
         class _TrackingBufGroupRing(_FakeUringRing):
-            def __init__(self, entries: int, flags: int) -> None:
-                super().__init__(entries, flags)
+            def __init__(
+                self,
+                entries: int,
+                flags: int,
+                cq_entries: int | None = None,
+                callback: object = None,
+            ) -> None:
+                super().__init__(entries, flags, cq_entries, callback)
                 self.create_buf_group_calls = 0
 
             def create_buf_group(self, buffer_size: int, buffer_count: int) -> Any:
@@ -6677,8 +6685,8 @@ class TestProactorScheduler:
 
         created: list[_DeferredUringRing] = []
 
-        def ring_factory(entries: int, flags: int) -> _DeferredUringRing:
-            ring = _DeferredUringRing(entries, flags)
+        def ring_factory(entries: int, flags: int, callback: object = None) -> _DeferredUringRing:
+            ring = _DeferredUringRing(entries, flags, callback=callback)
             created.append(ring)
             return ring
 

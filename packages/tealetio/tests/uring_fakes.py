@@ -1569,8 +1569,14 @@ class _DeferredConnectUringRing(_FakeUringRing):
 
 
 class _DeferredSocketUringRing(_FakeUringRing):
-    def __init__(self, entries: int = 8, flags: int = 0) -> None:
-        super().__init__(entries, flags)
+    def __init__(
+        self,
+        entries: int = 8,
+        flags: int = 0,
+        cq_entries: int | None = None,
+        callback: object = None,
+    ) -> None:
+        super().__init__(entries, flags, cq_entries, callback)
         self.pending_socket: list[SimpleNamespace] = []
         self.last_socket_fd: int | None = None
 
@@ -1606,8 +1612,14 @@ class _DeferredSocketUringRing(_FakeUringRing):
 
 
 class _DeferredCreateSocketUringRing(_DeferredSocketUringRing):
-    def __init__(self, entries: int = 8, flags: int = 0) -> None:
-        super().__init__(entries, flags)
+    def __init__(
+        self,
+        entries: int = 8,
+        flags: int = 0,
+        cq_entries: int | None = None,
+        callback: object = None,
+    ) -> None:
+        super().__init__(entries, flags, cq_entries, callback)
         self.pending_connect: list[SimpleNamespace] = []
 
     def prepare_connect(self, fd: int, address: Any, user_data: object = None) -> SimpleNamespace:
@@ -1706,8 +1718,14 @@ def _ensure_deferred_connect_completed(ring: _DeferredCreateSocketUringRing) -> 
 
 
 class _DeferredUringRing(_FakeUringRing):
-    def __init__(self, entries: int = 8, flags: int = 0) -> None:
-        super().__init__(entries, flags)
+    def __init__(
+        self,
+        entries: int = 8,
+        flags: int = 0,
+        cq_entries: int | None = None,
+        callback: object = None,
+    ) -> None:
+        super().__init__(entries, flags, cq_entries, callback)
         self.pending_cancel_target: list[SimpleNamespace] = []
 
     def prepare_recv(self, fd: int, buf: Any, flags: int = 0, user_data: object = None) -> SimpleNamespace:
@@ -1785,8 +1803,14 @@ class _DeferredUringRing(_FakeUringRing):
 
 
 class _FailingPrepareUringRing(_DeferredUringRing):
-    def __init__(self, entries: int = 8, flags: int = 0) -> None:
-        super().__init__(entries, flags)
+    def __init__(
+        self,
+        entries: int = 8,
+        flags: int = 0,
+        cq_entries: int | None = None,
+        callback: object = None,
+    ) -> None:
+        super().__init__(entries, flags, cq_entries, callback)
         self.fail_next_prepare = False
         self.last_user_data: object | None = None
 
@@ -1834,8 +1858,14 @@ class _FailFirstPollUringRing(_FakeUringRing):
 class _FailSecondPollUringRing(_FakeUringRing):
     """First oneshot poll_many leg succeeds; next-leg prepare raises."""
 
-    def __init__(self, entries: int = 8, flags: int = 0) -> None:
-        super().__init__(entries, flags)
+    def __init__(
+        self,
+        entries: int = 8,
+        flags: int = 0,
+        cq_entries: int | None = None,
+        callback: object = None,
+    ) -> None:
+        super().__init__(entries, flags, cq_entries, callback)
         self._poll_count = 0
 
     def prepare_poll(self, fd: int, mask: int, user_data: object = None) -> SimpleNamespace:

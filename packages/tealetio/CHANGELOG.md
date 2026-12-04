@@ -40,7 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ``UringProactor`` sync ``wait()`` calls ``ring.wait()``. With workers
   calling the callback, that parks until ``break_wait``. ``wait_async()``
   parks on the event wakeup while those workers run, and reaps on an
-  executor when ``completion_threads`` is 0.
+  executor when ``completion_threads`` is 0. An inline completion
+  callback does not end ``ring.wait()``. The scheduler calls
+  ``break_wait`` from that callback, and the wait returns after the batch.
+- A custom ``ring_factory`` is called with the completion ``callback``.
+  The factory passes that callable into ``Ring()``.
 - ``run_until_complete`` / ``arun_until_complete`` call ``stop()`` when the
   target finishes and then call ``run_forever`` / ``arun_forever``. A
   target that is already done returns its result without entering the loop.

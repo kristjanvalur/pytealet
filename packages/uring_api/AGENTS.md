@@ -545,15 +545,26 @@ get_sqe_try/re-validate protocol across prepare).
   `deliver_on_worker` are fixed at construction (defaults `None` and true).
   There is no setter and no `ring_set_callback` slot. `ring_set_c_callback()`
   still installs the C function pointer and must not be called while workers
-  are active. While `serve_completions()` workers are invoking the callback
-  (`deliver_on_worker` and a callback are both set; the default), `wait()`
-  publishes the queue and parks until `break_wait`. It returns `None` and
-  does not reap, so it does not increment `wait_calls`. A zero timeout
-  publishes and returns. When `deliver_on_worker` is false, or no callback
-  is installed, those workers package each completion and `wait()` delivers
-  it on the calling thread (callback there, or the returned list). That
-  wait does not reap either. The idle gate is private to that park and to
-  `note_driver_waiting`. Join worker threads and call `stop_serving()` before `close()`.
+  are active. A callback does not end `wait()`. After the batch, a timed or
+  blocking wait parks again with the time still left. `break_wait` from the
+  creating thread during that callback sets a flag and `wait()` returns
+  once the batch is done. A wake NOP or a sticky latch does the same. A
+  peek returns. With no callback, `wait()` returns the ready list. While
+  `serve_completions()` workers own the CQ, `wait()` is one wait. It
+  delivers a packaged fifo. When those workers call the callback, nothing
+  is queued, so the same wait parks until `break_wait`, the deadline, or
+  the workers leave. It returns `None` and does not reap, so it does not
+  increment `wait_calls`. `driver_waiting` is true for that park when the
+  timeout is not zero. A zero timeout publishes and returns. When
+  `deliver_on_worker` is false, or no callback is installed, those workers
+  package each completion and `wait()` delivers it on the calling thread
+  (callback there, or the returned list). That wait does not reap either.
+  With a callback it parks again after the batch. The cond wait returns
+  about every 100ms to check signals, including a wait with no timeout.
+  `PyErr_CheckSignals()` ends the wait when it sets an exception. A
+  handler that returns does not. `driver_waiting` is also the
+  `note_driver_waiting` span. Join worker threads and call `stop_serving()`
+  before `close()`.
 - Delivery callback exceptions invoke `exception_handler` when set; handler
   failures (or no handler) propagate from `serve_completions()` and stop only
   that worker.
@@ -656,7 +667,7 @@ Native sources live under `src/_uring_api/` (mirroring core `tealet`'s
 | Completions | `uring_api_completion.c` |
 | Provided buffers | `uring_api_bufgroup.c`, `uring_api_bufview.c` |
 | statx buffer helper | `uring_api_statx.c` |
-| idle park inside `wait()` | `uring_api_idle.c` |
+| host-blocked depth and idle gate | `uring_api_idle.c` |
 | Kernel version gates | `uring_api_kernel_version.c` |
 | Probing | `uring_api_probe.c` |
 | Wait, consume, callbacks | `uring_api_dispatch.c` (`skip_success_omit_delivery` lives with consume) |

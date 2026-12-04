@@ -798,7 +798,13 @@ def _leased_synthetic_memoryview(data: bytes | bytearray, pool: SyntheticRecvBuf
     return memoryview(_LeasedChunk(payload, pool))
 
 
-_UringRingFactory = Callable[[int, int], _UringRing]
+class _UringRingFactory(Protocol):
+    def __call__(
+        self,
+        entries: int,
+        flags: int,
+        callback: Callable[..., object] | None = None,
+    ) -> _UringRing: ...
 
 
 def _resolve_uring_cq_entries(sq_entries: int, cq_entries: int | None) -> int:
@@ -2727,10 +2733,12 @@ class UringProactor(ProactorBase):
 
     With ``completion_threads=0`` (see also ``SyncUringProactor``), there are no
     service threads: ``ring.wait()`` reaps and runs the completion
-    processor on the calling thread. Async ``wait_async()`` runs that path in
-    a thread-pool executor so the event-loop thread is not blocked while still
-    reaping CQEs. ``wake_wait()`` still calls ``break_wait()`` (internal NOP)
-    so a blocked inline reaper can return.
+    processor on the calling thread. A completion callback does not end that
+    ``ring.wait()``. ``wake_wait()`` calls ``break_wait()``. On the thread
+    inside the callback, the wait returns after the current batch. From
+    another thread, ``break_wait()`` wakes a parked inline reaper (internal
+    NOP). Async ``wait_async()`` runs the inline path in a thread-pool
+    executor so the event-loop thread is not blocked while it reaps CQEs.
     """
 
     def __init__(
@@ -2754,8 +2762,7 @@ class UringProactor(ProactorBase):
                 self._deliver_uring_completion,
             )
         else:
-            self._ring = ring_factory(entries, flags)
-            self._ring.callback = self._deliver_uring_completion
+            self._ring = ring_factory(entries, flags, callback=self._deliver_uring_completion)
         try:
             self._capabilities = uring_api.probe(entries=entries, flags=flags)
         except (OSError, RuntimeError, NotImplementedError):

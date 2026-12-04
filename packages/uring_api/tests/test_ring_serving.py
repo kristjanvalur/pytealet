@@ -195,8 +195,49 @@ def test_ring_wait_sigint_raises_keyboardinterrupt_while_workers_call_the_callba
         signal.signal(signal.SIGINT, previous)
 
 
-def test_ring_wait_signal_without_exception_returns_while_workers_call_the_callback():
-    """A handler that returns ends the park and leaves the gate closed."""
+def test_ring_wait_sigint_raises_keyboardinterrupt_while_workers_package():
+    """A packaged wait() returns the exception PyErr_CheckSignals() set.
+
+    The default SIGINT handler sets KeyboardInterrupt. The slice is 100ms.
+    """
+
+    require_uring()
+
+    previous = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with uring_api.Ring() as ring:
+            worker = threading.Thread(target=ring.serve_completions)
+            worker.start()
+            try:
+                wait_until_running(ring)
+                done = threading.Event()
+
+                def interrupt() -> None:
+                    time.sleep(0.05)
+                    os.kill(os.getpid(), signal.SIGINT)
+                    done.wait(2.0)
+
+                thread = threading.Thread(target=interrupt, daemon=True)
+                started = time.monotonic()
+                thread.start()
+                with pytest.raises(KeyboardInterrupt):
+                    ring.wait(None)
+                elapsed = time.monotonic() - started
+                done.set()
+                thread.join(1.0)
+                assert elapsed < 1.0
+                assert ring.wait(0) == []
+            finally:
+                ring.stop_serving()
+                worker.join(1.0)
+            assert not worker.is_alive()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def test_ring_wait_signal_without_exception_keeps_waiting_while_workers_call_the_callback():
+    """A handler that returns does not end the wait. The next slice continues."""
 
     require_uring()
 
@@ -211,24 +252,20 @@ def test_ring_wait_signal_without_exception_returns_while_workers_call_the_callb
         with uring_api.Ring(callback=lambda _completion: None) as ring:
             service = _start_callback_service(ring)
             try:
-                done = threading.Event()
 
                 def poke() -> None:
                     time.sleep(0.1)
                     os.kill(os.getpid(), signal.SIGINT)
-                    if not done.wait(2.0):
-                        break_wait_from_other_thread(ring)
 
                 thread = threading.Thread(target=poke, daemon=True)
                 started = time.monotonic()
                 thread.start()
-                assert ring.wait(None) is None
+                assert ring.wait(0.4) is None
                 elapsed = time.monotonic() - started
-                done.set()
                 thread.join(1.0)
 
                 assert marks
-                assert elapsed < 1.0
+                assert elapsed >= 0.35
                 assert ring.driver_waiting is False
                 closed = time.monotonic()
                 assert ring.wait(0.05) is None
@@ -381,6 +418,7 @@ def test_ring_wait_with_callback_delivers_and_returns_none_when_available():
 
         def callback(completion):
             completions.append(completion)
+            ring.break_wait()
 
         with uring_api.Ring(callback=callback) as ring:
             ring.prepare_recv(left.fileno(), bytearray(1), 0, 170)
@@ -485,6 +523,7 @@ def test_ring_wait_with_callback_delivers_each_ready_cqe_when_available():
 
         def callback(completion):
             completions.append(completion)
+            ring.break_wait()
 
         with uring_api.Ring(callback=callback) as ring:
             ring.prepare_recv(left.fileno(), bytearray(1), 0, 160)
@@ -1489,8 +1528,13 @@ def test_ring_serve_without_callback_packages_for_wait_when_available():
                 assert len(batch) == 1
                 assert batch[0].user_data == 404
                 assert batch[0].res == 4
-                assert ring.stats()["wait_calls"] == 0
-                assert ring.stats()["wait_back_cqes"] >= 1
+                stats = ring.stats()
+                assert stats["wait_calls"] == 0
+                # the reaper stores wait_back_cqes after it wakes this wait.
+                # a free-threaded stats() can see cqe one completion ahead.
+                assert stats["cqe"] >= 1
+                assert stats["wait_front_cqes"] == 0
+                assert 0 <= stats["cqe"] - stats["wait_back_cqes"] <= 1
             finally:
                 ring.stop_serving()
                 worker.join(1.0)
@@ -1549,8 +1593,12 @@ def _unpublished(ring: uring_api.Ring) -> int:
     return stats["sqe"] - submitted
 
 
-def test_single_issuer_worker_enter_fails_and_leaves_the_host_parked():
-    """The callback fills a free slot. The publish enter is EEXIST and does not wake the host."""
+def test_single_issuer_worker_enter_fails_and_the_host_wait_returns():
+    """The callback fills a free slot. EEXIST stops that worker, and the host wait returns.
+
+    Nothing was queued for the host. The last worker leaving ends the same
+    wait that delivers a packaged batch.
+    """
 
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
@@ -1598,9 +1646,6 @@ def test_single_issuer_worker_enter_fails_and_leaves_the_host_parked():
         assert errors[0].errno == errno.EEXIST
         assert ring.stats()["submit_worker_sqes"] == 0
         assert _unpublished(ring) >= 1
-        time.sleep(0.05)
-        assert parked.is_alive() is True
-        ring.close()
         parked.join(1.0)
         assert parked.is_alive() is False
         assert results == [None]
@@ -1622,7 +1667,7 @@ def test_single_issuer_full_queue_prepare_stops_the_worker_when_available():
 
     Nowait closes fill free slots. The following recv has no slot, so
     make_room enters from the callback and that worker stops. The host
-    stays inside wait(). Closing the ring opens that park.
+    wait returns once that worker is gone and nothing was queued.
     """
 
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
@@ -1675,9 +1720,6 @@ def test_single_issuer_full_queue_prepare_stops_the_worker_when_available():
         assert isinstance(errors[0], OSError)
         assert errors[0].errno == errno.EEXIST
         assert ring.stats()["submit_worker_sqes"] == 0
-        time.sleep(0.05)
-        assert parked.is_alive() is True
-        ring.close()
         parked.join(1.0)
         assert parked.is_alive() is False
         assert results == [None]

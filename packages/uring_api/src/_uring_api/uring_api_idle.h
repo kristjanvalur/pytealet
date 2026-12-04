@@ -3,9 +3,12 @@
 
 /* Host-side idle park for the _uring_api extension.
  *
- * Separate from CQ wait/serve: completion workers may own the reaper while the
- * scheduler driver parks here. Uses PyThread_type_lock as a binary gate
- * (semaphore-style) plus UringApiMutex (PyMutex when available) for the latch.
+ * wait() no longer sleeps on this gate. While workers own the CQ it sleeps
+ * on cqe_cv. waiting_depth and blocks are still the host-blocked span:
+ * wait() while workers call the callback, and note_driver_waiting.
+ * break_wait and close still signal the gate. Uses PyThread_type_lock as a
+ * binary gate (semaphore-style) plus UringApiMutex (PyMutex when available)
+ * for the latch.
  *
  * Contract: multiple signallers, one waiter. Concurrent waiters are not
  * supported; a second wait() can miss a coalesced signal meant for the first.

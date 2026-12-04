@@ -38,6 +38,7 @@ def test_recv_callback_releases_slice_while_completion_is_live():
         def on_complete(completion: uring_api.Completion) -> None:
             target.release()
             seen.append(completion.res)
+            ring.break_wait()
 
         with uring_api.Ring(callback=on_complete) as ring:
             ring.prepare_recv(reader.fileno(), target, 0)
@@ -73,6 +74,7 @@ def test_send_zc_callback_keeps_the_buffer_until_notif():
             with pytest.raises(BufferError):
                 view.release()
             released = True
+            ring.break_wait()
 
         with uring_api.Ring(callback=on_complete) as ring:
             ring.prepare_send_zc(writer.fileno(), view, 0, 0)
@@ -750,6 +752,7 @@ def test_ring_shutdown_nowait_no_completion():
 
     def on_complete(completion: object) -> None:
         delivered.append(completion)
+        ring.break_wait()
 
     reader, writer = socket.socketpair()
     try:
@@ -774,6 +777,7 @@ def test_ring_cancel_nowait_no_completion():
 
     def on_complete(completion: object) -> None:
         delivered.append(completion)
+        ring.break_wait()
 
     reader, writer = socket.socketpair()
     try:
@@ -917,6 +921,7 @@ def test_ring_close_nowait_no_completion():
 
     def on_complete(completion: object) -> None:
         delivered.append(completion)
+        ring.break_wait()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     fd = sock.detach()

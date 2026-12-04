@@ -349,6 +349,11 @@ struct UringApiRing {
      * submit stats and skip_owner_break_wait use it. a setup flag that
      * forbids io_uring_enter is the kernel's EEXIST, not a check here. */
     unsigned long long owner_thread_id;
+    /* >0 while the creating thread is inside a callback invoked by wait().
+     * break_wait on that thread sets callback_break. the waiter is not
+     * parked, so the idle latch would not end this call. */
+    int owner_callback_depth;
+    int callback_break;
     bool delivery_stop_requested;
     bool initialized;
     /* automatic enters. filled from auto_submit, make_room, and the setup flags. */

@@ -225,6 +225,8 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->cqe_waiting = 0;
         self->cqe_wake_sticky = 0;
         self->cqe_waiter_in_enter = 0;
+        self->owner_callback_depth = 0;
+        self->callback_break = 0;
 
         memset(&self->ring, 0, sizeof(self->ring));
         memset(&params, 0, sizeof(params));
@@ -1000,8 +1002,10 @@ static PyMethodDef UringApiRing_methods[] = {
      "Open the park inside wait() immediately. When completion service is idle, latch a sync "
      "ring.wait()/poll() wake and post a NOP only if that wait is already inside io_uring_enter "
      "(no Completion object; tagged wake user_data). Skipped while serve workers own reaping. "
-     "With skip_owner_break_wait (default, fixed at construction), a call from the thread that "
-     "created the ring does nothing: that thread looks at queued work before it parks. "
+     "While the creating thread is inside a callback this wait() invoked, the call ends "
+     "that wait after the current batch and does not latch a wake. "
+     "With skip_owner_break_wait (default, fixed at construction), a call from that thread "
+     "otherwise does nothing: it looks at queued work before it parks. "
      "Ring(skip_owner_break_wait=False) keeps the latch, including a call that arrives before "
      "another thread parks in wait(). stop_serving still posts a NOP "
      "to kick the unique waiter. NOP failure still succeeds after signalling."},
@@ -1037,13 +1041,21 @@ static PyMethodDef UringApiRing_methods[] = {
      "a tail it is already on. wait() does not flush merely because the "
      "queue is full. A timed "
      "wait keeps its original deadline and parks again with the time still "
-     "left. A peek still returns. While workers are calling the callback, wait() "
-     "publishes the queue and parks until break_wait or the timeout. It does "
-     "not reap, and "
-     "it returns None. A zero timeout publishes and returns. When "
-     "deliver_on_worker is false, or no callback is set, those workers "
-     "package completions and this wait delivers them on the calling thread. "
-     "That wait does not reap."},
+     "left. A peek still returns. A callback does not end the wait. After "
+     "that batch, a timed or blocking wait parks again with the time still "
+     "left. break_wait during the callback, a wake NOP, or a sticky latch "
+     "returns once the batch is done. With no callback, wait() returns the "
+     "ready list. While workers own the completion queue, wait() delivers "
+     "what they queued. When they call the callback, nothing is queued: "
+     "wait() publishes the queue and parks until break_wait, the timeout, "
+     "or the workers leave. It does not reap, and it returns None. A zero "
+     "timeout publishes and returns. When deliver_on_worker is false, or "
+     "no callback is set, those workers package completions and this wait "
+     "delivers them on the calling thread. That wait does not reap. With "
+     "a callback it parks again after the batch. Either park returns about "
+     "every 100ms to check signals, including when timeout is None. A "
+     "signal handler that sets an exception ends the wait with that "
+     "exception. A handler that returns does not."},
     {"__enter__", (PyCFunction)UringApiRing_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)UringApiRing_exit, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}};
@@ -1086,8 +1098,10 @@ static PyGetSetDef UringApiRing_getset[] = {
      NULL},
     {"skip_owner_break_wait", (getter)UringApiRing_get_skip_owner_break_wait, NULL,
      "Fixed at construction (default true). When true, break_wait() from the thread that "
-     "created the ring does nothing. That thread looks at queued work before it parks, so a "
-     "wake from itself only adds an empty wait. Pass false when another thread will wait() "
+     "created the ring does nothing, except during a callback that wait() is running on "
+     "that thread: the call ends the wait after the batch and does not latch a wake. "
+     "That thread looks at queued work before it parks, so a wake from itself only adds "
+     "an empty wait. Pass false when another thread will wait() "
      "and this thread must arm that wake before the other thread parks. The "
      "latch sticks if it arrives first. stop_serving still posts a NOP.",
      NULL},

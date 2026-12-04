@@ -910,16 +910,19 @@ thread.
 A worker publish the kernel rejects is `OSError` on that worker.
 A direct nowait that is not parked is still left for a later `submit()`.
 
-While workers call the callback, `wait()` is a **multi-signaller, single-waiter**
-park: many threads may call `break_wait()`, but only one host may park at a
-time (the proactor driver). Concurrent park waiters are not supported. A
-blocking park is interruptible: `SIGINT` raises `KeyboardInterrupt` in the
-caller, including when `timeout` is `None`. Any other interrupt returns and
-leaves the gate closed.
+While workers own the completion queue, `wait()` is one wait. It delivers
+what those workers queued for this thread. When they call the callback
+themselves, nothing is queued, so the same wait parks until `break_wait`,
+the deadline, or the workers leave. It returns `None` and does not reap.
+Many threads may call `break_wait()`, but only one host may wait at a time.
+The cond wait returns about every 100ms to check signals, including when
+`timeout` is `None`. A signal handler that sets an exception ends the wait
+with that exception. A handler that returns does not. A zero timeout
+publishes and returns.
 
 If the submission queue is full, the NOP may be omitted and `break_wait()` still
 succeeds: a full SQ means outstanding work, so a real CQE will arrive soon
-enough. The idle park does not wait on the NOP path.
+enough. That wait does not block on the NOP path.
 
 The NOP is not a broadcast to worker threads. Serve workers that drain a wake CQE
 treat it as an empty/internal batch and continue.
@@ -927,15 +930,21 @@ treat it as an empty/internal batch and continue.
 Serving workers use the same receive side as `wait()`. `callback` and
 `deliver_on_worker` are constructor arguments
 and stay fixed for the life of the ring. Assigning either raises
-`AttributeError`. While workers are invoking the callback (`deliver_on_worker`
-is true, the default, and a callback was passed), `wait()` publishes the queue
-and parks until `break_wait`. It returns `None` and does not reap. A zero
-timeout publishes and returns. Pass `deliver_on_worker=False`, or omit
+`AttributeError`. A callback does not end `wait()`. After the batch, a
+timed or blocking `wait()` parks again with the time still left.
+`break_wait` during that callback, a wake NOP, or a sticky latch makes
+`wait()` return once the batch is done. A peek returns. With no callback,
+`wait()` returns the ready list.
+
+While workers are invoking the callback (`deliver_on_worker`
+is true, the default, and a callback was passed), `wait()` publishes the
+queue and parks as above. Pass `deliver_on_worker=False`, or omit
 `callback`, and a worker packages each completion instead of calling it.
 `wait()` on another thread then delivers: it runs the callback,
 or returns the list when there is no callback. That `wait()` does not reap
-the kernel queue. The worker fills a send-all next leg, queues the
-completion, and then publishes that leg. A free-threaded waiter can run
+the kernel queue. With a callback it parks again after the batch. The
+worker fills a send-all next leg, queues the completion, and then publishes
+that leg. A free-threaded waiter can run
 the callback before that publish. Each worker calls
 `serve_completions()`, then loops until `stop_serving()` asks the service to
 exit. One thread is the unique kernel waiter: it waits, consumes each ready CQE,

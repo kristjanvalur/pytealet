@@ -134,6 +134,7 @@ def test_ring_poll_remove_nowait_no_completion():
 
     def on_complete(completion: object) -> None:
         delivered.append(completion)
+        ring.break_wait()
 
     reader, writer = socket.socketpair()
     try:

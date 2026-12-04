@@ -202,11 +202,12 @@ typedef struct UringApi_CAPI {
     /*
      * Wait for ready completions.
      * With no delivery callback: returns a new list reference (empty on timeout
-     * or break_wait). With a Python or C delivery callback: invokes the callback
-     * once per user-visible CQE and returns None; empty drains skip the
-     * callback and still return None.
-     * The first wait uses the requested timeout; once one completion is ready,
-     * additional CQEs are drained with zero wait before return/delivery.
+     * or break_wait) for the completions ready in this reap.
+     * With a Python or C delivery callback: invokes the callback once per
+     * user-visible CQE. The callback does not end the wait. A timed or
+     * blocking wait parks again after the batch. break_wait during the
+     * callback, a wake NOP, or a sticky latch returns None once that batch
+     * is done. A peek returns None. An empty drain returns None.
      * timeout < 0 blocks indefinitely, timeout == 0 performs a non-blocking peek,
      * and timeout > 0 waits for at most that many seconds.
      * When auto_submit is on, flushes prepared SQEs first. When off, caller
@@ -214,10 +215,16 @@ typedef struct UringApi_CAPI {
      * tail they are already on. A send-all next leg, or a copy off a
      * per-fd FIFO, is still published. An enter the kernel rejects is
      * OSError.
-     * With serve workers calling the callback, this parks until break_wait
-     * (timeout 0 publishes and returns None) and does not reap. With
-     * deliver_on_worker false, or with no callback, workers package and
-     * this wait delivers on the caller.
+     * With serve workers owning the CQ, this delivers what they queued.
+     * When they call the callback, nothing is queued: this parks until
+     * break_wait, the timeout, or the workers leave (timeout 0 publishes
+     * and returns None) and does not reap. With deliver_on_worker false,
+     * or with no callback, workers package and this wait delivers on the
+     * caller. Either park returns about every 100ms to check signals,
+     * including when timeout is negative. A signal handler that sets an
+     * exception ends the wait with that exception. A handler that returns
+     * does not. A callback there parks again after the batch. With no
+     * callback, returns the list.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);
 
