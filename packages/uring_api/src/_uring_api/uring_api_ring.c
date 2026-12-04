@@ -103,6 +103,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     self->sq_waitable = false;
     self->skip_owner_break_wait = true;
     self->deliver_on_worker = true;
+    self->workers = false;
     return (PyObject *)self;
 }
 
@@ -115,6 +116,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
                                "make_room",
                                "deliver_on_worker",
                                "callback",
+                               "workers",
                                NULL};
     struct io_uring_params params;
     unsigned long entries_value = 8;
@@ -126,6 +128,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     int skip_owner_break_wait = 1;
     int make_room = 1;
     int deliver_on_worker = 1;
+    int workers = 0;
     PyObject *flags_obj = NULL;
     PyObject *cq_entries_obj = NULL;
     PyObject *callback_obj = NULL;
@@ -137,9 +140,9 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     /* flags is an object so an omitted argument is distinct from flags=0.
      * omitted means IORING_SETUP_SQPOLL. an explicit integer is used as
      * given, including 0. the C API passes that integer positionally. */
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOpOpppO", keywords, &entries_value, &flags_obj, &auto_submit,
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOpOpppOp", keywords, &entries_value, &flags_obj, &auto_submit,
                                      &cq_entries_obj, &skip_owner_break_wait, &make_room, &deliver_on_worker,
-                                     &callback_obj)) {
+                                     &callback_obj, &workers)) {
         return -1;
     }
     if (callback_obj != NULL && callback_obj != Py_None && !PyCallable_Check(callback_obj)) {
@@ -215,6 +218,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->sq_waitable = false;
         self->skip_owner_break_wait = skip_owner_break_wait != 0;
         self->deliver_on_worker = deliver_on_worker != 0;
+        self->workers = workers != 0;
         old_callback = self->delivery_callback;
         self->delivery_callback = new_callback;
         new_callback = NULL;
@@ -441,6 +445,19 @@ static PyObject *UringApiRing_get_skip_owner_break_wait(UringApiRing *self, void
     (void)closure;
     Py_BEGIN_CRITICAL_SECTION(self);
     enabled = self->skip_owner_break_wait;
+    Py_END_CRITICAL_SECTION();
+    if (enabled) {
+        Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
+}
+
+static PyObject *UringApiRing_get_workers(UringApiRing *self, void *closure) {
+    int enabled;
+
+    (void)closure;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    enabled = self->workers;
     Py_END_CRITICAL_SECTION();
     if (enabled) {
         Py_RETURN_TRUE;
@@ -759,7 +776,9 @@ static PyMethodDef UringApiRing_methods[] = {
      "publishes SQEs already in the queue and never raises "
      "SubmissionQueueFull."},
     {"serve_completions", (PyCFunction)UringApiRing_serve_completions, METH_NOARGS,
-     "Serve completions until stop_serving is called. With a callback and "
+     "Serve completions until stop_serving is called. Requires workers=True, "
+     "fixed at construction. A single-threaded ring raises RuntimeError. "
+     "With a callback and "
      "deliver_on_worker (the default), the worker calls the callback and "
      "wait() parks until break_wait. With deliver_on_worker false, or with "
      "no callback, the worker packages the completion and wait() delivers it."},
@@ -1021,7 +1040,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "Same park as wait() but does not harvest and does not submit. Prepared SQEs stay "
      "queued until submit() or wait(). timeout None blocks, 0 peeks, >0 is seconds. Same "
      "unique-waiter slot as wait(). A peek that does not enter does not fail a setup "
-     "flag. An enter the kernel rejects is OSError."},
+     "flag. An enter the kernel rejects is OSError. A worker ring raises "
+     "RuntimeError: workers reap, so poll() does not enter."},
     {"wait", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,
      "If auto_submit is on, flush prepared SQEs, then wait for ready completions "
      "with the given timeout. A plain ring flushes before the first reap only "
@@ -1045,7 +1065,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "that batch, a timed or blocking wait parks again with the time still "
      "left. break_wait during the callback, a wake NOP, or a sticky latch "
      "returns once the batch is done. With no callback, wait() returns the "
-     "ready list. While workers own the completion queue, wait() delivers "
+     "ready list. On a worker ring, wait() never reaps, including when no "
+     "serve_completions call is in progress. It delivers "
      "what they queued. When they call the callback, nothing is queued: "
      "wait() publishes the queue and parks until break_wait, the timeout, "
      "or the workers leave. It does not reap, and it returns None. A zero "
@@ -1089,6 +1110,12 @@ static PyGetSetDef UringApiRing_getset[] = {
      "SubmissionQueueFull and does not enter. A send-all next leg, and the "
      "FIFO copy that completion starts, still flush. "
      "An enter the kernel rejects is OSError.",
+     NULL},
+    {"workers", (getter)UringApiRing_get_workers, NULL,
+     "Fixed at construction (default false). True: serve_completions is the "
+     "only reaper, and wait() never enters the kernel, including while no "
+     "worker call is in progress. False: wait() and poll() reap, and "
+     "serve_completions raises RuntimeError.",
      NULL},
     {"deliver_on_worker", (getter)UringApiRing_get_deliver_on_worker, NULL,
      "Fixed at construction (default true). When true, a serve_completions "

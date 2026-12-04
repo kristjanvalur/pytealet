@@ -411,9 +411,9 @@ def test_unique_waiter_flushes_prepared_ops(ring_flags: int | None):
         reader.setblocking(False)
         writer.setblocking(False)
         if ring_flags is None:
-            ring_cm = uring_api.Ring(callback=on_complete)
+            ring_cm = uring_api.Ring(callback=on_complete, workers=True)
         else:
-            ring_cm = uring_api.Ring(flags=ring_flags, callback=on_complete)
+            ring_cm = uring_api.Ring(flags=ring_flags, callback=on_complete, workers=True)
         with ring_cm as ring:
             buf = bytearray(2)
             pending = ring.prepare_recv(reader.fileno(), buf, 0, object())

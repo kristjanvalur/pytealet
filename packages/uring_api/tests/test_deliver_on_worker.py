@@ -80,7 +80,7 @@ def test_worker_packages_and_wait_invokes_the_callback_on_the_waiter():
             seen.append((threading.get_ident(), completion.user_data, completion.res))
             ring.break_wait()
 
-        with uring_api.Ring(flags=0, deliver_on_worker=False, callback=callback) as ring:
+        with uring_api.Ring(flags=0, deliver_on_worker=False, callback=callback, workers=True) as ring:
             threads: list[threading.Thread] = []
             try:
                 threads = _serve(ring)
@@ -112,7 +112,7 @@ def test_two_workers_marshal_a_batch_to_one_wait():
         left.setblocking(False)
         right.setblocking(False)
         got: list[uring_api.Completion] = []
-        with uring_api.Ring(deliver_on_worker=False) as ring:
+        with uring_api.Ring(deliver_on_worker=False, workers=True) as ring:
             threads: list[threading.Thread] = []
             try:
                 threads = _serve(ring, 2)
@@ -138,7 +138,7 @@ def test_break_wait_unblocks_a_marshal_wait():
     require_uring()
 
     results: list[object] = []
-    with uring_api.Ring() as ring:
+    with uring_api.Ring(workers=True) as ring:
         threads = _serve(ring)
         try:
             host = threading.Thread(target=lambda: results.append(ring.wait(10.0)))
@@ -154,7 +154,7 @@ def test_break_wait_unblocks_a_marshal_wait():
 def test_cannot_change_deliver_on_worker_while_service_runs():
     require_uring()
 
-    with uring_api.Ring(deliver_on_worker=False, callback=lambda _completion: None) as ring:
+    with uring_api.Ring(deliver_on_worker=False, callback=lambda _completion: None, workers=True) as ring:
         threads = _serve(ring)
         try:
             with pytest.raises(AttributeError):
@@ -178,7 +178,7 @@ def test_wait_parks_until_break_wait_when_workers_invoke_the_callback():
             assert completion.res == 1
             delivered.set()
 
-        with uring_api.Ring(flags=0, callback=callback) as ring:
+        with uring_api.Ring(flags=0, callback=callback, workers=True) as ring:
             threads: list[threading.Thread] = []
             try:
                 threads = _serve(ring)
@@ -219,7 +219,7 @@ def test_callback_error_on_the_waiter_leaves_the_worker_running():
         def callback(_completion: uring_api.Completion) -> None:
             raise RuntimeError("boom")
 
-        with uring_api.Ring(deliver_on_worker=False, callback=callback) as ring:
+        with uring_api.Ring(deliver_on_worker=False, callback=callback, workers=True) as ring:
             threads: list[threading.Thread] = []
             try:
                 threads = _serve(ring)
@@ -305,7 +305,7 @@ def test_marshalled_callback_does_not_end_wait():
         def callback(completion: uring_api.Completion) -> None:
             seen.append(completion.res)
 
-        with uring_api.Ring(flags=0, deliver_on_worker=False, callback=callback) as ring:
+        with uring_api.Ring(flags=0, deliver_on_worker=False, callback=callback, workers=True) as ring:
             threads: list[threading.Thread] = []
             try:
                 threads = _serve(ring)
@@ -342,7 +342,7 @@ def test_marshalled_owner_break_wait_returns_after_the_batch():
             seen.append(completion.res)
             ring.break_wait()
 
-        with uring_api.Ring(flags=0, deliver_on_worker=False, callback=callback) as ring:
+        with uring_api.Ring(flags=0, deliver_on_worker=False, callback=callback, workers=True) as ring:
             threads: list[threading.Thread] = []
             try:
                 threads = _serve(ring)

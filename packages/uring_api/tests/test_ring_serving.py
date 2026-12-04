@@ -31,8 +31,49 @@ _WAITER_GATE_RINGS = pytest.mark.parametrize(
 
 def _ring(ring_flags: int | None, callback=None) -> uring_api.Ring:
     if ring_flags is None:
-        return uring_api.Ring(callback=callback)
-    return uring_api.Ring(flags=ring_flags, callback=callback)
+        return uring_api.Ring(callback=callback, workers=True)
+    return uring_api.Ring(flags=ring_flags, callback=callback, workers=True)
+
+
+def test_workers_mode_is_fixed_at_construction():
+    require_uring()
+
+    with uring_api.Ring() as ring:
+        assert ring.workers is False
+        with pytest.raises(AttributeError):
+            ring.workers = True
+        with pytest.raises(RuntimeError, match="serve_completions"):
+            ring.serve_completions()
+
+    with uring_api.Ring(workers=True) as ring:
+        assert ring.workers is True
+        with pytest.raises(AttributeError):
+            ring.workers = False
+        with pytest.raises(RuntimeError, match="poll"):
+            ring.poll(0)
+
+
+def test_worker_ring_does_not_reap_when_no_worker_is_running():
+    """A worker ring leaves a ready CQE for serve_completions()."""
+
+    require_uring()
+
+    reader, writer = socket.socketpair()
+    try:
+        reader.setblocking(False)
+        writer.setblocking(False)
+        with uring_api.Ring(flags=0, workers=True) as ring:
+            ring.prepare_recv(reader.fileno(), bytearray(4))
+            assert ring.submit() >= 1
+            writer.send(b"ping")
+            time.sleep(0.05)
+            started = time.monotonic()
+            assert ring.wait(0.2) == []
+            assert time.monotonic() - started < 0.15
+            assert ring.pending_count() == 1
+    finally:
+        reader.close()
+        writer.close()
 
 
 def test_ring_wait_batches_multiple_ready_completions_when_available():
@@ -127,7 +168,7 @@ def test_ring_wait_timeout_while_workers_call_the_callback():
 
     require_uring()
 
-    with uring_api.Ring(callback=lambda _completion: None) as ring:
+    with uring_api.Ring(callback=lambda _completion: None, workers=True) as ring:
         assert ring.driver_waiting is False
         assert ring.driver_blocks is False
         service = _start_callback_service(ring)
@@ -160,7 +201,7 @@ def test_ring_wait_sigint_raises_keyboardinterrupt_while_workers_call_the_callba
     previous = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
-        with uring_api.Ring(callback=lambda _completion: None) as ring:
+        with uring_api.Ring(callback=lambda _completion: None, workers=True) as ring:
             service = _start_callback_service(ring)
             try:
                 done = threading.Event()
@@ -206,7 +247,7 @@ def test_ring_wait_sigint_raises_keyboardinterrupt_while_workers_package():
     previous = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(workers=True) as ring:
             worker = threading.Thread(target=ring.serve_completions)
             worker.start()
             try:
@@ -249,7 +290,7 @@ def test_ring_wait_signal_without_exception_keeps_waiting_while_workers_call_the
 
     signal.signal(signal.SIGINT, note)
     try:
-        with uring_api.Ring(callback=lambda _completion: None) as ring:
+        with uring_api.Ring(callback=lambda _completion: None, workers=True) as ring:
             service = _start_callback_service(ring)
             try:
 
@@ -279,7 +320,7 @@ def test_ring_wait_signal_without_exception_keeps_waiting_while_workers_call_the
 def test_ring_break_wait_wakes_wait_while_workers_call_the_callback():
     require_uring()
 
-    with uring_api.Ring(callback=lambda _completion: None) as ring:
+    with uring_api.Ring(callback=lambda _completion: None, workers=True) as ring:
         service = _start_callback_service(ring)
         try:
             results: list[object] = []
@@ -304,7 +345,7 @@ def test_ring_break_wait_wakes_wait_while_workers_call_the_callback():
 def test_owner_break_wait_does_not_latch_by_default():
     require_uring()
 
-    with uring_api.Ring(callback=lambda _completion: None) as ring:
+    with uring_api.Ring(callback=lambda _completion: None, workers=True) as ring:
         assert ring.skip_owner_break_wait is True
         with pytest.raises(AttributeError):
             ring.skip_owner_break_wait = False
@@ -333,7 +374,7 @@ def test_owner_break_wait_does_not_latch_by_default():
 def test_owner_break_wait_latches_when_skip_disabled():
     require_uring()
 
-    with uring_api.Ring(skip_owner_break_wait=False, callback=lambda _completion: None) as ring:
+    with uring_api.Ring(skip_owner_break_wait=False, callback=lambda _completion: None, workers=True) as ring:
         assert ring.skip_owner_break_wait is False
         with pytest.raises(AttributeError):
             ring.skip_owner_break_wait = True
@@ -355,7 +396,7 @@ def test_owner_break_wait_sticks_for_a_later_waiter_when_skip_disabled():
 
     require_uring()
 
-    with uring_api.Ring(flags=0, skip_owner_break_wait=False, callback=lambda _completion: None) as ring:
+    with uring_api.Ring(flags=0, skip_owner_break_wait=False, callback=lambda _completion: None, workers=True) as ring:
         service = _start_callback_service(ring)
         try:
             ring.break_wait()
@@ -374,7 +415,7 @@ def test_ring_break_wait_latches_wait_before_park_when_available():
 
     require_uring()
 
-    with uring_api.Ring(callback=lambda _completion: None) as ring:
+    with uring_api.Ring(callback=lambda _completion: None, workers=True) as ring:
         service = _start_callback_service(ring)
         try:
             break_wait_from_other_thread(ring)
@@ -396,7 +437,7 @@ def test_ring_break_wait_opens_park_while_serving_when_available():
 
     require_uring()
 
-    with uring_api.Ring(callback=lambda _completion: None) as ring:
+    with uring_api.Ring(callback=lambda _completion: None, workers=True) as ring:
         service = _start_callback_service(ring)
         try:
             break_wait_from_other_thread(ring)
@@ -554,7 +595,7 @@ def test_ring_serve_completions_delivers_each_cqe_when_available():
             if len(completions) >= 2:
                 delivered.set()
 
-        with uring_api.Ring(callback=callback) as ring:
+        with uring_api.Ring(callback=callback, workers=True) as ring:
             thread = threading.Thread(target=ring.serve_completions)
             thread.start()
             wait_until_running(ring)
@@ -584,7 +625,7 @@ def test_ring_serve_completions_invokes_callback_when_available():
         delivered = threading.Event()
         completions: list[uring_api.Completion] = []
 
-        with uring_api.Ring(callback=lambda completion: (completions.append(completion), delivered.set())) as ring:
+        with uring_api.Ring(callback=lambda completion: (completions.append(completion), delivered.set()), workers=True) as ring:
             thread = threading.Thread(target=ring.serve_completions)
             thread.start()
             wait_until_running(ring)
@@ -635,7 +676,7 @@ def test_ring_serve_completions_delivers_socketpair_round_trip_when_available():
             if len(completions) == 2:
                 delivered.set()
 
-        with uring_api.Ring(callback=callback) as ring:
+        with uring_api.Ring(callback=callback, workers=True) as ring:
             thread = threading.Thread(target=ring.serve_completions)
             thread.start()
             wait_until_running(ring)
@@ -842,7 +883,7 @@ def test_callback_nowait_close_stays_queued_while_the_other_worker_waits_when_av
             assert ring.prepare_close_nowait(spare_fd) is None
             prepared.set()
 
-        ring = uring_api.Ring(flags=0, callback=callback)
+        ring = uring_api.Ring(flags=0, callback=callback, workers=True)
         threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
         for thread in threads:
             thread.start()
@@ -930,7 +971,7 @@ def test_sqpoll_callback_publishes_nowait_close():
             assert ring.prepare_close_nowait(spare_fd) is None
             prepared.set()
 
-        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SQPOLL, callback=callback)
+        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SQPOLL, callback=callback, workers=True)
         threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
         for thread in threads:
             thread.start()
@@ -1003,7 +1044,7 @@ def test_callback_nowait_close_stays_queued_before_the_host_has_blocked_when_ava
             assert ring.prepare_close_nowait(spare_fd) is None
             prepared.set()
 
-        ring = uring_api.Ring(flags=0, callback=callback)
+        ring = uring_api.Ring(flags=0, callback=callback, workers=True)
         assert ring.driver_blocks is False
         threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
         for thread in threads:
@@ -1086,7 +1127,7 @@ def test_callback_nowait_close_waits_for_the_awake_host_after_it_has_blocked_whe
             assert ring.prepare_close_nowait(spare_fd) is None
             prepared.set()
 
-        ring = uring_api.Ring(flags=0, callback=callback)
+        ring = uring_api.Ring(flags=0, callback=callback, workers=True)
         ring.note_driver_waiting(True)
         ring.note_driver_waiting(False)
         assert ring.driver_blocks is True
@@ -1165,7 +1206,7 @@ def test_ring_serving_workers_can_dispatch_while_another_callback_blocks_when_av
             if count >= 2:
                 delivered_two.set()
 
-        with uring_api.Ring(callback=callback) as ring:
+        with uring_api.Ring(callback=callback, workers=True) as ring:
             threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
             for thread in threads:
                 thread.start()
@@ -1223,7 +1264,7 @@ def test_ring_serving_workers_split_a_ready_burst_when_available():
             if count >= 2:
                 delivered_two.set()
 
-        with uring_api.Ring(callback=callback) as ring:
+        with uring_api.Ring(callback=callback, workers=True) as ring:
             threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
             for thread in threads:
                 thread.start()
@@ -1262,7 +1303,7 @@ def test_ring_serve_completions_propagates_callback_error_to_worker():
     def fail_callback(completion):
         raise RuntimeError("callback failed")
 
-    ring = uring_api.Ring(callback=fail_callback)
+    ring = uring_api.Ring(callback=fail_callback, workers=True)
     thread: threading.Thread | None = None
     try:
         reader.setblocking(False)
@@ -1300,7 +1341,7 @@ def test_ring_callback_error_exits_only_failing_worker():
             fail_once["done"] = True
             raise RuntimeError("callback failed")
 
-    ring = uring_api.Ring(callback=fail_once_callback)
+    ring = uring_api.Ring(callback=fail_once_callback, workers=True)
     threads: list[threading.Thread] = []
     try:
         reader.setblocking(False)
@@ -1362,7 +1403,7 @@ def test_ring_exception_handler_absorbs_callback_error_and_keeps_serving():
     def exception_handler(context):
         handled.append(context)
 
-    ring = uring_api.Ring(callback=callback)
+    ring = uring_api.Ring(callback=callback, workers=True)
     thread: threading.Thread | None = None
     try:
         reader.setblocking(False)
@@ -1418,7 +1459,7 @@ def test_ring_exception_handler_failure_propagates_to_worker():
     def failing_handler(context):
         raise ValueError("handler failed")
 
-    ring = uring_api.Ring(callback=fail_callback)
+    ring = uring_api.Ring(callback=fail_callback, workers=True)
     thread: threading.Thread | None = None
     try:
         reader.setblocking(False)
@@ -1470,7 +1511,7 @@ def test_ring_allows_exception_handler_change_while_completion_service_runs_when
     def replacement_handler(context):
         seen.append(str(context["exception"]))
 
-    with uring_api.Ring(callback=lambda _completion: None) as ring:
+    with uring_api.Ring(callback=lambda _completion: None, workers=True) as ring:
         thread = threading.Thread(target=ring.serve_completions)
         thread.start()
         try:
@@ -1515,7 +1556,7 @@ def test_ring_serve_without_callback_packages_for_wait_when_available():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(workers=True) as ring:
             assert ring.deliver_on_worker is True
             worker = threading.Thread(target=ring.serve_completions)
             worker.start()
@@ -1552,7 +1593,7 @@ def test_ring_reset_serving_clears_stop_flag_when_available():
         nonlocal calls
         calls += 1
 
-    with uring_api.Ring(callback=callback) as ring:
+    with uring_api.Ring(callback=callback, workers=True) as ring:
         ring.stop_serving()
         ring.serve_completions()
         assert calls == 0
@@ -1567,7 +1608,7 @@ def test_ring_reset_serving_clears_stop_flag_when_available():
 def test_ring_rejects_callback_change_while_completion_service_runs_when_available():
     require_uring()
 
-    with uring_api.Ring(callback=lambda _completion: None) as ring:
+    with uring_api.Ring(callback=lambda _completion: None, workers=True) as ring:
         thread = threading.Thread(target=ring.serve_completions)
         thread.start()
         try:
@@ -1626,7 +1667,7 @@ def test_single_issuer_worker_enter_fails_and_the_host_wait_returns():
             except BaseException as exc:
                 errors.append(exc)
 
-        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=callback)
+        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=callback, workers=True)
         worker = threading.Thread(target=run_worker)
         worker.start()
         wait_until_running(ring)
@@ -1701,7 +1742,7 @@ def test_single_issuer_full_queue_prepare_stops_the_worker_when_available():
             except BaseException as exc:
                 errors.append(exc)
 
-        ring = uring_api.Ring(entries=4, flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=callback)
+        ring = uring_api.Ring(entries=4, flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=callback, workers=True)
         worker = threading.Thread(target=run_worker)
         worker.start()
         wait_until_running(ring)
@@ -1769,7 +1810,7 @@ def test_single_issuer_worker_runs_callback_when_the_host_is_awake():
             except BaseException as exc:
                 errors.append(exc)
 
-        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=callback)
+        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=callback, workers=True)
         worker = threading.Thread(target=run_worker)
         worker.start()
         wait_until_running(ring)
@@ -1827,7 +1868,7 @@ def test_single_issuer_auto_submit_off_does_not_wake_a_parked_host():
             ring.prepare_recv(left.fileno(), bytearray(4), 0, 2)
             prepared.set()
 
-        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, auto_submit=False, callback=callback)
+        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, auto_submit=False, callback=callback, workers=True)
         worker = threading.Thread(target=ring.serve_completions)
         worker.start()
         wait_until_running(ring)
@@ -1882,7 +1923,7 @@ def test_plain_ring_worker_does_not_wake_a_parked_host_when_available():
             if completion.user_data == 2:
                 second.set()
 
-        ring = uring_api.Ring(flags=0, callback=callback)
+        ring = uring_api.Ring(flags=0, callback=callback, workers=True)
         worker = threading.Thread(target=ring.serve_completions)
         worker.start()
         wait_until_running(ring)

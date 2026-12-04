@@ -378,6 +378,10 @@ struct UringApiRing {
      * and queues it for the thread in wait(). the worker does not
      * call the callback. */
     bool deliver_on_worker;
+    /* fixed at construction (default false). true: serve_completions is
+     * the only reaper, and wait() never enters the kernel. false:
+     * wait() and poll() reap, and serve_completions raises. */
+    bool workers;
     /* packaged completions for wait(). under cqe_mu. a Python list
      * would need that lock on every append, and the owner could not
      * walk it on a free-threaded build while a worker resizes it.

@@ -215,22 +215,28 @@ typedef struct UringApi_CAPI {
      * tail they are already on. A send-all next leg, or a copy off a
      * per-fd FIFO, is still published. An enter the kernel rejects is
      * OSError.
-     * With serve workers owning the CQ, this delivers what they queued.
-     * When they call the callback, nothing is queued: this parks until
-     * break_wait, the timeout, or the workers leave (timeout 0 publishes
-     * and returns None) and does not reap. With deliver_on_worker false,
-     * or with no callback, workers package and this wait delivers on the
-     * caller. Either park returns about every 100ms to check signals,
-     * including when timeout is negative. A signal handler that sets an
-     * exception ends the wait with that exception. A handler that returns
-     * does not. A callback there parks again after the batch. With no
+     * workers is fixed at Ring construction (default false). ring_new is
+     * single-threaded: this reaps. A worker ring never reaps, including
+     * when no ring_serve_completions call is in progress. That wait
+     * delivers what the workers queued. When they call the callback,
+     * nothing is queued: this parks until break_wait, the timeout, or
+     * the workers leave (timeout 0 publishes and returns None). With no
+     * worker running and an empty queue it returns at once and leaves
+     * kernel completions queued. With deliver_on_worker false, or with
+     * no callback, workers package and this wait delivers on the caller.
+     * Either park returns about every 100ms to check signals, including
+     * when timeout is negative. A signal handler that sets an exception
+     * ends the wait with that exception. A handler that returns does
+     * not. A callback there parks again after the batch. With no
      * callback, returns the list.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);
 
     /* Completion service control. The C callback is preferred over the Python
      * callback when both are set. The Python callback is Ring(callback=...).
-     * ring_set_c_callback() must not be called while workers are active. */
+     * ring_set_c_callback() must not be called while workers are active.
+     * ring_serve_completions requires a worker ring (Python
+     * Ring(workers=True)). ring_new is single-threaded and that call fails. */
     int (*ring_set_exception_handler)(PyObject *ring, PyObject *handler);
     int (*ring_set_c_callback)(PyObject *ring, UringApi_CCompletionCallback callback, void *user_data);
     int (*ring_serve_completions)(PyObject *ring);
@@ -285,7 +291,8 @@ typedef struct UringApi_CAPI {
      * >0 seconds). Does not cqe_seen. Stores 1 if the CQ has an entry, 0 on
      * timeout/empty. Same unique-waiter slot as ring_wait. A peek that
      * does not enter does not fail a setup flag. An enter the kernel
-     * rejects is an OSError.
+     * rejects is an OSError. A worker ring fails: workers reap, so this
+     * does not enter.
      */
     int (*ring_poll)(PyObject *ring, double timeout, int *ready);
     /* Same counters as Ring.stats(). Monotonic; no reset. cqe may be one
