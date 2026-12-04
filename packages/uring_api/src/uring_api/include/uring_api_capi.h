@@ -215,13 +215,16 @@ typedef struct UringApi_CAPI {
      * tail they are already on. A send-all next leg, or a copy off a
      * per-fd FIFO, is still published. An enter the kernel rejects is
      * OSError.
-     * With serve workers calling the callback, this parks until break_wait
-     * (timeout 0 publishes and returns None) and does not reap. With
-     * deliver_on_worker false, or with no callback, workers package and
-     * this wait delivers on the caller. It returns about every 100ms to
-     * check signals, including when timeout is negative. A signal handler
-     * that sets an exception ends the wait with that exception. A callback
-     * there parks again after the batch. With no callback, returns the list.
+     * With serve workers owning the CQ, this delivers what they queued.
+     * When they call the callback, nothing is queued: this parks until
+     * break_wait, the timeout, or the workers leave (timeout 0 publishes
+     * and returns None) and does not reap. With deliver_on_worker false,
+     * or with no callback, workers package and this wait delivers on the
+     * caller. Either park returns about every 100ms to check signals,
+     * including when timeout is negative. A signal handler that sets an
+     * exception ends the wait with that exception. A handler that returns
+     * does not. A callback there parks again after the batch. With no
+     * callback, returns the list.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);
 

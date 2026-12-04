@@ -49,8 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parks again after the batch. ``break_wait`` from the creating thread
   during that callback makes ``wait()`` return once the batch is done.
   A wake NOP or a sticky latch does the same. A peek returns. With no
-  callback, ``wait()`` returns the ready list. While workers call the
-  callback, ``wait()`` parks until ``break_wait``.
+  callback, ``wait()`` returns the ready list. While workers own the
+  completion queue, both delivery modes use that packaged wait. When
+  the workers call the callback, nothing is queued, so the wait parks
+  until ``break_wait``, the deadline, or the workers leave.
 - ``Ring.callback`` and ``Ring.deliver_on_worker`` are constructor arguments.
   They stay fixed for the life of the ring. ``callback=None`` (the default)
   is pull mode: ``wait()`` returns the ready list. ``deliver_on_worker``
@@ -70,12 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A ``wait()`` that delivers packaged completions checks for signals
-  about every 100ms, including a wait with no timeout. A signal handler
-  that sets an exception ends the wait with that exception.
-- ``wait()`` delivers ``KeyboardInterrupt`` when ``SIGINT`` interrupts
-  the park while workers are calling the callback, including a park with
-  no timeout. Any other interrupt returns and leaves the gate closed.
+- A ``wait()`` while workers own the completion queue checks for signals
+  about every 100ms, including a wait with no timeout. That is the same
+  wait whether those workers call the callback or package completions
+  for this thread. A signal handler that sets an exception ends the wait
+  with that exception. A handler that returns does not.
 - Cancelling an in-flight ``send_all`` sets abandon before the cancel
   is queued. The leg completion reads that bit under the ring lock
   before it arms another send, so a cancel from another thread is not

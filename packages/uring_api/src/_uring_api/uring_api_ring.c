@@ -1043,16 +1043,17 @@ static PyMethodDef UringApiRing_methods[] = {
      "that batch, a timed or blocking wait parks again with the time still "
      "left. break_wait during the callback, a wake NOP, or a sticky latch "
      "returns once the batch is done. With no callback, wait() returns the "
-     "ready list. While workers are calling the callback, wait() "
-     "publishes the queue and parks until break_wait or the timeout. It does "
-     "not reap, and "
-     "it returns None. A zero timeout publishes and returns. When "
-     "deliver_on_worker is false, or no callback is set, those workers "
-     "package completions and this wait delivers them on the calling thread. "
-     "That wait does not reap. With a callback it parks again after the batch. "
-     "It returns about every 100ms to check signals, including when timeout is "
-     "None. A signal handler that sets an exception ends the wait with that "
-     "exception."},
+     "ready list. While workers own the completion queue, wait() delivers "
+     "what they queued. When they call the callback, nothing is queued: "
+     "wait() publishes the queue and parks until break_wait, the timeout, "
+     "or the workers leave. It does not reap, and it returns None. A zero "
+     "timeout publishes and returns. When deliver_on_worker is false, or "
+     "no callback is set, those workers package completions and this wait "
+     "delivers them on the calling thread. That wait does not reap. With "
+     "a callback it parks again after the batch. Either park returns about "
+     "every 100ms to check signals, including when timeout is None. A "
+     "signal handler that sets an exception ends the wait with that "
+     "exception. A handler that returns does not."},
     {"__enter__", (PyCFunction)UringApiRing_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)UringApiRing_exit, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}};

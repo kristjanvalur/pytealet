@@ -377,10 +377,9 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
     UringApiIdlePark_signal(&self->idle);
 
     if (!want_nop) {
-        /* workers own the kernel queue. the idle signal above opens a
-         * wait() whose workers call the callback. the fifo latch opens a
-         * wait() that delivers packaged completions. either sticks if
-         * that wait has not parked yet. */
+        /* workers own the kernel queue. wait() sleeps on cqe_cv whether
+         * those workers call the callback or package for this thread.
+         * the latch sticks if that wait has not parked yet. */
         pthread_mutex_lock(&self->cqe_mu);
         self->marshal_wake = 1;
         pthread_cond_broadcast(&self->cqe_cv);
@@ -2131,33 +2130,27 @@ static int take_service_active_error(void) {
 
 enum {
     WAIT_ROUTE_REAP = 0,
-    WAIT_ROUTE_MARSHAL = 1,
-    WAIT_ROUTE_PARK = 2,
+    WAIT_ROUTE_SERVE = 1,
 };
 
-/* REAP when this thread should enter the kernel. MARSHAL when workers
- * have packaged completions for this wait. PARK when workers are calling
- * the callback and this wait only blocks until break_wait. */
+/* REAP when this thread should enter the kernel. SERVE when workers
+ * own the CQ, or a packaged fifo is still queued. Both worker modes
+ * use that one wait. */
 static int wait_route(UringApiRing *self) {
     int service;
-    int invoke;
     int pending;
 
     Py_BEGIN_CRITICAL_SECTION(self);
     service = self->receive_state == URING_API_RECEIVE_DELIVERING;
-    invoke = self->deliver_on_worker && (self->delivery_callback != NULL || self->c_delivery_callback != NULL);
     Py_END_CRITICAL_SECTION();
-    if (service && invoke) {
-        return WAIT_ROUTE_PARK;
-    }
     if (service) {
-        return WAIT_ROUTE_MARSHAL;
+        return WAIT_ROUTE_SERVE;
     }
     pthread_mutex_lock(&self->cqe_mu);
     pending = self->marshal_count > 0;
     pthread_mutex_unlock(&self->cqe_mu);
     if (pending) {
-        return WAIT_ROUTE_MARSHAL;
+        return WAIT_ROUTE_SERVE;
     }
     return WAIT_ROUTE_REAP;
 }
@@ -2185,47 +2178,6 @@ static int wait_flush_host_turn(UringApiRing *self) {
     return ret;
 }
 
-/* Workers are calling the callback. Publish, then park on the idle gate.
- * A zero timeout publishes and returns. It does not park and does not
- * latch driver_blocks. Returns None: delivery already ran on a worker. */
-static PyObject *wait_while_workers_deliver(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
-    double seconds;
-    const double *timeout_ptr;
-    int signaled;
-    int marked = 0;
-
-    if (timeout_kind != URING_API_WAIT_PEEK) {
-        if (UringApiIdlePark_waiting_add(&self->idle, 1) < 0) {
-            assert(0);
-        }
-        UringApiIdlePark_latch_blocks(&self->idle);
-        marked = 1;
-    }
-    if (wait_flush_host_turn(self) < 0) {
-        if (marked && UringApiIdlePark_waiting_add(&self->idle, -1) < 0) {
-            assert(0);
-        }
-        return NULL;
-    }
-    if (timeout_kind == URING_API_WAIT_PEEK) {
-        Py_RETURN_NONE;
-    }
-    if (timeout_kind == URING_API_WAIT_BLOCKING) {
-        timeout_ptr = NULL;
-    } else {
-        seconds = (double)timeout->tv_sec + (double)timeout->tv_nsec / 1000000000.0;
-        timeout_ptr = &seconds;
-    }
-    signaled = UringApiIdlePark_wait(&self->idle, timeout_ptr);
-    if (UringApiIdlePark_waiting_add(&self->idle, -1) < 0) {
-        assert(0);
-    }
-    if (signaled < 0) {
-        return NULL;
-    }
-    Py_RETURN_NONE;
-}
-
 static void marshal_wait_end(UringApiRing *self) {
     pthread_mutex_lock(&self->cqe_mu);
     self->marshal_waiting = 0;
@@ -2233,21 +2185,60 @@ static void marshal_wait_end(UringApiRing *self) {
     self->callback_break = 0;
 }
 
-/* Workers already reaped. Block until they have packaged something, the
- * service exits, break_wait latches, or the timeout passes. A callback
- * runs on this thread and does not end the wait. No callback returns
+/* Drop the host-blocked span. marked is set only when this wait found
+ * workers calling the callback and the timeout was not a peek. */
+static void serve_wait_leave(UringApiRing *self, int marked) {
+    if (marked && UringApiIdlePark_waiting_add(&self->idle, -1) < 0) {
+        assert(0);
+    }
+}
+
+/* Workers own the CQ, or a fifo is still queued. Publish, deliver what
+ * they queued for this thread, then park on cqe_cv. A callback here
+ * does not end the wait. When workers call the callback, nothing is
+ * queued, so the same park waits until break_wait, the deadline, or
+ * the workers leave. That span is driver_waiting. No callback returns
  * the list after one batch. The cond wait is sliced so
  * PyErr_CheckSignals() can raise. */
-static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
+static PyObject *wait_while_workers_serve(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     UringApiCompletionCallback c_callback = NULL;
     void *c_callback_user_data = NULL;
     PyObject *py_callback = NULL;
     int deliver;
     struct timespec deadline;
     int have_deadline = 0;
+    int marked = 0;
+    int service;
+    int invoke;
 
+    Py_BEGIN_CRITICAL_SECTION(self);
+    service = self->receive_state == URING_API_RECEIVE_DELIVERING;
+    invoke =
+        service && self->deliver_on_worker && (self->delivery_callback != NULL || self->c_delivery_callback != NULL);
+    Py_END_CRITICAL_SECTION();
+    /* depth covers the flush, so a worker sees the host blocked
+     * before this thread parks. a peek does not latch. packaged
+     * delivery does not use this span. */
+    if (invoke && timeout_kind != URING_API_WAIT_PEEK) {
+        if (UringApiIdlePark_waiting_add(&self->idle, 1) < 0) {
+            assert(0);
+        }
+        UringApiIdlePark_latch_blocks(&self->idle);
+        marked = 1;
+    }
     deliver = delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
-    if (wait_flush_pending_sqes(self, URING_API_SUBMIT_MAIN) < 0) {
+    /* workers calling the callback will not enter again until the next
+     * wait, so publish the whole tail. a plain ring's before-reap flush
+     * would leave a nowait-only queue unpublished. packaging, and a
+     * leftover fifo with the service already idle, use that flush. */
+    if (invoke) {
+        if (wait_flush_host_turn(self) < 0) {
+            serve_wait_leave(self, marked);
+            Py_XDECREF(py_callback);
+            return NULL;
+        }
+    } else if (wait_flush_pending_sqes(self, URING_API_SUBMIT_MAIN) < 0) {
+        serve_wait_leave(self, marked);
         Py_XDECREF(py_callback);
         return NULL;
     }
@@ -2259,6 +2250,7 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
     pthread_mutex_lock(&self->cqe_mu);
     if (self->marshal_waiting) {
         pthread_mutex_unlock(&self->cqe_mu);
+        serve_wait_leave(self, marked);
         Py_XDECREF(py_callback);
         PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
         return NULL;
@@ -2309,15 +2301,19 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
                 }
                 Py_BEGIN_ALLOW_THREADS;
                 pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &slice);
-                Py_END_ALLOW_THREADS;
-                /* drop the mutex before the signal handler can re-enter. */
+                /* unlock before the GIL comes back. a worker callback
+                 * can be in break_wait, which holds the GIL and locks
+                 * this mutex. the reverse order deadlocks. */
                 pthread_mutex_unlock(&self->cqe_mu);
+                Py_END_ALLOW_THREADS;
                 if (PyErr_CheckSignals() < 0) {
                     interrupted = 1;
                     unlocked = 1;
                     break;
                 }
+                Py_BEGIN_ALLOW_THREADS;
                 pthread_mutex_lock(&self->cqe_mu);
+                Py_END_ALLOW_THREADS;
                 continue;
             }
         }
@@ -2327,11 +2323,13 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
 
         if (interrupted) {
             marshal_wait_end(self);
+            serve_wait_leave(self, marked);
             Py_XDECREF(py_callback);
             return NULL;
         }
         if (clock_failed) {
             marshal_wait_end(self);
+            serve_wait_leave(self, marked);
             Py_XDECREF(py_callback);
             PyErr_SetFromErrno(PyExc_OSError);
             return NULL;
@@ -2340,17 +2338,20 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
             ready = marshal_list_from_detached(detached, head, count, cap);
             if (!ready) {
                 marshal_wait_end(self);
+                serve_wait_leave(self, marked);
                 Py_XDECREF(py_callback);
                 return NULL;
             }
         }
         if (!ready) {
             marshal_wait_end(self);
+            serve_wait_leave(self, marked);
             Py_XDECREF(py_callback);
             return drain_empty_result(deliver);
         }
         if (!deliver) {
             marshal_wait_end(self);
+            serve_wait_leave(self, marked);
             Py_XDECREF(py_callback);
             return ready;
         }
@@ -2385,6 +2386,7 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
             self->callback_break = 0;
             if (callback_failed) {
                 marshal_wait_end(self);
+                serve_wait_leave(self, marked);
                 Py_XDECREF(py_callback);
                 PyErr_Restore(exc_type, exc_value, exc_tb);
                 (void)wait_flush_keeping_error(self, prepared_at, internal_at);
@@ -2392,6 +2394,7 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
             }
             if (driver_flush_if_prepared(self, prepared_at, internal_at) < 0) {
                 marshal_wait_end(self);
+                serve_wait_leave(self, marked);
                 Py_XDECREF(py_callback);
                 return NULL;
             }
@@ -2405,6 +2408,7 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
 
                 if (reached < 0) {
                     marshal_wait_end(self);
+                    serve_wait_leave(self, marked);
                     Py_XDECREF(py_callback);
                     PyErr_SetFromErrno(PyExc_OSError);
                     return NULL;
@@ -2413,6 +2417,7 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
             }
             if (stop) {
                 marshal_wait_end(self);
+                serve_wait_leave(self, marked);
                 Py_XDECREF(py_callback);
                 Py_RETURN_NONE;
             }
@@ -2423,6 +2428,7 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
                 self->marshal_wake = 0;
                 self->marshal_waiting = 0;
                 pthread_mutex_unlock(&self->cqe_mu);
+                serve_wait_leave(self, marked);
                 Py_XDECREF(py_callback);
                 Py_RETURN_NONE;
             }
@@ -2433,9 +2439,8 @@ static PyObject *wait_marshalled(UringApiRing *self, int timeout_kind, struct __
 
 /*
  * No workers: reap and deliver here. A callback does not end that wait.
- * Workers calling the callback: publish and park until break_wait.
- * Workers that only package: deliver the fifo on this thread, and a
- * callback there does not end the wait either. The reap loop and the
+ * Workers own the CQ: one wait delivers what they queued. When they
+ * call the callback, that queue stays empty. The reap loop and the
  * serve loop stay separate.
  */
 PyObject *UringApiRing_wait_for(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
@@ -2446,21 +2451,15 @@ PyObject *UringApiRing_wait_for(UringApiRing *self, int timeout_kind, struct __k
         return NULL;
     }
     route = wait_route(self);
-    if (route == WAIT_ROUTE_PARK) {
-        return wait_while_workers_deliver(self, timeout_kind, timeout);
-    }
-    if (route == WAIT_ROUTE_MARSHAL) {
-        return wait_marshalled(self, timeout_kind, timeout);
+    if (route != WAIT_ROUTE_REAP) {
+        return wait_while_workers_serve(self, timeout_kind, timeout);
     }
 
     ready = UringApiRing_wait_impl(self, timeout_kind, timeout);
     if (!ready && take_service_active_error()) {
         route = wait_route(self);
-        if (route == WAIT_ROUTE_PARK) {
-            return wait_while_workers_deliver(self, timeout_kind, timeout);
-        }
-        if (route == WAIT_ROUTE_MARSHAL) {
-            return wait_marshalled(self, timeout_kind, timeout);
+        if (route != WAIT_ROUTE_REAP) {
+            return wait_while_workers_serve(self, timeout_kind, timeout);
         }
         ready = UringApiRing_wait_impl(self, timeout_kind, timeout);
     }

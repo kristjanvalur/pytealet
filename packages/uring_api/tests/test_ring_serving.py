@@ -236,8 +236,8 @@ def test_ring_wait_sigint_raises_keyboardinterrupt_while_workers_package():
         signal.signal(signal.SIGINT, previous)
 
 
-def test_ring_wait_signal_without_exception_returns_while_workers_call_the_callback():
-    """A handler that returns ends the park and leaves the gate closed."""
+def test_ring_wait_signal_without_exception_keeps_waiting_while_workers_call_the_callback():
+    """A handler that returns does not end the wait. The next slice continues."""
 
     require_uring()
 
@@ -252,24 +252,20 @@ def test_ring_wait_signal_without_exception_returns_while_workers_call_the_callb
         with uring_api.Ring(callback=lambda _completion: None) as ring:
             service = _start_callback_service(ring)
             try:
-                done = threading.Event()
 
                 def poke() -> None:
                     time.sleep(0.1)
                     os.kill(os.getpid(), signal.SIGINT)
-                    if not done.wait(2.0):
-                        break_wait_from_other_thread(ring)
 
                 thread = threading.Thread(target=poke, daemon=True)
                 started = time.monotonic()
                 thread.start()
-                assert ring.wait(None) is None
+                assert ring.wait(0.4) is None
                 elapsed = time.monotonic() - started
-                done.set()
                 thread.join(1.0)
 
                 assert marks
-                assert elapsed < 1.0
+                assert elapsed >= 0.35
                 assert ring.driver_waiting is False
                 closed = time.monotonic()
                 assert ring.wait(0.05) is None
@@ -1597,8 +1593,12 @@ def _unpublished(ring: uring_api.Ring) -> int:
     return stats["sqe"] - submitted
 
 
-def test_single_issuer_worker_enter_fails_and_leaves_the_host_parked():
-    """The callback fills a free slot. The publish enter is EEXIST and does not wake the host."""
+def test_single_issuer_worker_enter_fails_and_the_host_wait_returns():
+    """The callback fills a free slot. EEXIST stops that worker, and the host wait returns.
+
+    Nothing was queued for the host. The last worker leaving ends the same
+    wait that delivers a packaged batch.
+    """
 
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
@@ -1646,9 +1646,6 @@ def test_single_issuer_worker_enter_fails_and_leaves_the_host_parked():
         assert errors[0].errno == errno.EEXIST
         assert ring.stats()["submit_worker_sqes"] == 0
         assert _unpublished(ring) >= 1
-        time.sleep(0.05)
-        assert parked.is_alive() is True
-        ring.close()
         parked.join(1.0)
         assert parked.is_alive() is False
         assert results == [None]
@@ -1670,7 +1667,7 @@ def test_single_issuer_full_queue_prepare_stops_the_worker_when_available():
 
     Nowait closes fill free slots. The following recv has no slot, so
     make_room enters from the callback and that worker stops. The host
-    stays inside wait(). Closing the ring opens that park.
+    wait returns once that worker is gone and nothing was queued.
     """
 
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
@@ -1723,9 +1720,6 @@ def test_single_issuer_full_queue_prepare_stops_the_worker_when_available():
         assert isinstance(errors[0], OSError)
         assert errors[0].errno == errno.EEXIST
         assert ring.stats()["submit_worker_sqes"] == 0
-        time.sleep(0.05)
-        assert parked.is_alive() is True
-        ring.close()
         parked.join(1.0)
         assert parked.is_alive() is False
         assert results == [None]

@@ -217,3 +217,53 @@ on every thread.
 `submit()` and a send-all next leg do not read `auto_submit`.
 Housekeeping is always attempted. A forbidden enter is `OSError` from
 the kernel.
+
+## Open: worker publish after a callback
+
+Two questions to revisit. The current rules stay until that pass.
+
+A send-all next leg is a `Completion` fill. It sets `sq_waitable` and
+moves this thread's publish count on every ring. That mark is the SQE
+class, not a check that some thread is inside `wait()`. Filling the leg
+still enters when the queue is full (`flush_if_full`), with no waiter
+involved. A free slot does not enter at fill time.
+
+The enter after the handler is separate. With `auto_submit` on, a plain
+ring publishes only when `ring_should_we_submit` is true: the count
+moved, the unique waiter is held, and once `driver_blocks` is set the
+host is inside that span. A miss does not fall through to the
+housekeeping flush, so a free-slot next leg stays in userspace. The
+completion that would drain the per-fd FIFO never arrives, and later
+sends, closes, and shutdowns on that fd stay parked. A direct nowait
+that never parked does not move the plain-ring count, so a callback
+that prepared only those leaves them queued until a later waitable
+flush copies the tail. Under `SQPOLL` the handler publishes any SQE it
+kept, and this gate is not used. The owner path publishes after it runs
+marshalled callbacks, when its own publish count moved. That flush does
+not read `driver_waiting`.
+
+1. Delayed publishing of non-waitable work from worker threads. A
+   direct nowait, and any SQE left when the waiter rule refuses, can
+   sit on the submission queue or hold an fd's conflict FIFO shut.
+   Either one delays later events on that fd, waitable or not. Trace
+   which of those the next host `wait()` actually publishes, and which
+   stay queued until something else moves the cared count.
+2. Workers that run the callback could publish on the worker and drop
+   the host-park bookkeeping (`driver_waiting`, `driver_blocks`, and
+   the unique-waiter check). That bookkeeping exists so the worker
+   leaves the tail for a host that submits on the way into the next
+   blocking `wait()`. The proposed change below is the shape to try.
+   Check the cost of both sides entering, and `SINGLE_ISSUER` without
+   `SQPOLL`, where the worker enter is already `OSError`.
+
+### Proposed change
+
+Workers that call completions ignore `auto_submit`. They publish when
+the workers become idle: the last worker returns to sleep, and another
+worker holds the unique reap. Publishing waits until that point, so a
+burst of callbacks shares one enter, and the enter still happens on a
+worker. The host park is not what publishes that tail.
+
+Also consider dropping the prepared count. A publish from a thread that
+is idle anyway is cheap when the queue is empty, so the count is not
+earning its keep as a reason to skip the enter.
