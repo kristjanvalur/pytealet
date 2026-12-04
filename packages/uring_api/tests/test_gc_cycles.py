@@ -147,7 +147,7 @@ def test_two_workers_recv_multishot_take_keeps_token_on_every_leg():
             if completion is handle:
                 got_terminal.set()
 
-        with uring_api.Ring(callback=callback) as ring:
+        with uring_api.Ring(callback=callback, workers=True) as ring:
             threads: list[threading.Thread] = []
             try:
                 try:
@@ -239,7 +239,7 @@ def test_replace_user_data_while_multishot_shells_are_copied():
                 hammer_error.append(exc)
                 got_terminal.set()
 
-        with uring_api.Ring(callback=callback) as ring:
+        with uring_api.Ring(callback=callback, workers=True) as ring:
             threads: list[threading.Thread] = []
             hammer_thread: threading.Thread | None = None
             try:

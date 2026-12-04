@@ -26,9 +26,8 @@ int UringApiRing_stop_delivery(UringApiRing *self);
 PyObject *UringApiRing_stop_serving(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_reset_serving(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
-/* Mode-independent wait. Reaps when no workers run. While workers own
- * the CQ, one wait delivers what they queued. When they call the
- * callback, that queue stays empty. */
+/* workers is fixed at construction. A worker ring never reaps.
+ * A single-threaded ring always reaps. */
 PyObject *UringApiRing_wait_for(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
 void cqe_fifo_clear(UringApiCqeFifo *fifo);
 /* Drain returns None when this wait snapshotted a callback (already delivered

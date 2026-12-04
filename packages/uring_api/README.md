@@ -878,9 +878,9 @@ The intended baseline is simple:
     or `poll()`. It does not raise for `SINGLE_ISSUER` or `DEFER_TASKRUN`.
     With nobody inside `io_uring_enter` it returns without entering;
 - multiple concurrent `wait()` calls are serialised by the `Ring` object;
-- alternatively, callers may start their own Python threads and have each one
-    call `serve_completions()` to wait for completions and call the callback
-    directly.
+- alternatively, create the ring with `workers=True` and start Python
+    threads that each call `serve_completions()`. That mode is fixed for
+    the life of the ring. Those threads reap and call the callback.
 
 Rings created with `IORING_SETUP_DEFER_TASKRUN` pin submit and reap to the
 creating thread. `wait()`, `poll()`, and `serve_completions()` raise
@@ -910,11 +910,20 @@ thread.
 A worker publish the kernel rejects is `OSError` on that worker.
 A direct nowait that is not parked is still left for a later `submit()`.
 
-While workers own the completion queue, `wait()` is one wait. It delivers
-what those workers queued for this thread. When they call the callback
-themselves, nothing is queued, so the same wait parks until `break_wait`,
-the deadline, or the workers leave. It returns `None` and does not reap.
-Many threads may call `break_wait()`, but only one host may wait at a time.
+`workers` is fixed when the ring is created (default false). Assigning
+`ring.workers` raises `AttributeError`. A single-threaded ring reaps in
+`wait()` and `poll()`. `serve_completions()` raises `RuntimeError`.
+
+`Ring(workers=True)` never reaps. `serve_completions()` is the only
+reaper, including while no such call is in progress, and `poll()` raises
+`RuntimeError`. `wait()` is one wait. It delivers what those workers
+queued for this thread. When they call the callback themselves, nothing
+is queued, so the same wait parks until `break_wait`, the deadline, or
+the workers leave. It returns `None`. With no worker running and an empty
+queue, that wait returns at once and leaves kernel completions for the
+next worker. Many threads may call `break_wait()`, but only one host may
+wait at a time.
+
 The cond wait returns about every 100ms to check signals, including when
 `timeout` is `None`. A signal handler that sets an exception ends the wait
 with that exception. A handler that returns does not. A zero timeout

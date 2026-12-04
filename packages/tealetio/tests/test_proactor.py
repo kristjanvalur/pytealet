@@ -3149,8 +3149,8 @@ class TestUringProactor:
     def test_initializes_ring_with_entries_and_flags(self):
         created: list[_FakeUringRing] = []
 
-        def ring_factory(entries: int, flags: int, callback: object = None) -> _FakeUringRing:
-            ring = _FakeUringRing(entries, flags, callback=callback)
+        def ring_factory(entries: int, flags: int, callback: object = None, workers: bool = False) -> _FakeUringRing:
+            ring = _FakeUringRing(entries, flags, callback=callback, workers=workers)
             created.append(ring)
             return ring
 
@@ -3163,6 +3163,7 @@ class TestUringProactor:
             assert created[0].flags == 7
             assert created[0].callback.__self__ is proactor
             assert created[0].callback.__func__ is UringProactor._deliver_uring_completion
+            assert created[0].workers is True
         finally:
             proactor.close()
 
@@ -3559,8 +3560,8 @@ class TestUringProactor:
         async def run() -> bytes:
             created: list[_DeferredUringRing] = []
 
-            def ring_factory(entries: int, flags: int, callback: object = None) -> _DeferredUringRing:
-                ring = _DeferredUringRing(entries, flags, callback=callback)
+            def ring_factory(entries: int, flags: int, callback: object = None, workers: bool = False) -> _DeferredUringRing:
+                ring = _DeferredUringRing(entries, flags, callback=callback, workers=workers)
                 created.append(ring)
                 return ring
 
@@ -4902,8 +4903,9 @@ class TestUringProactor:
                 flags: int,
                 cq_entries: int | None = None,
                 callback: object = None,
+                workers: bool = False,
             ) -> None:
-                super().__init__(entries, flags, cq_entries, callback)
+                super().__init__(entries, flags, cq_entries, callback, workers)
                 self.create_buf_group_calls = 0
 
             def create_buf_group(self, buffer_size: int, buffer_count: int) -> Any:
@@ -6685,8 +6687,8 @@ class TestProactorScheduler:
 
         created: list[_DeferredUringRing] = []
 
-        def ring_factory(entries: int, flags: int, callback: object = None) -> _DeferredUringRing:
-            ring = _DeferredUringRing(entries, flags, callback=callback)
+        def ring_factory(entries: int, flags: int, callback: object = None, workers: bool = False) -> _DeferredUringRing:
+            ring = _DeferredUringRing(entries, flags, callback=callback, workers=workers)
             created.append(ring)
             return ring
 

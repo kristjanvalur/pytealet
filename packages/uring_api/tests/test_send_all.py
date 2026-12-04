@@ -1727,7 +1727,7 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
             except BaseException as exc:
                 worker_error.append(exc)
 
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False, callback=on_batch) as ring:
+        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False, callback=on_batch, workers=True) as ring:
             pending = ring.prepare_send_all(writer.fileno(), b"hello")
             assert ring.submit() >= 1
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
@@ -1780,7 +1780,7 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
             except BaseException as exc:
                 errors.append(exc)
 
-        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=on_batch) as ring:
+        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=on_batch, workers=True) as ring:
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
             assert second.prepared is False
@@ -1935,10 +1935,10 @@ def test_auto_submit_off_wait_callback_error_publishes_fd_queue_copy(ring_flags:
         writer.close()
 
 
-def _ring_auto_submit_off(ring_flags: int | None, callback=None) -> uring_api.Ring:
+def _ring_auto_submit_off(ring_flags: int | None, callback=None, workers: bool = False) -> uring_api.Ring:
     if ring_flags is None:
-        return uring_api.Ring(auto_submit=False, callback=callback)
-    return uring_api.Ring(flags=ring_flags, auto_submit=False, callback=callback)
+        return uring_api.Ring(auto_submit=False, callback=callback, workers=workers)
+    return uring_api.Ring(flags=ring_flags, auto_submit=False, callback=callback, workers=workers)
 
 
 @pytest.mark.parametrize(
@@ -2004,7 +2004,7 @@ def test_auto_submit_off_worker_publishes_fd_queue_copy(ring_flags: int | None):
             if second is not None and completion is second and completion.result is not None:
                 done.set()
 
-        with _ring_auto_submit_off(ring_flags, callback=on_complete) as ring:
+        with _ring_auto_submit_off(ring_flags, callback=on_complete, workers=True) as ring:
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
             parked["second"] = second
@@ -2057,7 +2057,7 @@ def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | No
             if completion.result is not None:
                 done.set()
 
-        with _ring_auto_submit_off(ring_flags, callback=on_complete) as ring:
+        with _ring_auto_submit_off(ring_flags, callback=on_complete, workers=True) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             worker = threading.Thread(target=ring.serve_completions)
@@ -2096,7 +2096,7 @@ def test_single_issuer_worker_next_leg_enter_fails():
             except BaseException as exc:
                 errors.append(exc)
 
-        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=lambda _completion: None) as ring:
+        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, callback=lambda _completion: None, workers=True) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             worker = threading.Thread(target=run_worker, args=(ring,))
@@ -2140,7 +2140,7 @@ def test_worker_next_leg_flushes_when_sq_full():
         def on_complete(completion: uring_api.Completion) -> None:
             delivered.append(completion)
 
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False, callback=on_complete) as ring:
+        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False, callback=on_complete, workers=True) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             for _ in range(ring.sq_entries):

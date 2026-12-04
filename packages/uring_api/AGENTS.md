@@ -541,16 +541,22 @@ get_sqe_try/re-validate protocol across prepare).
   `Ring(skip_owner_break_wait=False)` keeps the sticky wake for a waiter on
   another thread (inline `wait_async`). The latch must stick before that
   thread parks. There is no setter.
-- With no workers, `wait()` reaps. `callback` and
-  `deliver_on_worker` are fixed at construction (defaults `None` and true).
+- `workers` is fixed at construction (default false). False: `wait()` and
+  `poll()` reap, and `serve_completions()` raises `RuntimeError`. True:
+  `serve_completions()` is the only reaper. `wait()` never enters the
+  kernel, including when no worker call is in progress, and `poll()`
+  raises `RuntimeError`. An idle service with an empty fifo returns at
+  once and does not reap. `callback` and `deliver_on_worker` are fixed at
+  construction (defaults `None` and true).
   There is no setter and no `ring_set_callback` slot. `ring_set_c_callback()`
   still installs the C function pointer and must not be called while workers
   are active. A callback does not end `wait()`. After the batch, a timed or
   blocking wait parks again with the time still left. `break_wait` from the
   creating thread during that callback sets a flag and `wait()` returns
   once the batch is done. A wake NOP or a sticky latch does the same. A
-  peek returns. With no callback, `wait()` returns the ready list. While
-  `serve_completions()` workers own the CQ, `wait()` is one wait. It
+  peek returns. With no callback, `wait()` returns the ready list. On a
+  worker ring, `wait()` is that wait whether or not a worker is inside
+  `serve_completions()`. It
   delivers a packaged fifo. When those workers call the callback, nothing
   is queued, so the same wait parks until `break_wait`, the deadline, or
   the workers leave. It returns `None` and does not reap, so it does not

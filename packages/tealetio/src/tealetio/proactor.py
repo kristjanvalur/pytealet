@@ -804,6 +804,8 @@ class _UringRingFactory(Protocol):
         entries: int,
         flags: int,
         callback: Callable[..., object] | None = None,
+        *,
+        workers: bool = False,
     ) -> _UringRing: ...
 
 
@@ -818,12 +820,15 @@ def _default_uring_ring_factory(
     flags: int,
     cq_entries: int | None = None,
     callback: Callable[..., object] | None = None,
+    *,
+    workers: bool = False,
 ) -> _UringRing:
     return uring_api.Ring(
         entries=entries,
         flags=flags,
         cq_entries=_resolve_uring_cq_entries(entries, cq_entries),
         callback=callback,
+        workers=workers,
     )
 
 
@@ -2723,9 +2728,12 @@ class UringProactor(ProactorBase):
     kernel poller, or OR extra setup flags with ``DEFAULT_URING_SETUP_FLAGS``.
 
     Default mode starts Python completion service threads that call
-    ``ring.serve_completions()`` and deliver via ``Ring.callback``. Sync
-    ``wait()`` calls ``ring.wait()``. With workers calling the
-    callback, that call publishes the queue and parks until
+    ``ring.serve_completions()`` and deliver via ``Ring.callback``. The
+    ring is created with ``workers=True`` when ``completion_threads`` is
+    greater than zero, and ``workers=False`` when it is zero. A custom
+    ``ring_factory`` is called with that flag. Sync ``wait()`` calls
+    ``ring.wait()``. On a worker ring that call never reaps: with workers
+    calling the callback, it publishes the queue and parks until
     ``wake_wait()`` → ``ring.break_wait()``. Async ``wait_async()`` parks
     on an ``EventWakeupManager`` (same shape as ``ThreadedSelectorProactor``)
     — workers already own CQ reaping, so the asyncio loop need not service
@@ -2760,9 +2768,15 @@ class UringProactor(ProactorBase):
                 flags,
                 cq_entries,
                 self._deliver_uring_completion,
+                workers=completion_threads > 0,
             )
         else:
-            self._ring = ring_factory(entries, flags, callback=self._deliver_uring_completion)
+            self._ring = ring_factory(
+                entries,
+                flags,
+                callback=self._deliver_uring_completion,
+                workers=completion_threads > 0,
+            )
         try:
             self._capabilities = uring_api.probe(entries=entries, flags=flags)
         except (OSError, RuntimeError, NotImplementedError):

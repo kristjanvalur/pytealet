@@ -1876,6 +1876,10 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
     if (ring_check_open(self) < 0) {
         return NULL;
     }
+    if (!self->workers) {
+        PyErr_SetString(PyExc_RuntimeError, "serve_completions() requires workers=True");
+        return NULL;
+    }
 
     Py_BEGIN_CRITICAL_SECTION(self);
     if (!self->initialized) {
@@ -2096,63 +2100,6 @@ static PyObject *marshal_list_from_detached(PyObject **items, size_t head, size_
     }
     PyMem_Free(items);
     return list;
-}
-
-/* 1 and the error is cleared when wait() lost the race with a service
- * that does not invoke on the worker. 0 leaves the error as it was. */
-static int take_service_active_error(void) {
-    PyObject *type = NULL;
-    PyObject *value = NULL;
-    PyObject *tb = NULL;
-    PyObject *text = NULL;
-    int match = 0;
-
-    if (!PyErr_ExceptionMatches(PyExc_RuntimeError)) {
-        return 0;
-    }
-    PyErr_Fetch(&type, &value, &tb);
-    if (value) {
-        text = PyObject_Str(value);
-        if (text && PyUnicode_CompareWithASCIIString(text, "completion service is active") == 0) {
-            match = 1;
-        }
-    }
-    Py_XDECREF(text);
-    if (!match) {
-        PyErr_Restore(type, value, tb);
-        return 0;
-    }
-    Py_DECREF(type);
-    Py_XDECREF(value);
-    Py_XDECREF(tb);
-    return 1;
-}
-
-enum {
-    WAIT_ROUTE_REAP = 0,
-    WAIT_ROUTE_SERVE = 1,
-};
-
-/* REAP when this thread should enter the kernel. SERVE when workers
- * own the CQ, or a packaged fifo is still queued. Both worker modes
- * use that one wait. */
-static int wait_route(UringApiRing *self) {
-    int service;
-    int pending;
-
-    Py_BEGIN_CRITICAL_SECTION(self);
-    service = self->receive_state == URING_API_RECEIVE_DELIVERING;
-    Py_END_CRITICAL_SECTION();
-    if (service) {
-        return WAIT_ROUTE_SERVE;
-    }
-    pthread_mutex_lock(&self->cqe_mu);
-    pending = self->marshal_count > 0;
-    pthread_mutex_unlock(&self->cqe_mu);
-    if (pending) {
-        return WAIT_ROUTE_SERVE;
-    }
-    return WAIT_ROUTE_REAP;
 }
 
 /* Publish the whole queue. This is the host turn while workers own the
@@ -2439,31 +2386,21 @@ static PyObject *wait_while_workers_serve(UringApiRing *self, int timeout_kind, 
 }
 
 /*
- * No workers: reap and deliver here. A callback does not end that wait.
- * Workers own the CQ: one wait delivers what they queued. When they
- * call the callback, that queue stays empty. The reap loop and the
- * serve loop stay separate.
+ * workers is fixed at construction. A worker ring never reaps: the
+ * serve park delivers the fifo, or parks while workers call the
+ * callback. A single-threaded ring always reaps. There is no snapshot
+ * of who is inside serve_completions.
  */
 PyObject *UringApiRing_wait_for(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
-    int route;
     PyObject *ready;
 
     if (ring_check_open(self) < 0) {
         return NULL;
     }
-    route = wait_route(self);
-    if (route != WAIT_ROUTE_REAP) {
+    if (self->workers) {
         return wait_while_workers_serve(self, timeout_kind, timeout);
     }
-
     ready = UringApiRing_wait_impl(self, timeout_kind, timeout);
-    if (!ready && take_service_active_error()) {
-        route = wait_route(self);
-        if (route != WAIT_ROUTE_REAP) {
-            return wait_while_workers_serve(self, timeout_kind, timeout);
-        }
-        ready = UringApiRing_wait_impl(self, timeout_kind, timeout);
-    }
     return UringApiRing_wait_finish_with_optional_delivery(self, ready);
 }
 
@@ -2498,6 +2435,10 @@ int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel
     int errnum;
 
     if (ring_check_open(self) < 0) {
+        return -1;
+    }
+    if (self->workers) {
+        PyErr_SetString(PyExc_RuntimeError, "poll() enters the kernel; a worker ring does not reap");
         return -1;
     }
     if (receive_wait_begin(self) < 0) {

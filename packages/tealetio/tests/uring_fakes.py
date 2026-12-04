@@ -231,6 +231,7 @@ class _FakeUringRing:
         flags: int,
         cq_entries: int | None = None,
         callback: object = None,
+        workers: bool = False,
     ) -> None:
         self.entries = entries
         self.flags = flags
@@ -241,6 +242,7 @@ class _FakeUringRing:
         self.closed = False
         self.running = False
         self.callback = callback
+        self.workers = workers
         self.exception_handler = None
         self.nowait_error_handler = None
         self.submit_count = 0
@@ -1575,8 +1577,9 @@ class _DeferredSocketUringRing(_FakeUringRing):
         flags: int = 0,
         cq_entries: int | None = None,
         callback: object = None,
+        workers: bool = False,
     ) -> None:
-        super().__init__(entries, flags, cq_entries, callback)
+        super().__init__(entries, flags, cq_entries, callback, workers)
         self.pending_socket: list[SimpleNamespace] = []
         self.last_socket_fd: int | None = None
 
@@ -1618,8 +1621,9 @@ class _DeferredCreateSocketUringRing(_DeferredSocketUringRing):
         flags: int = 0,
         cq_entries: int | None = None,
         callback: object = None,
+        workers: bool = False,
     ) -> None:
-        super().__init__(entries, flags, cq_entries, callback)
+        super().__init__(entries, flags, cq_entries, callback, workers)
         self.pending_connect: list[SimpleNamespace] = []
 
     def prepare_connect(self, fd: int, address: Any, user_data: object = None) -> SimpleNamespace:
@@ -1724,8 +1728,9 @@ class _DeferredUringRing(_FakeUringRing):
         flags: int = 0,
         cq_entries: int | None = None,
         callback: object = None,
+        workers: bool = False,
     ) -> None:
-        super().__init__(entries, flags, cq_entries, callback)
+        super().__init__(entries, flags, cq_entries, callback, workers)
         self.pending_cancel_target: list[SimpleNamespace] = []
 
     def prepare_recv(self, fd: int, buf: Any, flags: int = 0, user_data: object = None) -> SimpleNamespace:
@@ -1809,8 +1814,9 @@ class _FailingPrepareUringRing(_DeferredUringRing):
         flags: int = 0,
         cq_entries: int | None = None,
         callback: object = None,
+        workers: bool = False,
     ) -> None:
-        super().__init__(entries, flags, cq_entries, callback)
+        super().__init__(entries, flags, cq_entries, callback, workers)
         self.fail_next_prepare = False
         self.last_user_data: object | None = None
 
@@ -1864,8 +1870,9 @@ class _FailSecondPollUringRing(_FakeUringRing):
         flags: int = 0,
         cq_entries: int | None = None,
         callback: object = None,
+        workers: bool = False,
     ) -> None:
-        super().__init__(entries, flags, cq_entries, callback)
+        super().__init__(entries, flags, cq_entries, callback, workers)
         self._poll_count = 0
 
     def prepare_poll(self, fd: int, mask: int, user_data: object = None) -> SimpleNamespace:

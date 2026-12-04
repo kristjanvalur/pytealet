@@ -11,13 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- With no workers, ``wait()`` reaps. While ``serve_completions`` workers
-  are calling the callback (``deliver_on_worker``, the default), ``wait()``
-  publishes the queue and parks until ``break_wait``. It returns ``None``
-  and does not reap. A zero timeout publishes and returns. Pass
-  ``deliver_on_worker=False``, or serve with no callback, and the worker
-  packages the completion while ``wait()`` delivers it: the callback runs
-  on that thread, or ``wait()`` returns the list.
+- ``workers`` is fixed when the ring is created (default false). A
+  single-threaded ring reaps in ``wait()`` and ``poll()``.
+  ``serve_completions()`` raises ``RuntimeError``. ``Ring(workers=True)``
+  never reaps, including while no ``serve_completions()`` call is in
+  progress. ``poll()`` raises ``RuntimeError``. ``wait()`` delivers what
+  those workers queued, or parks until ``break_wait`` when they call the
+  callback. With no worker running and an empty queue it returns at once
+  and leaves kernel completions queued. ``ring_new`` stays single-threaded.
+  Pass ``deliver_on_worker=False``, or serve with no callback, and the
+  worker packages the completion while ``wait()`` delivers it.
 - ``ACCEPT_TCP_NODELAY`` in the ``prepare_accept`` / ``prepare_accept_multishot``
   flags word. The bit is removed before ``accept4``. On success the extension
   sets ``TCP_NODELAY`` before the accepted fd is delivered, including a
