@@ -31,13 +31,6 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
                                     struct __kernel_timespec *timeout, UringApiCompletionCallback c_callback,
                                     void *c_callback_user_data, PyObject *py_callback);
 
-static PyObject *drain_empty_result(bool deliver) {
-    if (deliver) {
-        Py_RETURN_NONE;
-    }
-    return PyList_New(0);
-}
-
 static int break_wait_from_owner_thread(UringApiRing *self) {
     unsigned long long owner = self->owner_thread_id;
 
@@ -170,33 +163,6 @@ static int package_ready_completion(UringApiRing *ring, UringApiCompletion *comp
         return 0;
     }
     *out = result;
-    return 0;
-}
-
-static int append_ready_completion(UringApiRing *ring, UringApiCompletion *completion, int res, unsigned int flags,
-                                   unsigned long long leg_index, PyObject **ready) {
-    PyObject *result;
-
-    if (package_ready_completion(ring, completion, res, flags, leg_index, &result) < 0) {
-        return -1;
-    }
-    if (!result) {
-        return 0;
-    }
-    /* lazy list: allocate only when the first user-visible completion is ready. */
-    if (*ready == NULL) {
-        *ready = PyList_New(1);
-        if (!*ready) {
-            Py_DECREF(result);
-            return -1;
-        }
-        PyList_SET_ITEM(*ready, 0, result);
-    } else if (PyList_Append(*ready, result) < 0) {
-        Py_DECREF(result);
-        return -1;
-    } else {
-        Py_DECREF(result);
-    }
     return 0;
 }
 
@@ -732,62 +698,48 @@ static int handle_reap_ret(int reap_ret, int eintr_ok) {
     return -1;
 }
 
-/* 1 = a callback ran or a pull-mode list grew. 0 = nothing user-visible. -1 = error. */
-static int apply_ready_cqe(UringApiRing *self, const UringApiStagedCQE *staged, bool deliver,
-                           UringApiCompletionCallback c_callback, void *c_callback_user_data, PyObject *py_callback,
-                           PyObject **ready_list, int *callback_failed, PyObject **exc_type, PyObject **exc_value,
-                           PyObject **exc_tb) {
+/* 1 = the callback ran. 0 = nothing user-visible. -1 = error.
+ * A callback error is stashed so the burst can flush, then the caller
+ * reraises it. */
+static int apply_ready_cqe(UringApiRing *self, const UringApiStagedCQE *staged, UringApiCompletionCallback c_callback,
+                           void *c_callback_user_data, PyObject *py_callback, int *callback_failed, PyObject **exc_type,
+                           PyObject **exc_value, PyObject **exc_tb) {
     int saw = 0;
+    PyObject *result = NULL;
+    /* snapshot before package. the next-leg fill and the FIFO copy
+     * run inside package_ready_completion. the publish below
+     * compares against these counts so it sees those SQEs. */
+    uint64_t prepared_at_entry = ring_thread_publish_sqes();
+    uint64_t internal_at = ring_thread_housekeeping_sqes();
 
-    if (deliver) {
-        PyObject *result = NULL;
-        /* snapshot before package. the next-leg fill and the FIFO copy
-         * run inside package_ready_completion. the publish below
-         * compares against these counts so it sees those SQEs. */
-        uint64_t prepared_at_entry = ring_thread_publish_sqes();
-        uint64_t internal_at = ring_thread_housekeeping_sqes();
-
-        if (package_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index, &result) <
-            0) {
-            return -1;
-        }
-        if (result) {
-            saw = 1;
-            if (delivery_invoke_one(self, result, c_callback, c_callback_user_data, py_callback) < 0) {
-                if (!*callback_failed) {
-                    *callback_failed = 1;
-                    PyErr_Fetch(exc_type, exc_value, exc_tb);
-                } else {
-                    PyErr_WriteUnraisable(result);
-                }
-            }
-            Py_DECREF(result);
-        }
-        /* the send_all completion already copied its FIFO. on a service
-         * thread, publish is the one enter. host wait() is not
-         * DELIVERING, so publish does not enter. the burst flush after
-         * the loop is that enter. */
-        if (publish_after_callback(self, prepared_at_entry, internal_at) < 0) {
-            if (*callback_failed) {
-                PyErr_WriteUnraisable((PyObject *)self);
-                return 0;
-            }
-            return -1;
-        }
-        return saw;
+    if (package_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index, &result) <
+        0) {
+        return -1;
     }
-    {
-        Py_ssize_t before = (ready_list != NULL && *ready_list != NULL) ? PyList_GET_SIZE(*ready_list) : 0;
-
-        if (append_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index,
-                                    ready_list) < 0) {
-            return -1;
+    if (result) {
+        saw = 1;
+        if (delivery_invoke_one(self, result, c_callback, c_callback_user_data, py_callback) < 0) {
+            if (!*callback_failed) {
+                *callback_failed = 1;
+                PyErr_Fetch(exc_type, exc_value, exc_tb);
+            } else {
+                PyErr_WriteUnraisable(result);
+            }
         }
-        if (ready_list != NULL && *ready_list != NULL && PyList_GET_SIZE(*ready_list) > before) {
-            return 1;
-        }
+        Py_DECREF(result);
     }
-    return 0;
+    /* the send_all completion already copied its FIFO. on a service
+     * thread, publish is the one enter. host wait() is not
+     * DELIVERING, so publish does not enter. the burst flush after
+     * the loop is that enter. */
+    if (publish_after_callback(self, prepared_at_entry, internal_at) < 0) {
+        if (*callback_failed) {
+            PyErr_WriteUnraisable((PyObject *)self);
+            return 0;
+        }
+        return -1;
+    }
+    return saw;
 }
 
 static int wait_flush_pending_sqes(UringApiRing *self, unsigned char kind);
@@ -830,15 +782,14 @@ static int wait_timeout_remaining(struct __kernel_timespec *timeout, const struc
 }
 
 static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout,
-                                         bool deliver, UringApiCompletionCallback c_callback,
-                                         void *c_callback_user_data, PyObject *py_callback) {
+                                         UringApiCompletionCallback c_callback, void *c_callback_user_data,
+                                         PyObject *py_callback) {
     struct io_uring_cqe *cqe = NULL;
     int reap_ret = 0;
     int first = 1;
     int delivered = 0;
     int callback_failed = 0;
     uint64_t harvested = 0;
-    PyObject *ready_list = NULL;
     PyObject *exc_type = NULL;
     PyObject *exc_value = NULL;
     PyObject *exc_tb = NULL;
@@ -871,14 +822,12 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
         Py_END_ALLOW_THREADS;
 
         if (handle_reap_ret(reap_ret, 0) < 0) {
-            Py_XDECREF(ready_list);
             return NULL;
         }
         if (reap_ret != 0 || !cqe) {
             /* idle, timeout, or a sticky break_wait with nothing queued.
              * not a silent burst: return. retrying would swallow the wake. */
-            Py_XDECREF(ready_list);
-            return drain_empty_result(deliver);
+            Py_RETURN_NONE;
         }
 
         /* this burst's handling: callbacks, a send-all leg, a parked fill.
@@ -908,15 +857,14 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
                 continue;
             }
             {
-                int saw = apply_ready_cqe(self, &staged, deliver, c_callback, c_callback_user_data, py_callback,
-                                          &ready_list, &callback_failed, &exc_type, &exc_value, &exc_tb);
+                int saw = apply_ready_cqe(self, &staged, c_callback, c_callback_user_data, py_callback,
+                                          &callback_failed, &exc_type, &exc_value, &exc_tb);
 
                 if (saw < 0) {
                     /* packaging can queue a copy and then fail. that copy
                      * still belongs to this burst's flush. */
                     ring_note_wait_burst(&self->stats.wait_front_events, &self->stats.wait_front_cqes, harvested);
                     (void)wait_flush_keeping_error(self, prepared_at, internal_at);
-                    Py_XDECREF(ready_list);
                     Py_XDECREF(exc_type);
                     Py_XDECREF(exc_value);
                     Py_XDECREF(exc_tb);
@@ -932,7 +880,6 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
         if (callback_failed) {
             /* same flush as the success path. the callback error stays
              * the one wait() raises. */
-            Py_XDECREF(ready_list);
             PyErr_Restore(exc_type, exc_value, exc_tb);
             (void)wait_flush_keeping_error(self, prepared_at, internal_at);
             return NULL;
@@ -943,7 +890,6 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
          * prepared nothing does not enter. peek returns after this, so a
          * leg filled here is not left for the next wait(). */
         if (driver_flush_if_prepared(self, prepared_at, internal_at) < 0) {
-            Py_XDECREF(ready_list);
             return NULL;
         }
         /* nothing user-visible, and not a break_wait (wake NOP, or the
@@ -956,20 +902,13 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
         if (timeout_kind != URING_API_WAIT_PEEK && delivered == 0 && !saw_wake && !from_sticky &&
             (ring_policy_before_reap(self) || ring_thread_housekeeping_sqes() != internal_at)) {
             if (have_deadline && !wait_timeout_remaining(timeout, &deadline)) {
-                Py_XDECREF(ready_list);
-                return drain_empty_result(deliver);
+                Py_RETURN_NONE;
             }
             continue;
         }
         break;
     }
-    if (deliver) {
-        Py_RETURN_NONE;
-    }
-    if (ready_list) {
-        return ready_list;
-    }
-    return PyList_New(0);
+    Py_RETURN_NONE;
 }
 
 /* 1 when this before-wait flush should call io_uring_submit. a normal
@@ -1129,7 +1068,6 @@ PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __
     void *c_callback_user_data = NULL;
     PyObject *py_callback = NULL;
     PyObject *ready;
-    bool deliver;
     int joining = 0;
     int failed = 0;
 
@@ -1157,6 +1095,9 @@ PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __
     } else if (self->receive_state != URING_API_RECEIVE_IDLE) {
         PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
         failed = 1;
+    } else if (!self->delivery_callback && !self->c_delivery_callback) {
+        PyErr_SetString(PyExc_RuntimeError, "delivery callback is not set");
+        failed = 1;
     } else {
         self->receive_state = URING_API_RECEIVE_WAITING;
     }
@@ -1167,7 +1108,7 @@ PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __
 
     /* one sample for this wait: kernel wait can drop the GIL, and Ring.callback
      * may change while receive_state is WAITING. */
-    deliver = delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
+    (void)delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
 
     if (joining) {
         unsigned char kind = break_wait_from_owner_thread(self) ? URING_API_SUBMIT_MAIN : URING_API_SUBMIT_WORKER;
@@ -1198,8 +1139,7 @@ PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __
         return NULL;
     }
 
-    ready =
-        drain_ready_completions(self, timeout_kind, timeout, deliver, c_callback, c_callback_user_data, py_callback);
+    ready = drain_ready_completions(self, timeout_kind, timeout, c_callback, c_callback_user_data, py_callback);
     Py_XDECREF(py_callback);
     receive_wait_end(self);
     wait_participant_end(self, 0);
@@ -1504,21 +1444,6 @@ fail:
     if (PyErr_Occurred()) {
         report_via_exception_handler(self, "Exception building nowait_error_handler context");
     }
-}
-
-/* Drain returns None when this wait snapshotted a callback (already delivered,
- * or empty). A list is always pull-mode. Do not re-read Ring.callback here. */
-PyObject *UringApiRing_wait_finish_with_optional_delivery(UringApiRing *self, PyObject *ready) {
-    if (!ready) {
-        return NULL;
-    }
-    if (ready != Py_None) {
-        return ready;
-    }
-    Py_DECREF(ready);
-    /* the burst flush already published SQEs this thread prepared.
-     * pull-mode wait() returns the list above. */
-    Py_RETURN_NONE;
 }
 
 enum {
@@ -1838,7 +1763,7 @@ static int waiter_consume_burst(UringApiRing *self, struct io_uring_cqe *first, 
             continue;
         }
         if (n <= 1) {
-            if (apply_ready_cqe(self, &staged, 1, c_callback, c_callback_user_data, py_callback, NULL, &callback_failed,
+            if (apply_ready_cqe(self, &staged, c_callback, c_callback_user_data, py_callback, &callback_failed,
                                 &exc_type, &exc_value, &exc_tb) < 0) {
                 ring_note_wait_burst(stat_events, stat_cqes, harvested);
                 Py_XDECREF(exc_type);
@@ -2108,7 +2033,6 @@ PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS) {
     struct __kernel_timespec timeout;
     PyObject *timeout_obj = Py_None;
     int timeout_kind;
-    PyObject *ready;
 
     if (!URING_API_PARSE_KEYWORDS("|O", keywords, &timeout_obj)) {
         return NULL;
@@ -2118,8 +2042,7 @@ PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS) {
         return NULL;
     }
 
-    ready = UringApiRing_wait_impl(self, timeout_kind, &timeout);
-    return UringApiRing_wait_finish_with_optional_delivery(self, ready);
+    return UringApiRing_wait_impl(self, timeout_kind, &timeout);
 }
 
 static int cq_is_ready(UringApiRing *self) { return io_uring_cq_ready(&self->ring) != 0; }

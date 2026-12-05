@@ -199,11 +199,10 @@ typedef struct UringApi_CAPI {
 
     int (*ring_break_wait)(PyObject *ring);
     /*
-     * Wait for ready completions.
-     * With no delivery callback: returns a new list reference (empty on timeout
-     * or break_wait). With a Python or C delivery callback: invokes the callback
-     * once per user-visible CQE and returns None; empty drains skip the
-     * callback and still return None.
+     * Wait for ready completions. Requires a Python or C delivery callback
+     * and returns None. Invokes that callback once per user-visible CQE.
+     * Empty drains skip the callback. With no callback this raises
+     * RuntimeError.
      * The first wait uses the requested timeout; once one completion is ready,
      * additional CQEs are drained with zero wait before return/delivery.
      * timeout < 0 blocks indefinitely, timeout == 0 performs a non-blocking peek,

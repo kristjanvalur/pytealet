@@ -9,7 +9,8 @@ import pytest
 import uring_api
 
 from conftest import require_uring
-from helpers import drain_until, wait_one
+from helpers import drain_until, wait_batch, wait_one
+
 
 
 def _prepare_multishot(ring, reader):
@@ -224,7 +225,7 @@ def test_wait_does_not_submit_silenced_recv_multishot_cancel():
             handle.no_deliver_multi = True
             before = ring.stats()
             ring.prepare_cancel_nowait(handle)
-            ring.wait(0)
+            wait_batch(ring, 0)
             held = ring.stats()
             assert held["submit_main_events"] == before["submit_main_events"]
             assert held["submit_main_sqes"] == before["submit_main_sqes"]
@@ -249,7 +250,7 @@ def test_wait_submits_recv_multishot_cancel_without_the_flag():
             assert ring.submit() >= 1
             before = ring.stats()
             ring.prepare_cancel_nowait(handle)
-            ring.wait(0)
+            wait_batch(ring, 0)
             after = ring.stats()
             assert after["submit_main_events"] == before["submit_main_events"] + 1
             assert after["submit_main_sqes"] == before["submit_main_sqes"] + 1
@@ -279,7 +280,7 @@ def test_no_deliver_multi_does_not_drop_accept_fd():
             handle.no_deliver_multi = True
             assert handle.no_deliver_multi is True
             client = socket.create_connection(server.getsockname(), timeout=1.0)
-            seen = ring.wait(1.0)
+            seen = wait_batch(ring, 1.0)
             assert len(seen) == 1
             completion = seen[0]
             if completion.res < 0:
@@ -316,7 +317,7 @@ def test_no_deliver_multi_does_not_drop_poll_multishot():
             handle.no_deliver_multi = True
             assert handle.no_deliver_multi is True
             writer.send(b"a")
-            seen = ring.wait(1.0)
+            seen = wait_batch(ring, 1.0)
             assert len(seen) == 1
             completion = seen[0]
             if completion.res < 0:

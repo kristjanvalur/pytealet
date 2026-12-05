@@ -550,8 +550,8 @@ get_sqe_try/re-validate protocol across prepare).
   `wait()` joins as another participant (a deadline and a leave flag, not a
   service worker). The unique reaper pushes a CQE copy when that count is
   more than one. `break_wait()` makes that `wait()` return and leaves the
-  workers running. `wait()` with no callback still raises `RuntimeError`
-  while the service is active. Join worker threads and call `stop_serving()`
+  workers running. `wait()` always returns `None` and requires a delivery
+  callback, including a lone wait. Join worker threads and call `stop_serving()`
   before `close()`.
 - Delivery callback exceptions invoke `exception_handler` when set; handler
   failures (or no handler) propagate from `serve_completions()` and stop only

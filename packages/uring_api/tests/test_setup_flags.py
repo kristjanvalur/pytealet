@@ -10,9 +10,10 @@ import pytest
 import uring_api
 
 from helpers import (
-    wait_one,
     connected_tcp_pair,
     require_setup_flags,
+    wait_batch,
+    wait_one,
 )
 
 def test_single_issuer_allows_submit_and_wait_from_one_thread():
@@ -113,7 +114,7 @@ def test_sqpoll_ignores_single_issuer_for_submit():
             assert thread.is_alive() is False
             assert errors == []
             assert submitted == [1]
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
             assert pending in batch
             assert pending.res == 4
     finally:
@@ -182,13 +183,13 @@ def test_defer_taskrun_rejects_cross_thread_wait():
     try:
         with uring_api.Ring(entries=4, flags=flags) as ring:
             ring.prepare_recv(reader.fileno(), bytearray(8))
-            assert ring.wait(0) == []
+            assert wait_batch(ring, 0) == []
             errors: list[OSError] = []
 
             def wait_from_other_thread():
                 try:
                     # a blocking wait enters. a peek would not.
-                    ring.wait(None)
+                    wait_batch(ring, None)
                 except OSError as exc:
                     errors.append(exc)
 
@@ -239,7 +240,7 @@ def test_single_issuer_allows_cross_thread_wait():
             results: list[object] = []
 
             def wait_from_other_thread():
-                results.append(ring.wait(1.0))
+                results.append(wait_batch(ring, 1.0))
 
             thread = threading.Thread(target=wait_from_other_thread)
             thread.start()
@@ -411,13 +412,13 @@ def test_omitted_flags_publish_nowait_before_wait():
     try:
         with uring_api.Ring() as ring:
             assert ring.prepare_close_nowait(first_fd) is None
-            assert ring.wait(0) == []
+            assert wait_batch(ring, 0) == []
             assert ring.stats()["submit_main_sqes"] == 1
             assert _fd_closed(first_fd)
 
         with uring_api.Ring(flags=0) as ring:
             assert ring.prepare_close_nowait(second_fd) is None
-            assert ring.wait(0) == []
+            assert wait_batch(ring, 0) == []
             os.fstat(second_fd)
             assert ring.stats()["submit_main_sqes"] == 0
             assert ring.submit() == 1
@@ -476,7 +477,7 @@ def test_sqpoll_wait_publishes():
             queued = ring.stats()
             assert queued["sqe"] == 1
             assert _submitted_sqes(queued) == 0
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
             assert pending in batch
             assert pending.res == 4
             published = ring.stats()
@@ -501,11 +502,11 @@ def test_sqpoll_wait_publishes_nowait_before_blocking():
             queued = ring.stats()
             assert queued["sqe"] == 1
             assert _submitted_sqes(queued) == 0
-            assert ring.wait(0) == []
+            assert wait_batch(ring, 0) == []
             published = ring.stats()
             assert published["submit_main_sqes"] == 1
             again = published["submit_main_sqes"]
-            assert ring.wait(0) == []
+            assert wait_batch(ring, 0) == []
             assert ring.stats()["submit_main_sqes"] == again
             deadline = time.monotonic() + 1.0
             closed = False
@@ -552,7 +553,7 @@ def test_sqpoll_full_sq_publishes_to_make_room():
             seen: list[uring_api.Completion] = []
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline and len(seen) < 3:
-                seen.extend(ring.wait(0.05) or [])
+                seen.extend(wait_batch(ring, 0.05) or [])
             assert {item.user_data for item in seen} == {"a", "b", "c"}
             assert first in seen and second in seen and third in seen
             assert third.res == 1

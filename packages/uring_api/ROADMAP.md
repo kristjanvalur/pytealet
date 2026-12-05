@@ -254,7 +254,10 @@ null pointers; no need to bump pre-release `abi_version` solely for appends.
 ```python
 buf_group = ring.create_buf_group(buffer_size=16384, buffer_count=256)
 pending = ring.prepare_recv_buf(fd, buf_group, user_data=token)
-completion = ring.wait()
+seen = []
+ring.callback = seen.append
+ring.wait()
+completion = seen[0]
 view = memoryview(completion.result)
 try:
     process(view)
@@ -267,7 +270,10 @@ views until EOF, cancellation, or `-ENOBUFS`:
 
 ```python
 handle = ring.prepare_recv_multishot(fd, buf_group, 0, token)
-completion = ring.wait()
+seen = []
+ring.callback = seen.append
+ring.wait()
+completion = seen[0]
 view = memoryview(completion.result)
 try:
     process(view)
@@ -362,11 +368,17 @@ The low-level API is implemented and keeps the surface close to `poll(2)`:
 
 ```python
 handle = ring.prepare_poll(fd, mask, user_data)
-completion = ring.wait()
+seen = []
+ring.callback = seen.append
+ring.wait()
+completion = seen[0]
 assert completion.result == completion.res  # event mask
 
 handle = ring.prepare_poll_multishot(fd, mask, user_data)
-completion = ring.wait()
+seen = []
+ring.callback = seen.append
+ring.wait()
+completion = seen[0]
 ring.prepare_poll_remove(handle)
 ```
 

@@ -29,9 +29,6 @@ PyObject *UringApiRing_stop_serving(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_reset_serving(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
 void cqe_fifo_clear(UringApiCqeFifo *fifo);
-/* Drain returns None when this wait snapshotted a callback (already delivered
- * or empty); consume that, flush, and return None. A list is pull-mode. */
-PyObject *UringApiRing_wait_finish_with_optional_delivery(UringApiRing *self, PyObject *ready);
 PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *ignored);
 int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallback callback, void *user_data);
 PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS);

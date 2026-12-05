@@ -8,12 +8,13 @@ import pytest
 import uring_api
 
 from helpers import (
-    collect_completions,
-    wait_one,
     assert_fd_nonblocking_cloexec,
+    collect_completions,
     connect_to_listener,
     connected_tcp_pair,
     so_linger,
+    wait_batch,
+    wait_one,
 )
 from conftest import require_uring, require_uring_capability
 
@@ -321,7 +322,7 @@ def test_ring_accept_multishot_tcp_nodelay_when_available():
             cancelled = False
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                for item in ring.wait(0.0):
+                for item in wait_batch(ring, 0.0):
                     if item is handle:
                         cancelled = True
                         break
@@ -479,7 +480,7 @@ def test_ring_accept_multishot_completion_when_available():
             cancelled = False
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                for completion in ring.wait(0.0):
+                for completion in wait_batch(ring, 0.0):
                     if completion is handle:
                         cancelled = True
                         break
@@ -674,7 +675,7 @@ def test_ring_close_abortive_is_keyword_only():
                 except OSError as exc:
                     assert exc.errno == errno.EBADF
                     break
-                ring.wait(0)
+                wait_batch(ring, 0)
             else:
                 raise AssertionError("abortive nowait close did not close the fd")
     finally:
@@ -787,7 +788,7 @@ def test_ring_cancel_nowait_no_completion():
             pending = ring.prepare_recv(reader.fileno(), bytearray(4), 0, object())
             assert ring.prepare_cancel_nowait(pending) is None
             writer.send(b"xxxx")
-            ring.wait(1.0)
+            wait_batch(ring, 1.0)
         assert all(getattr(c, "kind", None) != uring_api.COMPLETION_KIND_CANCEL for c in delivered)
         assert pending in delivered or any(c is pending for c in delivered)
     finally:
@@ -846,7 +847,7 @@ def test_close_skip_success_error_delivers_when_user_data_set():
         deadline = time.monotonic() + 1.0
         done = None
         while time.monotonic() < deadline:
-            batch = ring.wait(0.1)
+            batch = wait_batch(ring, 0.1)
             if pending in batch:
                 done = pending
                 break
@@ -870,7 +871,7 @@ def test_close_skip_success_success_with_user_data_still_skipped():
         assert ring.pending_count() == 1
         deadline = time.monotonic() + 1.0
         while ring.pending_count() and time.monotonic() < deadline:
-            assert pending not in ring.wait(0.1)
+            assert pending not in wait_batch(ring, 0.1)
         assert ring.pending_count() == 0
 
 
@@ -890,7 +891,7 @@ def test_close_skip_success_error_delivers_without_user_data():
         deadline = time.monotonic() + 1.0
         done = None
         while time.monotonic() < deadline:
-            batch = ring.wait(0.1)
+            batch = wait_batch(ring, 0.1)
             if pending in batch:
                 done = pending
                 break
@@ -965,7 +966,7 @@ def test_ring_close_nowait_pull_mode_does_not_surface():
             buf = bytearray(1)
             pending = ring.prepare_recv(reader.fileno(), buf, 0, token)
             writer.send(b"z")
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
         finally:
             reader.close()
             writer.close()
@@ -1002,7 +1003,7 @@ def test_ring_nowait_error_handler_skips_successful_close():
             writer.setblocking(False)
             pending = ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
             writer.send(b"y")
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
         finally:
             reader.close()
             writer.close()
@@ -1034,7 +1035,7 @@ def test_ring_nowait_error_handler_on_failed_close():
             writer.setblocking(False)
             pending = ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
             writer.send(b"x")
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
         finally:
             reader.close()
             writer.close()
@@ -1073,7 +1074,7 @@ def test_ring_nowait_error_handler_raise_uses_exception_handler():
             writer.setblocking(False)
             pending = ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
             writer.send(b"x")
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
         finally:
             reader.close()
             writer.close()

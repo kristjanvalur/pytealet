@@ -14,18 +14,19 @@ import pytest
 import uring_api
 
 from conftest import require_uring
-from helpers import break_wait_from_other_thread
+from helpers import break_wait_from_other_thread, wait_batch
+
 
 
 def _wait_on_thread(ring: uring_api.Ring, timeout: float):
-    """Run ring.wait() off the owner thread. Unstick with break_wait on timeout."""
+    """Run wait_batch(ring) off the owner thread. Unstick with break_wait on timeout."""
 
     result: list[object] = []
     errors: list[BaseException] = []
 
     def run() -> None:
         try:
-            result.append(ring.wait())
+            result.append(wait_batch(ring))
         except BaseException as exc:
             errors.append(exc)
 
@@ -35,7 +36,7 @@ def _wait_on_thread(ring: uring_api.Ring, timeout: float):
     if thread.is_alive():
         break_wait_from_other_thread(ring)
         thread.join(1.0)
-        pytest.fail("ring.wait() did not return")
+        pytest.fail("wait_batch(ring) did not return")
     if errors:
         raise errors[0]
     return result[0]
@@ -47,7 +48,7 @@ def test_infinite_wait_returns_on_sticky_break_wait():
     with uring_api.Ring() as ring:
         break_wait_from_other_thread(ring)
         started = time.monotonic()
-        assert ring.wait() == []
+        assert wait_batch(ring) == []
         assert time.monotonic() - started < 0.5
 
 
@@ -56,7 +57,7 @@ def test_infinite_wait_returns_on_wake_nop():
 
     with uring_api.Ring() as ring:
         result: list[object] = []
-        waiter = threading.Thread(target=lambda: result.append(ring.wait()))
+        waiter = threading.Thread(target=lambda: result.append(wait_batch(ring)))
         waiter.start()
         time.sleep(0.05)
         break_wait_from_other_thread(ring)
@@ -131,7 +132,7 @@ def test_sticky_silent_burst_does_not_retry():
                 pytest.fail("silent send CQE did not arrive")
             break_wait_from_other_thread(ring)
             started = time.monotonic()
-            assert ring.wait() == []
+            assert wait_batch(ring) == []
             assert time.monotonic() - started < 0.3
     finally:
         send_reader.close()
@@ -175,7 +176,7 @@ def test_timed_wait_retries_a_silent_cqe_until_delivery():
 
             threading.Thread(target=send_later, daemon=True).start()
             started = time.monotonic()
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
             elapsed = time.monotonic() - started
             assert pending in batch
             assert pending.res == 5
@@ -220,7 +221,7 @@ def test_timed_wait_keeps_the_original_deadline():
             sender = threading.Thread(target=silent_then_payload, daemon=True)
             sender.start()
             started = time.monotonic()
-            batch = ring.wait(0.4)
+            batch = wait_batch(ring, 0.4)
             elapsed = time.monotonic() - started
             wait_done.set()
             sender.join(1.0)
@@ -232,7 +233,7 @@ def test_timed_wait_keeps_the_original_deadline():
             assert not sender.is_alive()
             assert send_pending and send_pending[0].res == 4
             writer.close()
-            seen = ring.wait(0.5)
+            seen = wait_batch(ring, 0.5)
             assert pending in seen
             assert pending.res == 0
     finally:
@@ -259,7 +260,7 @@ def test_peek_still_returns_on_a_silent_cqe():
             else:
                 pytest.fail("silent send CQE did not arrive")
             started = time.monotonic()
-            assert ring.wait(0) == []
+            assert wait_batch(ring, 0) == []
             assert time.monotonic() - started < 0.2
     finally:
         send_reader.close()

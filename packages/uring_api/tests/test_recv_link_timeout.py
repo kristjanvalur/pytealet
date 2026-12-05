@@ -18,6 +18,7 @@ import pytest
 import uring_api
 
 from conftest import require_uring
+from helpers import wait_batch
 
 
 
@@ -25,7 +26,7 @@ def _wait_op(ring: uring_api.Ring, timeout: float = 2.0) -> uring_api.Completion
     deadline = time.monotonic() + timeout
     got = None
     while got is None and time.monotonic() < deadline:
-        batch = ring.wait(0.2)
+        batch = wait_batch(ring, 0.2)
         if not batch:
             continue
         assert len(batch) == 1
@@ -33,7 +34,7 @@ def _wait_op(ring: uring_api.Ring, timeout: float = 2.0) -> uring_api.Completion
     assert got is not None
     # the timer is not delivered. it keeps pending_count up until consumed.
     while ring.pending_count() and time.monotonic() < deadline:
-        assert not ring.wait(0.05)
+        assert not wait_batch(ring, 0.05)
     assert ring.pending_count() == 0
     return got
 
@@ -205,7 +206,7 @@ def test_skip_all_timeout_outlives_the_completion():
             assert ring.submit() == 2
             deadline = time.monotonic() + 2.0
             while ring.pending_count() and time.monotonic() < deadline:
-                assert not ring.wait(0.1)
+                assert not wait_batch(ring, 0.1)
             assert ring.pending_count() == 0
             # close may skip its success CQE. the timer CQE still arrives.
             assert ring.stats()["cqe"] >= before + 1
@@ -307,7 +308,7 @@ def test_send_all_timeout_flushes_when_pair_does_not_fit():
                     reader.recv(65536)
                 except BlockingIOError:
                     pass
-                ring.wait(0)
+                wait_batch(ring, 0)
             assert pending.result == len(payload), ring.stats()
             stats = ring.stats()
             if stats["next_leg"] == 0:
@@ -315,7 +316,7 @@ def test_send_all_timeout_flushes_when_pair_does_not_fit():
             assert stats["submit_sq_full_sqes"] >= 1
             deadline = time.monotonic() + 1.0
             while ring.pending_count() > ring.sq_entries and time.monotonic() < deadline:
-                ring.wait(0)
+                wait_batch(ring, 0)
             assert ring.pending_count() == ring.sq_entries
     finally:
         reader.close()

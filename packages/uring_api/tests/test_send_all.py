@@ -10,7 +10,7 @@ import time
 
 import pytest
 from conftest import require_uring, require_uring_capability
-from helpers import connected_tcp_pair, require_setup_flags, so_linger
+from helpers import connected_tcp_pair, require_setup_flags, so_linger, wait_batch
 
 import uring_api
 
@@ -19,7 +19,7 @@ def _wait_handle(ring: uring_api.Ring, handle: uring_api.Completion, timeout: fl
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         remaining = max(0.0, deadline - time.monotonic())
-        batch = ring.wait(remaining)
+        batch = wait_batch(ring, remaining)
         if handle in batch:
             return handle
     raise AssertionError("send_all completion did not arrive")
@@ -109,7 +109,7 @@ def test_send_all_pending_count_holds_between_legs():
             while time.monotonic() < deadline:
                 # peek: a timed wait would park again on each silent leg and
                 # this thread would not get back to drain the socket.
-                batch = ring.wait(0)
+                batch = wait_batch(ring, 0)
                 if pending in batch:
                     break
                 if ring.pending_count() == 1:
@@ -160,7 +160,7 @@ def test_send_all_nowait_success():
             assert ring.pending_count() == 1
             deadline = time.monotonic() + 1.0
             while ring.pending_count() and time.monotonic() < deadline:
-                assert pending not in ring.wait(0.1)
+                assert pending not in wait_batch(ring, 0.1)
             assert ring.pending_count() == 0
             assert reader.recv(len(payload)) == payload
     finally:
@@ -184,7 +184,7 @@ def test_send_all_nowait_error_handler():
         ring.prepare(pending)
         deadline = time.monotonic() + 1.0
         while ring.pending_count() and time.monotonic() < deadline:
-            assert pending not in ring.wait(0.1)
+            assert pending not in wait_batch(ring, 0.1)
         assert ring.pending_count() == 0
         assert seen
         assert seen[0]["kind"] == uring_api.COMPLETION_KIND_SEND_ALL
@@ -251,7 +251,7 @@ def test_send_all_nowait_success_with_user_data_still_skipped():
             assert ring.prepare(pending) == 1
             deadline = time.monotonic() + 1.0
             while ring.pending_count() and time.monotonic() < deadline:
-                assert pending not in ring.wait(0.1)
+                assert pending not in wait_batch(ring, 0.1)
             assert ring.pending_count() == 0
             assert reader.recv(len(payload)) == payload
     finally:
@@ -329,7 +329,7 @@ def test_cancel_abandons_parked_continuation_before_flush():
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and pending.result is None:
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
             if pending.result is not None and pending.res == len(payload):
                 pytest.skip("send_all finished before a continuation could park")
             try:
@@ -398,7 +398,7 @@ def test_send_all_then_close_nowait_waits_for_drain():
                 except BlockingIOError:
                     pass
                 # peek, so a silent send leg returns and this thread can read.
-                seen.extend(ring.wait(0) or [])
+                seen.extend(wait_batch(ring, 0) or [])
             remaining = _drain_reader(reader, len(payload) - 1, timeout=0.2)
             done = pending if pending in seen else _wait_handle(ring, pending)
             assert done.res == len(payload)
@@ -423,7 +423,7 @@ def _drive_callback(ring: uring_api.Ring, timeout: float = 2.0) -> None:
 def _drive_until_idle(ring: uring_api.Ring, timeout: float = 2.0) -> None:
     deadline = time.monotonic() + timeout
     while ring.pending_count() and time.monotonic() < deadline:
-        ring.wait(0.1)
+        wait_batch(ring, 0.1)
     assert ring.pending_count() == 0
 
 
@@ -448,7 +448,7 @@ def _wait_prepared(ring: uring_api.Ring, handles: list[uring_api.Completion], ti
     pending = set(handles)
     deadline = time.monotonic() + timeout
     while pending and time.monotonic() < deadline:
-        pending.difference_update(ring.wait(0.2) or [])
+        pending.difference_update(wait_batch(ring, 0.2) or [])
     assert not pending
 
 
@@ -630,7 +630,7 @@ def test_idle_abortive_close_raises_when_the_sq_is_full():
             assert ring.submit() >= 1
             deadline = time.monotonic() + 2.0
             while ring.pending_count() and time.monotonic() < deadline:
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
             assert send_all.res < 0
             assert send_all.res != -errno.EBADF
             assert so_linger(fd) == (1, 0)
@@ -675,7 +675,7 @@ def test_sq_full_close_retry_clears_the_slot_mark():
             assert ring.submit() >= 1
             deadline = time.monotonic() + 2.0
             while ring.pending_count() and time.monotonic() < deadline:
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
             assert send_all.res < 0
             assert send_all.res != -errno.EBADF
             assert so_linger(fd) == (1, 0)
@@ -1175,7 +1175,7 @@ def test_idle_abortive_shutdown_nowait_is_poisoned():
             assert _wait_handle(ring, close).res == 0
             deadline = time.monotonic() + 2.0
             while not contexts and time.monotonic() < deadline:
-                ring.wait(0.2)
+                wait_batch(ring, 0.2)
         assert len(contexts) == 1
         assert contexts[0]["res"] == -errno.EBADF
         assert contexts[0]["kind"] == uring_api.COMPLETION_KIND_SHUTDOWN
@@ -1209,7 +1209,7 @@ def test_queued_shutdown_nowait_reports_the_callers_fd():
             while time.monotonic() < deadline and not any(
                 item["kind"] == uring_api.COMPLETION_KIND_SHUTDOWN for item in contexts
             ):
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
         shutdown_ctx = next(item for item in contexts if item["kind"] == uring_api.COMPLETION_KIND_SHUTDOWN)
         assert shutdown_ctx["res"] == -errno.EBADF
         assert shutdown_ctx["fd"] == fd
@@ -1261,7 +1261,7 @@ def test_successful_send_all_does_not_poison_a_queued_send():
             seen: set[uring_api.Completion] = set()
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and (send_all not in seen or send not in seen):
-                seen.update(ring.wait(0.2) or [])
+                seen.update(wait_batch(ring, 0.2) or [])
             assert send_all.res == 5
             assert send.res == 1
             assert reader.recv(6) == b"hello!"
@@ -1399,7 +1399,7 @@ def test_second_send_all_queues_behind_first():
                     got.extend(reader.recv(8192))
                 except BlockingIOError:
                     pass
-                seen.extend(ring.wait(0) or [])
+                seen.extend(wait_batch(ring, 0) or [])
             first_done = first if first in seen else _wait_handle(ring, first)
             second_done = second if second in seen else _wait_handle(ring, second)
             assert first_done.res == len(first_payload)
@@ -1427,7 +1427,7 @@ def test_waitable_conflict_counts_until_cqe():
             assert ring.pending_count() == 2
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and ring.pending_count():
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
             assert pending.res == 5
             assert extra.res == 1
             assert ring.pending_count() == 0
@@ -1497,7 +1497,7 @@ def test_cancel_of_queued_send_all_after_active():
                     reader.recv(8192)
                 except BlockingIOError:
                     pass
-                seen.extend(ring.wait(0) or [])
+                seen.extend(wait_batch(ring, 0) or [])
             assert ring.pending_count() == 0
             assert first.res == len(first_payload) or first.res > 0
             assert second in seen
@@ -1535,7 +1535,7 @@ def test_send_all_next_leg_flushes_when_sq_full():
             drainer.start()
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and pending.result is None:
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
             if pending.result is None:
                 pytest.fail("send_all did not complete")
             assert pending.res == len(payload)
@@ -1606,7 +1606,7 @@ def test_conflict_parks_when_leftover_drain_hits_sq_full():
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and pending.result is None:
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
             if pending.result is not None and pending.res == len(payload):
                 pytest.skip("send_all finished before a continuation could park")
             close = ring.construct_close(writer.fileno())
@@ -1931,7 +1931,7 @@ def test_auto_submit_off_wait_callback_error_publishes_fd_queue_copy(ring_flags:
             assert ring.submit() >= 1
             published = ring.stats()["submit_main_sqes"]
             with pytest.raises(RuntimeError, match="callback failed"):
-                ring.wait(2.0)
+                wait_batch(ring, 2.0)
             assert first.res == 5
             assert second.prepared is True
             assert ring.stats()["submit_main_sqes"] > published
@@ -1977,7 +1977,7 @@ def test_auto_submit_off_publishes_send_all_next_leg(ring_flags: int | None):
             try:
                 # one wait: partial legs are not delivered, so this call
                 # publishes them and reparks until the drain completes.
-                batch = ring.wait(2.0)
+                batch = wait_batch(ring, 2.0)
             finally:
                 drainer.join(1.0)
             assert pending in batch
@@ -2205,7 +2205,7 @@ def test_recv_does_not_conflict_with_send_all():
             seen: list[uring_api.Completion] = []
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and (send_all not in seen or recv not in seen):
-                seen.extend(ring.wait(0.1) or [])
+                seen.extend(wait_batch(ring, 0.1) or [])
             assert send_all in seen
             assert recv in seen
             assert recv.res == 1

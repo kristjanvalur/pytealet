@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Highlights
 
+- ``Ring.wait()`` always returns ``None``. Completions are delivered through
+  the callback, including a lone ``wait()`` with no service workers. A
+  ``wait()`` with no callback raises ``RuntimeError``.
+
 ### Added
 
 - ``ACCEPT_TCP_NODELAY`` in the ``prepare_accept`` / ``prepare_accept_multishot``

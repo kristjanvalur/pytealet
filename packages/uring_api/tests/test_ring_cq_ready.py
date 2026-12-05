@@ -6,8 +6,8 @@ import time
 
 import uring_api
 
-from helpers import connected_tcp_pair, require_setup_flags, wait_one
 from conftest import require_uring
+from helpers import connected_tcp_pair, require_setup_flags, wait_batch, wait_one
 
 
 def test_poll_peek_empty_then_ready_leaves_cqe_for_wait():
@@ -67,7 +67,7 @@ def test_break_wait_unblocks_poll():
         # latch wake with no CQE is False; a NOP posted because poll was already
         # inside io_uring_enter leaves the CQ ready, so poll returns True.
         assert results in ([True], [False])
-        batch = ring.wait(0)
+        batch = wait_batch(ring, 0)
         assert batch == []
         assert ring.poll(0) is False
 

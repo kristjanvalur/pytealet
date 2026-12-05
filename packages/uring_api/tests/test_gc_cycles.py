@@ -11,9 +11,10 @@ import uring_api
 
 from helpers import (
     collect_until_stable,
-    require_setup_flags,
-    wait_one,
     connected_tcp_pair,
+    require_setup_flags,
+    wait_batch,
+    wait_one,
     wait_until_running,
 )
 from conftest import require_uring
@@ -498,7 +499,7 @@ def test_conflict_park_ref_drops_when_the_send_completes():
                 chunk = b""
             if chunk:
                 got.extend(chunk)
-            ring.wait(0.05)
+            wait_batch(ring, 0.05)
         assert bytes(got) == b"hello!"
         assert first.res == 5
         assert parked.res == 1

@@ -12,6 +12,7 @@ import uring_api
 from helpers import (
     break_wait_from_other_thread,
     require_setup_flags,
+    wait_batch,
     wait_one,
     wait_until_running,
 )
@@ -46,7 +47,7 @@ def test_ring_wait_batches_multiple_ready_completions_when_available():
             ring.prepare_recv(left.fileno(), bytearray(1), 0, 150)
             ring.prepare_recv(left.fileno(), bytearray(1), 0, 151)
             right.send(b"ab")
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
 
         assert len(batch) == 2
         by_user_data = {completion.user_data: completion for completion in batch}
@@ -80,7 +81,7 @@ def test_ring_recv_multishot_wait_from_allow_threads_path():
                 raise
 
             writer.send(b"x")
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
 
         assert len(batch) == 1
         assert batch[0].multishot is True
@@ -95,7 +96,7 @@ def test_ring_break_wait_interrupts_wait_when_available():
 
     with uring_api.Ring() as ring:
         results: list[object] = []
-        thread = threading.Thread(target=lambda: results.append(ring.wait(10.0)))
+        thread = threading.Thread(target=lambda: results.append(wait_batch(ring, 10.0)))
         thread.start()
         break_wait_from_other_thread(ring)
         thread.join(1.0)
@@ -366,7 +367,7 @@ def test_ring_rejects_concurrent_wait_when_available():
         def wait_in_thread():
             started.set()
             try:
-                results.append(ring.wait(10.0))
+                results.append(wait_batch(ring, 10.0))
             except BaseException as exc:  # pragma: no cover - reported below
                 errors.append(exc)
 
@@ -1523,6 +1524,14 @@ def test_ring_serve_completions_requires_callback_when_available():
     with uring_api.Ring() as ring:
         with pytest.raises(RuntimeError, match="delivery callback is not set"):
             ring.serve_completions()
+
+
+def test_ring_wait_requires_callback_when_available():
+    require_uring()
+
+    with uring_api.Ring() as ring:
+        with pytest.raises(RuntimeError, match="delivery callback is not set"):
+            ring.wait(0)
 
 def test_ring_reset_serving_clears_stop_flag_when_available():
     require_uring()

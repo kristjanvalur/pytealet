@@ -9,7 +9,7 @@ import threading
 import pytest
 
 import uring_api
-from helpers import require_uring
+from helpers import require_uring, wait_batch
 
 
 def test_ring_submit_flushes_prepared_ops():
@@ -26,7 +26,7 @@ def test_ring_submit_flushes_prepared_ops():
             n = ring.submit()
             assert n >= 1
             writer.send(b"abcd")
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
             assert pending in batch
             assert bytes(buf) == b"abcd"
     finally:
@@ -45,10 +45,10 @@ def test_wait_does_not_flush_when_auto_submit_off():
             buf = bytearray(3)
             pending = ring.prepare_recv(reader.fileno(), buf, 0, object())
             writer.send(b"xyz")
-            assert ring.wait(0.05) == []
+            assert wait_batch(ring, 0.05) == []
             assert pending.prepared is True
             assert ring.submit() >= 1
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
             assert pending in batch
             assert bytes(buf) == b"xyz"
     finally:
@@ -70,7 +70,7 @@ def test_wait_submits_a_lone_cancel_of_an_ordinary_recv():
             assert ring.submit() >= 1
             before = ring.stats()
             assert ring.prepare_cancel_nowait(pending) is None
-            ring.wait(0)
+            wait_batch(ring, 0)
             after = ring.stats()
             assert after["submit_main_events"] == before["submit_main_events"] + 1
             assert after["submit_main_sqes"] == before["submit_main_sqes"] + 1
@@ -94,7 +94,7 @@ def test_wait_submits_nowait_queued_ahead_of_a_waitable():
             assert ring.prepare_close_nowait(fd) is None
             fd = -1
             ring.prepare_recv(reader.fileno(), bytearray(4))
-            ring.wait(0)
+            wait_batch(ring, 0)
             after = ring.stats()
             assert after["submit_main_events"] == before["submit_main_events"] + 1
             assert after["submit_main_sqes"] == before["submit_main_sqes"] + 2
@@ -117,7 +117,7 @@ def test_wait_flushes_without_explicit_submit():
             pending = ring.prepare_recv(reader.fileno(), buf, 0, object())
             writer.send(b"xyz")
             # CQ empty → wait flushes prepared SQEs then reaps
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
             assert pending in batch
             assert bytes(buf) == b"xyz"
     finally:
@@ -147,7 +147,7 @@ def test_wait_flushes_pending_even_when_cq_already_has_completions():
             writer.send(b"y")
             seen: list[object] = []
             for _ in range(20):
-                batch = ring.wait(0.2)
+                batch = wait_batch(ring, 0.2)
                 if batch:
                     seen.extend(batch)
                 if done in seen and pending in seen:
@@ -178,7 +178,7 @@ def test_batch_prepare_then_one_submit():
             w2.send(b"b")
             seen = []
             while len(seen) < 2:
-                batch = ring.wait(1.0)
+                batch = wait_batch(ring, 1.0)
                 assert batch is not None
                 seen.extend(batch)
             assert c1 in seen and c2 in seen
@@ -216,7 +216,7 @@ def test_cancel_is_lazy_like_other_submits():
             assert n >= 2
             seen: list[object] = []
             for _ in range(20):
-                batch = ring.wait(0.2)
+                batch = wait_batch(ring, 0.2)
                 if batch:
                     seen.extend(batch)
                 if target in seen and cancel in seen:
@@ -333,7 +333,7 @@ def test_make_room_submits_a_full_sq_when_auto_submit_is_off(ring_flags: int | N
             assert made["submit_sq_full_events"] == 1
             assert made["submit_sq_full_sqes"] == ring.sq_entries
             assert made["submit_main_sqes"] == 0
-            assert ring.wait(0) == []
+            assert wait_batch(ring, 0) == []
             assert ring.stats()["submit_main_sqes"] == 0
             assert ring.submit() == 1
     finally:
@@ -357,7 +357,7 @@ def test_auto_submit_on_still_raises_when_make_room_is_off():
                 ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
             assert ring.stats()["submit_sq_full_events"] == 0
             assert ring.stats()["submit_main_sqes"] == 0
-            assert ring.wait(0) == []
+            assert wait_batch(ring, 0) == []
             assert ring.stats()["submit_main_sqes"] == ring.sq_entries
             assert all(op.prepared for op in pending)
     finally:

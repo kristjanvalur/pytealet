@@ -279,7 +279,7 @@ A blocking or timed `wait()` that reaped only silent CQEs (nothing delivered,
 and not a `break_wait`) then parks again, without another submit. A timed
 wait keeps the original deadline and parks with the time still left. `wait(0)`
 runs that flush and returns; it does not park again. There is no further
-flush on the way out, in callback mode or in pull mode. An SQE another thread
+flush on the way out. An SQE another thread
 queued during the burst does not by itself cause that flush. When this
 thread's count did move, it is submitted with the tail. It stays queued
 only when the burst did not move the count.
@@ -356,7 +356,14 @@ for chunk in outgoing:
     # arm reverse here — nothing can complete yet
     pending.append(completion)
 ring.prepare(pending)
-batch = ring.wait(1.0)
+
+
+def on_completion(completion):
+    pending.remove(completion)
+
+
+ring.callback = on_completion
+ring.wait(1.0)
 ```
 
 Internal `break_wait` NOPs use tagged `user_data` (wake `…01`). Nowait prepare
@@ -382,10 +389,12 @@ try:
         writer.send(b"hello")
 
         assert ring.poll(1.0) is True
-        batch = ring.wait(0)
+        seen = []
+        ring.callback = seen.append
+        ring.wait(0)
 
-    assert len(batch) == 1
-    completion = batch[0]
+    assert len(seen) == 1
+    completion = seen[0]
     assert completion.user_data is token
     assert bytes(buf) == b"hello"
     print(completion.res, completion.result)
@@ -527,7 +536,10 @@ open fd whose size you already own:
 
 ```python
 handle = ring.prepare_statx_fdsize(fd)
-[completion] = ring.wait()
+seen = []
+ring.callback = seen.append
+ring.wait()
+completion = seen[0]
 if completion.res == 0:
     size = completion.result
 ```
@@ -552,7 +564,10 @@ payload with `memoryview(view)` and drop the export (or call
 ```python
 buf_group = ring.create_buf_group(buffer_size=16384, buffer_count=256)
 pending = ring.prepare_recv_buf(reader.fileno(), buf_group, 0, token)
-[completion] = ring.wait(1.0)
+seen = []
+ring.callback = seen.append
+ring.wait(1.0)
+completion = seen[0]
 
 view = memoryview(completion.result)
 try:
@@ -572,7 +587,10 @@ indexing from the terminal completion's `sequence`.
 
 ```python
 handle = ring.prepare_recv_multishot(reader.fileno(), buf_group, 0, token)
-[completion] = ring.wait(1.0)
+seen = []
+ring.callback = seen.append
+ring.wait(1.0)
+completion = seen[0]
 view = memoryview(completion.result)
 try:
     process(view)

@@ -238,7 +238,7 @@ PyObject *UringApiCapi_RingWait(PyObject *ring, double timeout) {
         }
         ready = UringApiRing_wait_impl((UringApiRing *)ring, URING_API_WAIT_TIMEOUT, &timeout_value);
     }
-    return UringApiRing_wait_finish_with_optional_delivery((UringApiRing *)ring, ready);
+    return ready;
 }
 
 int UringApiCapi_RingSetCallback(PyObject *ring, PyObject *callback) {

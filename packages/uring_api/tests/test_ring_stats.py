@@ -8,7 +8,7 @@ import time
 
 import pytest
 from conftest import require_uring
-from helpers import wait_until_running
+from helpers import wait_batch, wait_until_running
 
 import uring_api
 
@@ -83,8 +83,8 @@ def test_stats_start_at_zero_and_empty_submit_is_not_an_event():
     with uring_api.Ring() as ring:
         assert _stats(ring) == _zero()
         assert ring.submit() == 0
-        assert ring.wait(0) == []
-        assert ring.wait(0) == []
+        assert wait_batch(ring, 0) == []
+        assert wait_batch(ring, 0) == []
         empty = _stats(ring)
         assert empty["wait_calls"] == 2
         assert empty["wait_front_events"] == 0
@@ -113,7 +113,7 @@ def test_stats_submit_is_front_and_wait_of_empty_sq_is_not_waiter():
             assert submitted["submit_main_sqes"] == 1
             assert submitted["submit_worker_events"] == 0
             writer.send(b"abcd")
-            got = ring.wait(1.0)
+            got = wait_batch(ring, 1.0)
             assert got and got[0].res == 4
             done = _stats(ring)
             assert done["cqe"] == 1
@@ -142,7 +142,7 @@ def test_stats_inline_wait_flush_is_waiter():
             buf = bytearray(2)
             ring.prepare_recv(reader.fileno(), buf, 0, object())
             writer.send(b"ok")
-            got = ring.wait(1.0)
+            got = wait_batch(ring, 1.0)
             assert got and bytes(buf) == b"ok"
             stats = _stats(ring)
             assert stats["sqe"] == 1
@@ -235,7 +235,7 @@ def test_stats_inline_send_all_next_leg_is_not_a_next_submit():
             while pending.result is None and time.monotonic() < deadline:
                 # peek, so this thread can drain between silent send legs.
                 # a timed wait would hold the deadline and not return.
-                ring.wait(0)
+                wait_batch(ring, 0)
                 try:
                     reader.recv(65536)
                 except BlockingIOError:
