@@ -598,7 +598,9 @@ void delivery_mark_exited(UringApiRing *self) {
         self->delivery_active_workers--;
     }
     if (self->delivery_active_workers == 0 && self->receive_state == URING_API_RECEIVE_DELIVERING) {
-        self->receive_state = URING_API_RECEIVE_IDLE;
+        /* wait() is still in the reap loop. hold the slot until it leaves
+         * so another wait() or serve_completions cannot start on top of it. */
+        self->receive_state = self->wait_in_loop ? URING_API_RECEIVE_WAITING : URING_API_RECEIVE_IDLE;
     }
     Py_END_CRITICAL_SECTION();
 }

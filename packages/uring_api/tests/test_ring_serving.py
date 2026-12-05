@@ -475,8 +475,9 @@ def test_ring_serve_completions_invokes_callback_when_available():
             thread.start()
             wait_until_running(ring)
 
-            with pytest.raises(RuntimeError, match="completion service is active"):
-                ring.wait(0)
+            # wait() joins the worker's reap loop. a peek returns without
+            # taking a completion that is not ready yet.
+            assert ring.wait(0) is None
 
             buf = bytearray(5)
             ring.prepare_recv(reader.fileno(), buf, 0, 125)
@@ -506,6 +507,120 @@ def test_ring_serve_completions_invokes_callback_when_available():
     finally:
         reader.close()
         writer.close()
+
+
+def test_ring_wait_joins_service_until_break_wait():
+    """One worker plus wait() is two participants, so the reaper pushes copies.
+
+    The first callback blocks. The second still runs and calls break_wait
+    from that non-owner thread. wait() returns None. The worker stays up.
+    """
+    require_uring()
+
+    reader, writer = socket.socketpair()
+    release = threading.Event()
+    try:
+        reader.setblocking(False)
+        writer.setblocking(False)
+        seen: list[uring_api.Completion] = []
+        state_lock = threading.Lock()
+        block_next = True
+        entered = threading.Event()
+        second = threading.Event()
+        wait_done = threading.Event()
+        wait_result: list[object] = []
+
+        with uring_api.Ring(flags=0) as ring:
+
+            def callback(completion: uring_api.Completion) -> None:
+                nonlocal block_next
+                with state_lock:
+                    seen.append(completion)
+                    block = block_next
+                    block_next = False
+                if block:
+                    entered.set()
+                    release.wait(2.0)
+                    return
+                ring.break_wait()
+                second.set()
+
+            ring.callback = callback
+            worker = threading.Thread(target=ring.serve_completions)
+            worker.start()
+            wait_until_running(ring)
+
+            def do_wait() -> None:
+                wait_result.append(ring.wait(5.0))
+                wait_done.set()
+
+            before = ring.stats()["wait_calls"]
+            waiter = threading.Thread(target=do_wait)
+            waiter.start()
+            deadline = time.monotonic() + 1.0
+            while ring.stats()["wait_calls"] == before and time.monotonic() < deadline:
+                time.sleep(0.001)
+            assert ring.stats()["wait_calls"] == before + 1
+
+            ring.prepare_recv(reader.fileno(), bytearray(1), 0, 1)
+            ring.prepare_recv(reader.fileno(), bytearray(1), 0, 2)
+            assert ring.submit() >= 1
+            writer.send(b"ab")
+
+            assert entered.wait(1.0)
+            assert second.wait(1.0)
+            with state_lock:
+                assert len(seen) >= 2
+
+            release.set()
+            assert wait_done.wait(1.0)
+            assert wait_result == [None]
+            assert ring.running
+
+            ring.stop_serving()
+            worker.join(1.0)
+            waiter.join(1.0)
+            assert not worker.is_alive()
+            assert not waiter.is_alive()
+            assert not ring.running
+    finally:
+        release.set()
+        reader.close()
+        writer.close()
+
+
+def test_ring_rejects_second_wait_while_one_has_joined():
+    require_uring()
+
+    with uring_api.Ring(flags=0) as ring:
+        ring.callback = lambda completion: None
+        worker = threading.Thread(target=ring.serve_completions)
+        worker.start()
+        wait_until_running(ring)
+
+        def do_wait() -> None:
+            ring.wait(5.0)
+
+        before = ring.stats()["wait_calls"]
+        waiter = threading.Thread(target=do_wait)
+        waiter.start()
+        deadline = time.monotonic() + 1.0
+        while ring.stats()["wait_calls"] == before and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert ring.stats()["wait_calls"] == before + 1
+
+        with pytest.raises(RuntimeError, match="another wait is already active"):
+            ring.wait(0)
+
+        breaker = threading.Thread(target=ring.break_wait)
+        breaker.start()
+        breaker.join(1.0)
+        waiter.join(1.0)
+        ring.stop_serving()
+        worker.join(1.0)
+        assert not waiter.is_alive()
+        assert not worker.is_alive()
+
 
 def test_ring_serve_completions_delivers_socketpair_round_trip_when_available():
     require_uring()

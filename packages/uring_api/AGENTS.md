@@ -255,10 +255,12 @@ pointer), not a second stored `user_data`.
   userspace publish cursor) at the call, not `sqe_tail - khead`. A copy
   of nothing adds nothing. Free-slot checks still use the kernel head:
   a slot stays occupied until the poller consumes it.
-  `wait_calls` increments at the start of `drain_ready_completions`, so every
-  `Ring.wait()` that reached the reap counts, empty or not. `poll()` and
-  `serve_completions` do not. `wait_front` is the non-empty subset of those
-  calls; `wait_back` is `waiter_consume_burst`. An event is one reap that
+  `wait_calls` increments at the start of `drain_ready_completions`, and
+  again when `wait()` joins the service loop, so every `Ring.wait()` that
+  reached a reap counts, empty or not. `poll()` and `serve_completions` do
+  not. `wait_front` is a non-empty solo drain, or a joined `wait()` that
+  was itself the reaper. `wait_back` is `waiter_consume_burst` on a service
+  reaper. An event is one reap that
   returned a CQE; peeks in that drain are not extra events; an empty reap is
   not an event. `cqe` should match `wait_front_cqes + wait_back_cqes`.
   `wait_front_events / wait_calls` is the fraction of loops that found work.
@@ -529,10 +531,12 @@ get_sqe_try/re-validate protocol across prepare).
   threads. `poll()` is the same park as `wait()` without `cqe_seen` /
   packaging; a later `wait()` harvests. A peek that does not enter does
   not fail a setup flag.
-- `break_wait()` opens the `wait_idle` park immediately. When completion service
-  is idle it also best-effort submits one internal NOP to wake `wait()` on an
-  empty CQ; while serve workers are active the NOP is skipped (idle only).
-  `stop_serving()` forces a NOP. SQ-full NOP failure still wakes `wait_idle`.
+- `break_wait()` opens the `wait_idle` park immediately, sets the `wait()`
+  leave flag, and broadcasts. It best-effort submits one internal NOP when
+  `wait()` or `poll()` is inside `io_uring_enter`. A service worker blocked
+  in the kernel is not NOP'd. `poll()` does not join the reap loop; its
+  enter flag is what the NOP watches. `stop_serving()` forces a NOP.
+  SQ-full NOP failure still wakes `wait_idle`.
   There is no setup-flag pre-check. A NOP the kernel rejects is cleared,
   and `break_wait()` does not raise.
   `skip_owner_break_wait` is fixed at init (default true): `break_wait` from
@@ -540,8 +544,15 @@ get_sqe_try/re-validate protocol across prepare).
   `Ring(skip_owner_break_wait=False)` keeps the sticky wake for a waiter on
   another thread (inline `wait_async`). The latch must stick before that
   thread parks. There is no setter.
-- While `serve_completions()` workers are running, public `wait()` raises
-  `RuntimeError`. Join worker threads and call `stop_serving()` before `close()`.
+- `wait()` and `serve_completions()` share one reap loop. A lone `wait()`
+  is the only participant: it reaps inline and does not take the service
+  waiter role. `poll()` does not enter the loop. While workers are running,
+  `wait()` joins as another participant (a deadline and a leave flag, not a
+  service worker). The unique reaper pushes a CQE copy when that count is
+  more than one. `break_wait()` makes that `wait()` return and leaves the
+  workers running. `wait()` with no callback still raises `RuntimeError`
+  while the service is active. Join worker threads and call `stop_serving()`
+  before `close()`.
 - Delivery callback exceptions invoke `exception_handler` when set; handler
   failures (or no handler) propagate from `serve_completions()` and stop only
   that worker.

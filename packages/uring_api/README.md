@@ -889,12 +889,15 @@ does not. `break_wait()` does not raise.
 
 `break_wait()` is the single ring wakeup entry point. It opens the
 host-side `wait_idle()` park immediately, and that wake sticks if the
-waiter has not parked yet. When completion service is not
-active, it also best-effort submits **one** internal NOP (not a user completion)
-so a caller blocked in `wait()` on an **empty CQ** can return. While
-`serve_completions()` workers own CQ reaping, the NOP is skipped — only the idle
-park is needed. `stop_serving()` still forces a NOP so workers blocked in the
-kernel wait can observe stop.
+waiter has not parked yet. It also latches a leave flag for a `wait()`
+that has joined the service reap loop, and broadcasts so a participant
+blocked on a copied CQE can return. A best-effort internal NOP (not a
+user completion) is posted when `wait()` or `poll()` is already inside
+`io_uring_enter`, which is what lets that park return on an empty CQ.
+A `serve_completions()` worker blocked in the kernel is not NOP'd: the
+leave flag is enough for `wait()`, and the workers keep reaping.
+`stop_serving()` still forces a NOP so a worker blocked in the kernel
+can observe stop.
 
 `skip_owner_break_wait` is fixed when the ring is created (default true).
 A `break_wait()` from the creating thread then does nothing. That thread
@@ -924,8 +927,15 @@ enough. The idle park does not wait on the NOP path.
 The NOP is not a broadcast to worker threads. Serve workers that drain a wake CQE
 treat it as an empty/internal batch and continue.
 
-Serving workers use the same receive side as `wait()`, so public `wait()` calls
-raise `RuntimeError` while they are running. Each worker calls
+Serving workers and a joined `wait()` share one reap loop. `wait()` with a
+delivery callback joins that loop as another participant. It has a deadline
+and a leave flag, it is not a service worker, and the unique reaper pushes
+a CQE copy when more than one participant is in the loop. `break_wait()`
+makes that `wait()` return `None` and leaves the workers running. `wait()`
+with no callback still raises `RuntimeError` while the service is active.
+A lone `wait()` reaps inline on the calling thread and still returns the
+ready list, or delivers via `Ring.callback` and returns `None`. `poll()`
+does not enter the loop. Each worker calls
 `serve_completions()`, then loops until `stop_serving()` asks the service to
 exit. One thread is the unique kernel waiter: it waits, consumes each ready CQE,
 and either packs it or pushes a copy onto a work FIFO so other threads never
@@ -949,9 +959,8 @@ harvest flush or host `submit()` publishes
 it. An enter the kernel rejects is `OSError` and stops that worker. A full
 SQ on a next-leg flush fails that send-all the same way. Under
 `SINGLE_ISSUER` without `SQPOLL` a worker that publishes gets that error
-(see the setup-flags caveat). `wait()` does the same consume-one path on the
-calling thread and still returns the ready list (or delivers via
-`Ring.callback`). Inline ``wait()`` with a callback flushes after the drain.
+(see the setup-flags caveat). A lone `wait()` uses that consume-one path on
+the calling thread. Inline `wait()` with a callback flushes after the drain.
 `stop_serving()` sets the
 stop flag, wakes queue waiters, and uses `break_wait()` so a worker blocked
 in the kernel wait can observe stop and exit. The caller owns the threads, so the

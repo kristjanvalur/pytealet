@@ -181,6 +181,9 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->cqe_waiting = 0;
         self->cqe_wake_sticky = 0;
         self->cqe_waiter_in_enter = 0;
+        self->wait_in_loop = 0;
+        self->wait_leave = 0;
+        self->wait_in_enter = 0;
 
         memset(&self->ring, 0, sizeof(self->ring));
         memset(&params, 0, sizeof(params));
@@ -958,9 +961,9 @@ static PyMethodDef UringApiRing_methods[] = {
     {"prepare_socket", _PyCFunction_CAST(UringApiRing_prepare_socket), URING_API_METH_KEYWORDS,
      "Construct and prepare a socket creation (convenience for construct_socket + prepare)."},
     {"break_wait", (PyCFunction)UringApiRing_break_wait, METH_NOARGS,
-     "Open the wait_idle park immediately. When completion service is idle, latch a sync "
-     "ring.wait()/poll() wake and post a NOP only if that wait is already inside io_uring_enter "
-     "(no Completion object; tagged wake user_data). Skipped while serve workers own reaping. "
+     "Open the wait_idle park immediately. Latch the wait() leave flag, broadcast, "
+     "and post a NOP if wait() or poll() is already inside io_uring_enter "
+     "(no Completion object; tagged wake user_data). A service worker is not NOP'd. "
      "With skip_owner_break_wait (default, fixed at construction), a call from the thread that "
      "created the ring does nothing: that thread looks at queued work before it parks. "
      "Ring(skip_owner_break_wait=False) keeps the latch, including a call that arrives before "
@@ -995,7 +998,12 @@ static PyMethodDef UringApiRing_methods[] = {
      "unpublished tail before that reap, including a nowait-only queue. "
      "With no callback, returns a list (possibly empty on timeout/break_wait). With a "
      "delivery callback, invokes it once per user-visible CQE and returns None; empty "
-     "drains skip the callback. After the burst, submit when this thread's "
+     "drains skip the callback. While serve_completions() is running and a callback "
+     "is set, this thread joins that reap loop as another participant and returns "
+     "None on break_wait or the deadline, not after one delivery. It is not a "
+     "service worker. The reaper pushes a CQE copy when more than one participant "
+     "is in the loop. No callback while the service is active raises RuntimeError. "
+     "After the burst, submit when this thread's "
      "publish count moved: a waitable SQE on a plain ring, and also a direct "
      "nowait under SQPOLL. A burst that prepared nothing does not enter. A "
      "blocking or timed wait that delivered nothing, and was not a break_wait, "

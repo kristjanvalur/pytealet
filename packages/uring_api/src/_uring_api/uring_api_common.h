@@ -331,11 +331,20 @@ struct UringApiRing {
     pthread_cond_t cqe_cv;
     UringApiCqeFifo cqe_queue;
     int cqe_waiting;
-    /* sync ring.wait/poll. break_wait sets the latch; the next blocking enter
-     * consumes it and returns. cqe_waiter_in_enter is 1 only inside
-     * io_uring_enter, so a same-thread callback does not post a wake NOP. */
+    /* poll(), and the latch a wait() consumes before it parks. break_wait
+     * sets cqe_wake_sticky; the next blocking poll/wait consumes it.
+     * cqe_waiter_in_enter is poll() inside io_uring_enter. break_wait posts
+     * a wake NOP for that enter. poll() does not join the reap loop. */
     int cqe_wake_sticky;
     int cqe_waiter_in_enter;
+    /* wait() in the shared reap loop. Not a service worker. The unique
+     * reaper adds it to the participant count and pushes a CQE copy when
+     * that count is more than one. wait_leave is sticky until this wait()
+     * returns. wait_in_enter is 1 only while that thread is inside
+     * io_uring_enter. break_wait also NOPs poll() (cqe_waiter_in_enter). */
+    int wait_in_loop;
+    int wait_leave;
+    int wait_in_enter;
     UringApiMutex refcount_mutex;
     UringApiIdlePark idle;
     unsigned int delivery_active_workers;
