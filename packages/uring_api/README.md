@@ -988,7 +988,12 @@ receives a context dict with `message`, `exception`, `ring`, and `completion`
 (the CQE being delivered). When the handler returns normally, that worker
 continues serving. When no handler is set, or the handler itself raises,
 `serve_completions()` exits with the exception; only that worker stops — other
-serving workers keep running until `stop_serving()`.
+serving workers keep running until `stop_serving()`. A kernel wait that
+returns without a completion checks pending signals. On a worker thread
+that does nothing. On the main thread `SIGINT` raises `KeyboardInterrupt`
+from that `serve_completions()` call. `io_uring_wait_cqe` returns `EINTR`,
+so the wait does not have to be sliced for that. The host's own sleeps
+stay at 100ms because its condvar wait does not return `EINTR`.
 
 Native C clients can register a worker-thread callback through the C API. When a
 C callback is present, the serving worker calls it instead of `Ring.callback`;

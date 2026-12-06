@@ -894,7 +894,10 @@ static PyMethodDef UringApiRing_methods[] = {
      "publishes SQEs already in the queue and never raises "
      "SubmissionQueueFull."},
     {"serve_completions", (PyCFunction)UringApiRing_serve_completions, METH_NOARGS,
-     "Serve completions until stop_serving is called."},
+     "Serve completions until stop_serving is called. A kernel wait that "
+     "returns without a completion checks pending signals. On a worker "
+     "thread that does nothing. On the main thread SIGINT raises "
+     "KeyboardInterrupt."},
     {"stop_serving", (PyCFunction)UringApiRing_stop_serving, METH_NOARGS, "Ask completion workers to stop."},
     {"reset_serving", (PyCFunction)UringApiRing_reset_serving, METH_NOARGS, "Clear the completion service stop flag."},
     {"create_buf_group", _PyCFunction_CAST(UringApiRing_create_buf_group), URING_API_METH_KEYWORDS,

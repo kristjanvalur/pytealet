@@ -561,7 +561,11 @@ get_sqe_try/re-validate protocol across prepare).
   service worker). `wait_idle()` joins the same way: it competes for the
   harvest, runs callbacks, and leaves on `break_wait` or its timeout.
   Its condvar and kernel sleeps are 100ms slices so `SIGINT` can raise
-  between them. With no service thread `wait_idle()` holds the receive
+  between them. `pthread_cond_wait` does not return `EINTR`;
+  `io_uring_wait_cqe` does, and a service thread checks signals on that
+  return. Off the main thread the check does nothing. A service thread
+  does not slice: a 100ms return would publish again whenever it was the
+  last thread awake. With no service thread `wait_idle()` holds the receive
   slot and is the sole reaper for the whole call, so `serve_completions()`
   cannot start until it returns. The unique reaper pushes a CQE copy when that count is
   more than one. `break_wait()` makes that joined call return and leaves the

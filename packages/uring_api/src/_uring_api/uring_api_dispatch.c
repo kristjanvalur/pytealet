@@ -33,8 +33,10 @@ static int service_publish(UringApiRing *self);
 static int deadline_passed(const struct timespec *deadline);
 static int wait_leave_set(UringApiRing *self);
 
-/* Host sleeps in the reap loop wake at least this often so
- * PyErr_CheckSignals() can raise KeyboardInterrupt. */
+/* Host condvar and kernel sleeps wake at least this often.
+ * pthread_cond_wait does not surface EINTR, so the slice is what
+ * lets the host run PyErr_CheckSignals. io_uring_wait_cqe does
+ * return EINTR, and every participant checks signals then. */
 #define URING_API_HOST_SIGNAL_SLICE_NS 100000000L
 
 static int break_wait_from_owner_thread(UringApiRing *self) {
@@ -1473,11 +1475,43 @@ enum {
     CQE_CLAIM_FAIL = 5,
 };
 
+/* What the cond wait is waiting for. The host and a service thread
+ * share claim_is_ready; as_wait selects leave/deadline/peek versus stop. */
+struct cqe_claim_view {
+    int as_wait;
+    int peek;
+    const struct timespec *deadline;
+};
+
+/* Mutex held, GIL not held. 0 means sleep. A positive claim code means
+ * the waiter is done. Does not pop the FIFO and does not take the reaper
+ * slot: the caller does that once, still holding the mutex. */
+static int claim_is_ready(UringApiRing *self, const struct cqe_claim_view *view) {
+    if (self->cqe_queue.count > 0) {
+        return CQE_CLAIM_TAKE;
+    }
+    if (view->as_wait) {
+        if (self->wait_leave || (!view->peek && deadline_passed(view->deadline))) {
+            return CQE_CLAIM_LEAVE;
+        }
+    } else if (self->delivery_stop_requested) {
+        return CQE_CLAIM_STOP;
+    }
+    if (!self->cqe_waiting) {
+        return CQE_CLAIM_WAIT;
+    }
+    if (view->as_wait && view->peek) {
+        return CQE_CLAIM_LEAVE;
+    }
+    return 0;
+}
+
 /* Mutex is held. Drop this thread out of cqe_unblocked and, when that
  * hits zero, publish before the cond_wait. 0: caller waits, count stays
- * down. 1: caller loops, count restored. -1: publish failed, mutex
- * released, count restored. The GIL is not held on entry. */
-static int claim_prepare_sleep(UringApiRing *self, int as_wait, const struct timespec *deadline) {
+ * down. 1: caller loops, count restored, predicate changed during the
+ * publish. -1: publish failed, count restored, mutex still held, an
+ * exception is set. The GIL is not held on entry. */
+static int claim_prepare_sleep(UringApiRing *self, const struct cqe_claim_view *view) {
     int publish;
     PyGILState_STATE gstate;
     int rc;
@@ -1495,12 +1529,10 @@ static int claim_prepare_sleep(UringApiRing *self, int as_wait, const struct tim
     pthread_mutex_lock(&self->cqe_mu);
     if (rc < 0) {
         self->cqe_unblocked++;
-        pthread_mutex_unlock(&self->cqe_mu);
         return -1;
     }
-    /* a push or a stop during the publish has to be seen before we wait. */
-    if (self->cqe_queue.count > 0 || !self->cqe_waiting || self->delivery_stop_requested ||
-        (as_wait && (self->wait_leave || (deadline != NULL && deadline_passed(deadline))))) {
+    /* a push, a stop, or a leave during the publish has to win over the sleep. */
+    if (claim_is_ready(self, view) != 0) {
         self->cqe_unblocked++;
         return 1;
     }
@@ -1623,77 +1655,77 @@ static int wait_leave_set(UringApiRing *self) {
     return leave;
 }
 
-/* GIL released. TAKE fills *item. WAIT means this thread is the unique
- * kernel waiter. STOP is a service thread leaving. LEAVE is the wait()
- * participant: sticky leave, peek with another reaper already held, or
- * the deadline. as_wait=0 is a service worker and ignores deadline/peek. */
-static int cqe_queue_claim(UringApiRing *self, UringApiStagedCQE *item, int as_wait, const struct timespec *deadline,
-                           int peek) {
-    int result;
-
-    pthread_mutex_lock(&self->cqe_mu);
+/* cqe_mu held, GIL not held, both on return including -1.
+ * claim_is_ready is the predicate for the host and for a worker.
+ * check_signals slices the wait so PyErr_CheckSignals runs between
+ * wakes. A worker passes 0: pthread_cond_wait does not return EINTR,
+ * and slicing it would publish again each time this thread was the
+ * last one awake. Returns the predicate's positive claim code, or -1
+ * when a publish or a signal handler has set an exception. A deadline
+ * is CQE_CLAIM_LEAVE from the predicate, not a separate timeout code. */
+static int cqe_cond_wait_for(UringApiRing *self, const struct cqe_claim_view *view, int check_signals) {
     for (;;) {
-        if (cqe_fifo_pop(&self->cqe_queue, item)) {
-            result = CQE_CLAIM_TAKE;
-            break;
-        }
-        if (as_wait && (self->wait_leave || (!peek && deadline_passed(deadline)))) {
-            result = CQE_CLAIM_LEAVE;
-            break;
-        }
-        if (!as_wait && self->delivery_stop_requested) {
-            result = CQE_CLAIM_STOP;
-            break;
-        }
-        if (!self->cqe_waiting) {
-            self->cqe_waiting = 1;
-            result = CQE_CLAIM_WAIT;
-            break;
-        }
-        /* another thread is the reaper. a peek does not wait for it. */
-        if (as_wait && peek) {
-            result = CQE_CLAIM_LEAVE;
-            break;
-        }
-        {
-            int prepared = claim_prepare_sleep(self, as_wait, deadline);
+        int ready = claim_is_ready(self, view);
+        int prepared;
 
-            if (prepared < 0) {
-                return CQE_CLAIM_FAIL;
-            }
-            if (prepared > 0) {
-                continue;
-            }
+        if (ready > 0) {
+            return ready;
         }
-        if (as_wait) {
-            struct timespec rt;
-            int slice_due;
-
-            /* 100ms slices, or the caller deadline when that is sooner.
-             * a signal check runs between slices, including a wait with
-             * no timeout. the count comes back up before that check. */
-            slice_due = host_cond_slice(&rt, deadline);
-            if (slice_due > 0) {
-                self->cqe_unblocked++;
-                result = CQE_CLAIM_LEAVE;
-                break;
-            }
-            pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &rt);
-            self->cqe_unblocked++;
-            if (host_signals_while_unlocked(self) < 0) {
-                pthread_mutex_unlock(&self->cqe_mu);
-                return CQE_CLAIM_FAIL;
-            }
-            if (deadline != NULL && deadline_passed(deadline)) {
-                result = CQE_CLAIM_LEAVE;
-                break;
-            }
+        prepared = claim_prepare_sleep(self, view);
+        if (prepared < 0) {
+            return -1;
+        }
+        if (prepared > 0) {
             continue;
         }
-        pthread_cond_wait(&self->cqe_cv, &self->cqe_mu);
+        if (check_signals) {
+            struct timespec rt;
+
+            /* the count is down. a deadline that is already due restores
+             * it and the next predicate returns LEAVE. */
+            if (host_cond_slice(&rt, view->deadline) > 0) {
+                self->cqe_unblocked++;
+                continue;
+            }
+            pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &rt);
+        } else {
+            pthread_cond_wait(&self->cqe_cv, &self->cqe_mu);
+        }
         self->cqe_unblocked++;
+        if (check_signals && host_signals_while_unlocked(self) < 0) {
+            return -1;
+        }
+    }
+}
+
+/* GIL released. TAKE fills *item. WAIT means this thread is the unique
+ * kernel waiter. STOP is a service thread leaving. LEAVE is the host:
+ * sticky leave, peek with another reaper already held, or the deadline.
+ * as_wait is also check_signals: only that participant slices. */
+static int cqe_queue_claim(UringApiRing *self, UringApiStagedCQE *item, int as_wait, const struct timespec *deadline,
+                           int peek) {
+    struct cqe_claim_view view;
+    int result;
+    int popped;
+
+    view.as_wait = as_wait;
+    view.peek = peek;
+    view.deadline = deadline;
+
+    pthread_mutex_lock(&self->cqe_mu);
+    result = cqe_cond_wait_for(self, &view, as_wait);
+    if (result == CQE_CLAIM_TAKE) {
+        popped = cqe_fifo_pop(&self->cqe_queue, item);
+        assert(popped);
+        (void)popped;
+    } else if (result == CQE_CLAIM_WAIT) {
+        assert(self->cqe_waiting == 0);
+        self->cqe_waiting = 1;
     }
     pthread_mutex_unlock(&self->cqe_mu);
+    if (result < 0) {
+        return CQE_CLAIM_FAIL;
+    }
     return result;
 }
 
@@ -2030,12 +2062,70 @@ static int host_kernel_slice(struct __kernel_timespec *slice, const struct times
     return 1;
 }
 
+/* 1: do not enter the kernel. The host hit its deadline or its leave
+ * flag, or a worker was asked to stop. 0: *kind is ready. *armed is 1
+ * when wait_in_enter was set, so break_wait can NOP this sleep.
+ * Caller holds the GIL and does not hold cqe_mu. */
+static int reaper_prepare_wait(UringApiRing *self, int as_wait, int peek, const struct timespec *deadline, int *kind,
+                               struct __kernel_timespec *slice, struct __kernel_timespec **slice_ptr, int *sliced,
+                               int *armed) {
+    *slice_ptr = NULL;
+    *sliced = 0;
+    *armed = 0;
+    if (!as_wait) {
+        if (delivery_should_stop(self)) {
+            return 1;
+        }
+        *kind = URING_API_WAIT_BLOCKING;
+        return 0;
+    }
+    if (peek) {
+        *kind = URING_API_WAIT_PEEK;
+        return 0;
+    }
+    if (!host_kernel_slice(slice, deadline, sliced)) {
+        return 1;
+    }
+    *kind = URING_API_WAIT_TIMEOUT;
+    *slice_ptr = slice;
+    pthread_mutex_lock(&self->cqe_mu);
+    if (self->wait_leave || (deadline != NULL && deadline_passed(deadline))) {
+        pthread_mutex_unlock(&self->cqe_mu);
+        return 1;
+    }
+    /* arm before the publish inside begin_service_sleep. a break_wait
+     * during that publish still sees the flag and submits the wake NOP.
+     * a peek does not enter. */
+    self->wait_in_enter = 1;
+    pthread_mutex_unlock(&self->cqe_mu);
+    *armed = 1;
+    return 0;
+}
+
+static void reaper_clear_enter(UringApiRing *self) {
+    pthread_mutex_lock(&self->cqe_mu);
+    self->wait_in_enter = 0;
+    pthread_mutex_unlock(&self->cqe_mu);
+}
+
+/* 1: the kernel wait came back without a CQE and this reaper should
+ * park again. The caller has already run PyErr_CheckSignals. */
+static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int kernel_intr,
+                             const struct timespec *deadline) {
+    if (as_wait) {
+        return (sliced || kernel_intr) && !deadline_passed(deadline) && !wait_leave_set(self);
+    }
+    return !delivery_should_stop(self);
+}
+
 /* Shared reap loop for serve_completions() and for a host that joins it
  * (wait() or wait_idle()). A lone wait() does not enter. as_wait is the
  * host participant. It leaves on its deadline or on the sticky leave flag.
- * Its condvar and kernel sleeps are 100ms slices so a signal can raise
- * between them. With no other participant the claim always takes the
- * reaper and completions run inline. With more than one, the unique
+ * Its condvar sleeps are 100ms slices. Its kernel sleeps are too, so a
+ * handler runs even when the enter does not return EINTR. A worker blocks
+ * in io_uring_wait_cqe; that call returns EINTR, and the same signal
+ * check runs for both. With no other participant the claim always takes
+ * the reaper and completions run inline. With more than one, the unique
  * reaper pushes a copy. A thread publishes only when its cond_wait or
  * its kernel reap would drop cqe_unblocked to zero, so a callback still
  * running or a driving thread outside this loop keeps the tail queued.
@@ -2092,51 +2182,21 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
             struct __kernel_timespec *reap_ptr = NULL;
             int slept = 0;
             int sliced = 0;
+            int armed = 0;
             int kernel_intr = 0;
 
             /* stop and leave before the sleep, so those breaks do not
              * drop cqe_unblocked. a peek does not block. publish only
-             * when this kernel wait would leave nobody awake. the host
-             * caps a blocking reap at 100ms and checks signals after. */
-            if (!as_wait && delivery_should_stop(self)) {
+             * when this kernel wait would leave nobody awake. */
+            if (reaper_prepare_wait(self, as_wait, peek, deadline, &reap_kind, &reap_ts, &reap_ptr, &sliced, &armed)) {
+                leave_reaper = as_wait;
                 break;
-            }
-            if (as_wait) {
-                if (peek) {
-                    reap_kind = URING_API_WAIT_PEEK;
-                } else if (!host_kernel_slice(&reap_ts, deadline, &sliced)) {
-                    leave_reaper = 1;
-                    break;
-                } else {
-                    reap_kind = URING_API_WAIT_TIMEOUT;
-                    reap_ptr = &reap_ts;
-                }
-            }
-            if (as_wait) {
-                int leave_now = 0;
-
-                /* arm the enter flag before the sleep. a break_wait during
-                 * the publish still sees it and submits the wake NOP.
-                 * a peek does not enter. */
-                pthread_mutex_lock(&self->cqe_mu);
-                if (self->wait_leave || (deadline != NULL && deadline_passed(deadline))) {
-                    leave_now = 1;
-                } else if (reap_kind != URING_API_WAIT_PEEK) {
-                    self->wait_in_enter = 1;
-                }
-                pthread_mutex_unlock(&self->cqe_mu);
-                if (leave_now) {
-                    leave_reaper = 1;
-                    break;
-                }
             }
             if (reap_kind != URING_API_WAIT_PEEK) {
                 if (begin_service_sleep(self) < 0) {
                     failed = 1;
-                    if (as_wait) {
-                        pthread_mutex_lock(&self->cqe_mu);
-                        self->wait_in_enter = 0;
-                        pthread_mutex_unlock(&self->cqe_mu);
+                    if (armed) {
+                        reaper_clear_enter(self);
                     }
                     break;
                 }
@@ -2148,36 +2208,29 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
             if (slept) {
                 end_service_sleep(self);
             }
-            if (as_wait && reap_kind != URING_API_WAIT_PEEK) {
-                pthread_mutex_lock(&self->cqe_mu);
-                self->wait_in_enter = 0;
-                pthread_mutex_unlock(&self->cqe_mu);
+            if (armed) {
+                reaper_clear_enter(self);
             }
             kernel_intr = reap_ret < 0 && normalize_ret_errno(reap_ret) == EINTR;
-            /* EINTR is a retry for every participant. A worker has no
-             * signal handler to run. The host checks signals below and
-             * raises KeyboardInterrupt instead of OSError. */
+            /* EINTR is a retry for every participant. liburing returns it,
+             * and both the host and a worker check signals here. On a
+             * worker that does nothing. On the main thread it raises
+             * KeyboardInterrupt instead of OSError. */
             reap_idle = handle_reap_ret(reap_ret, 1);
             if (reap_idle < 0) {
                 failed = 1;
                 break;
             }
             if (reap_idle || !cqe) {
-                if (as_wait) {
-                    if (reap_kind != URING_API_WAIT_PEEK && PyErr_CheckSignals() < 0) {
-                        failed = 1;
-                        break;
-                    }
-                    if ((sliced || kernel_intr) && !deadline_passed(deadline) && !wait_leave_set(self)) {
-                        continue;
-                    }
-                    leave_reaper = 1;
+                if (reap_kind != URING_API_WAIT_PEEK && PyErr_CheckSignals() < 0) {
+                    failed = 1;
                     break;
                 }
-                if (delivery_should_stop(self)) {
-                    break;
+                if (reaper_idle_again(self, as_wait, sliced, kernel_intr, deadline)) {
+                    continue;
                 }
-                continue;
+                leave_reaper = as_wait;
+                break;
             }
             if (waiter_consume_burst(self, cqe, c_callback, c_callback_user_data, py_callback, &join_take, as_wait) <
                 0) {

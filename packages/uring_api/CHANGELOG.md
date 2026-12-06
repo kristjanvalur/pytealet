@@ -45,6 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   be checked between them. ``break_wait()`` from the creating thread
   sets the leave flag once that thread is inside ``wait_idle()``.
   ``stop_serving()`` does not end that call.
+- ``serve_completions()`` checks pending signals when a kernel wait
+  returns without a completion. On a worker thread that does nothing.
+  On the main thread ``SIGINT`` raises ``KeyboardInterrupt``. A service
+  thread blocks in one ``io_uring_wait_cqe``, which returns ``EINTR``.
+  The host still wakes its own sleeps every 100ms.
 
 ### Added
 
