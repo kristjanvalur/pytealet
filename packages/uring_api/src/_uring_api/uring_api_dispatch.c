@@ -31,6 +31,11 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
                                     void *c_callback_user_data, PyObject *py_callback);
 static int service_publish(UringApiRing *self);
 static int deadline_passed(const struct timespec *deadline);
+static int wait_leave_set(UringApiRing *self);
+
+/* Host sleeps in the reap loop wake at least this often so
+ * PyErr_CheckSignals() can raise KeyboardInterrupt. */
+#define URING_API_HOST_SIGNAL_SLICE_NS 100000000L
 
 static int break_wait_from_owner_thread(UringApiRing *self) {
     unsigned long long owner = self->owner_thread_id;
@@ -388,8 +393,8 @@ PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *Py_UNUSED(ignore
 }
 
 /*
- * Park until break_wait / close, or timeout. Host-side only: not CQ reaping.
- * timeout: None = forever, float/int seconds (0 = poll). Returns True if signalled.
+ * While serve_completions is running, join that reap loop. Otherwise park.
+ * timeout: None = forever, float/int seconds (0 = poll). True if signalled.
  */
 PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS) {
     static char *keywords[] = {"timeout", NULL};
@@ -423,7 +428,7 @@ PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS) {
         timeout_ptr = &timeout_sec;
     }
 
-    signaled = UringApiRing_host_park(self, timeout_ptr);
+    signaled = UringApiRing_wait_idle_impl(self, timeout_ptr);
     if (signaled < 0) {
         return NULL;
     }
@@ -1543,6 +1548,56 @@ static void monotonic_deadline_to_realtime(const struct timespec *deadline, stru
     }
 }
 
+/* Absolute CLOCK_REALTIME for one host cond wait: the sooner of
+ * now+100ms and deadline. deadline NULL is only the slice.
+ * 1 if deadline is already due. */
+static int host_cond_slice(struct timespec *rt, const struct timespec *deadline) {
+    struct timespec mono_now;
+    struct timespec slice;
+
+    clock_gettime(CLOCK_MONOTONIC, &mono_now);
+    if (deadline != NULL && (mono_now.tv_sec > deadline->tv_sec ||
+                             (mono_now.tv_sec == deadline->tv_sec && mono_now.tv_nsec >= deadline->tv_nsec))) {
+        return 1;
+    }
+    slice.tv_sec = mono_now.tv_sec;
+    slice.tv_nsec = mono_now.tv_nsec + URING_API_HOST_SIGNAL_SLICE_NS;
+    if (slice.tv_nsec >= 1000000000L) {
+        slice.tv_sec++;
+        slice.tv_nsec -= 1000000000L;
+    }
+    if (deadline != NULL &&
+        (slice.tv_sec > deadline->tv_sec || (slice.tv_sec == deadline->tv_sec && slice.tv_nsec > deadline->tv_nsec))) {
+        slice = *deadline;
+    }
+    monotonic_deadline_to_realtime(&slice, rt);
+    return 0;
+}
+
+/* Caller holds cqe_mu and not the GIL. Unlocks across the signal check
+ * so break_wait can take the GIL and then this mutex. Relocks after.
+ * -1 if a handler set an exception. */
+static int host_signals_while_unlocked(UringApiRing *self) {
+    PyGILState_STATE gstate;
+    int sig;
+
+    pthread_mutex_unlock(&self->cqe_mu);
+    gstate = PyGILState_Ensure();
+    sig = PyErr_CheckSignals();
+    PyGILState_Release(gstate);
+    pthread_mutex_lock(&self->cqe_mu);
+    return sig;
+}
+
+static int wait_leave_set(UringApiRing *self) {
+    int leave;
+
+    pthread_mutex_lock(&self->cqe_mu);
+    leave = self->wait_leave;
+    pthread_mutex_unlock(&self->cqe_mu);
+    return leave;
+}
+
 /* GIL released. TAKE fills *item. WAIT means this thread is the unique
  * kernel waiter. STOP is a service thread leaving. LEAVE is the wait()
  * participant: sticky leave, peek with another reaper already held, or
@@ -1585,14 +1640,26 @@ static int cqe_queue_claim(UringApiRing *self, UringApiStagedCQE *item, int as_w
                 continue;
             }
         }
-        if (as_wait && deadline != NULL) {
+        if (as_wait) {
             struct timespec rt;
-            int rc;
+            int slice_due;
 
-            monotonic_deadline_to_realtime(deadline, &rt);
-            rc = pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &rt);
+            /* 100ms slices, or the caller deadline when that is sooner.
+             * a signal check runs between slices, including a wait with
+             * no timeout. the count comes back up before that check. */
+            slice_due = host_cond_slice(&rt, deadline);
+            if (slice_due > 0) {
+                self->cqe_unblocked++;
+                result = CQE_CLAIM_LEAVE;
+                break;
+            }
+            pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &rt);
             self->cqe_unblocked++;
-            if (rc == ETIMEDOUT) {
+            if (host_signals_while_unlocked(self) < 0) {
+                pthread_mutex_unlock(&self->cqe_mu);
+                return CQE_CLAIM_FAIL;
+            }
+            if (deadline != NULL && deadline_passed(deadline)) {
                 result = CQE_CLAIM_LEAVE;
                 break;
             }
@@ -1913,14 +1980,37 @@ static int service_depart(UringApiRing *self) {
     return service_publish_keeping_error(self, &publish_failed);
 }
 
-/* Shared reap loop for serve_completions() and for wait() once a service
- * worker is already in it. Solo wait() does not enter: it has no service
+/* 1 and *slice is at most 100ms, shorter when the caller deadline is.
+ * *sliced is 1 when that cap is below the caller deadline, or when there
+ * is no deadline. 0 if the caller deadline has already passed. */
+static int host_kernel_slice(struct __kernel_timespec *slice, const struct timespec *deadline, int *sliced) {
+    struct __kernel_timespec left;
+
+    slice->tv_sec = 0;
+    slice->tv_nsec = URING_API_HOST_SIGNAL_SLICE_NS;
+    *sliced = 1;
+    if (deadline == NULL) {
+        return 1;
+    }
+    if (!wait_timeout_remaining(&left, deadline)) {
+        return 0;
+    }
+    if (left.tv_sec == 0 && left.tv_nsec <= URING_API_HOST_SIGNAL_SLICE_NS) {
+        *slice = left;
+        *sliced = 0;
+    }
+    return 1;
+}
+
+/* Shared reap loop for serve_completions() and for a host that joins it
+ * (wait() or wait_idle()). Solo wait() does not enter: it has no service
  * waiter role. as_wait is that extra participant. It leaves on its deadline
- * or on the sticky leave flag. With more than one participant the unique
- * reaper pushes a copy. A thread publishes only when its cond_wait or its
- * kernel reap would drop cqe_unblocked to zero, so a callback still running
- * or a driving thread outside wait_idle keeps the tail queued.
- * Returns 0, or -1 with an exception set. */
+ * or on the sticky leave flag. Its condvar and kernel sleeps are 100ms
+ * slices so a signal can raise between them. With more than one participant
+ * the unique reaper pushes a copy. A thread publishes only when its
+ * cond_wait or its kernel reap would drop cqe_unblocked to zero, so a
+ * callback still running or a driving thread outside this loop keeps the
+ * tail queued. Returns 0, or -1 with an exception set. */
 static int participant_service_loop(UringApiRing *self, int as_wait, int timeout_kind,
                                     struct __kernel_timespec *timeout, UringApiCompletionCallback c_callback,
                                     void *c_callback_user_data, PyObject *py_callback) {
@@ -1972,21 +2062,23 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
             struct __kernel_timespec reap_ts;
             struct __kernel_timespec *reap_ptr = NULL;
             int slept = 0;
+            int sliced = 0;
+            int kernel_intr = 0;
 
             /* stop and leave before the sleep, so those breaks do not
              * drop cqe_unblocked. a peek does not block. publish only
-             * when this kernel wait would leave nobody awake. */
+             * when this kernel wait would leave nobody awake. the host
+             * caps a blocking reap at 100ms and checks signals after. */
             if (!as_wait && delivery_should_stop(self)) {
                 break;
             }
             if (as_wait) {
                 if (peek) {
                     reap_kind = URING_API_WAIT_PEEK;
-                } else if (deadline != NULL) {
-                    if (!wait_timeout_remaining(&reap_ts, deadline)) {
-                        leave_reaper = 1;
-                        break;
-                    }
+                } else if (!host_kernel_slice(&reap_ts, deadline, &sliced)) {
+                    leave_reaper = 1;
+                    break;
+                } else {
                     reap_kind = URING_API_WAIT_TIMEOUT;
                     reap_ptr = &reap_ts;
                 }
@@ -2032,13 +2124,24 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
                 self->wait_in_enter = 0;
                 pthread_mutex_unlock(&self->cqe_mu);
             }
-            reap_idle = handle_reap_ret(reap_ret, as_wait ? 0 : 1);
+            kernel_intr = reap_ret < 0 && normalize_ret_errno(reap_ret) == EINTR;
+            /* EINTR is a retry for every participant. A worker has no
+             * signal handler to run. The host checks signals below and
+             * raises KeyboardInterrupt instead of OSError. */
+            reap_idle = handle_reap_ret(reap_ret, 1);
             if (reap_idle < 0) {
                 failed = 1;
                 break;
             }
             if (reap_idle || !cqe) {
                 if (as_wait) {
+                    if (reap_kind != URING_API_WAIT_PEEK && PyErr_CheckSignals() < 0) {
+                        failed = 1;
+                        break;
+                    }
+                    if ((sliced || kernel_intr) && !deadline_passed(deadline) && !wait_leave_set(self)) {
+                        continue;
+                    }
                     leave_reaper = 1;
                     break;
                 }
@@ -2083,6 +2186,92 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
         }
     }
     return failed ? -1 : 0;
+}
+
+/* Host joins the reap loop. The driving-thread slot is the initial
+ * cqe_unblocked and is not added again. Sleeps inside the loop publish
+ * when they would leave nobody awake. Returns 1 if break_wait is set,
+ * 0 on timeout, -1 with an exception. */
+static int wait_idle_join(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
+    UringApiCompletionCallback c_callback = NULL;
+    void *c_callback_user_data = NULL;
+    PyObject *py_callback = NULL;
+    int failed = 0;
+    int loop_ret;
+    int signaled = 0;
+    int blocking = timeout_kind != URING_API_WAIT_PEEK;
+
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (!self->initialized) {
+        PyErr_SetString(PyExc_RuntimeError, "ring is closed");
+        failed = 1;
+    } else if (self->wait_in_loop) {
+        PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
+        failed = 1;
+    } else if (!self->delivery_callback && !self->c_delivery_callback) {
+        PyErr_SetString(PyExc_RuntimeError, "delivery callback is not set");
+        failed = 1;
+    } else {
+        self->wait_in_loop = 1;
+    }
+    Py_END_CRITICAL_SECTION();
+    if (failed) {
+        return -1;
+    }
+
+    (void)delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
+    if (UringApiIdlePark_waiting_add(&self->idle, 1) < 0) {
+        assert(0);
+    }
+    if (blocking) {
+        UringApiIdlePark_latch_blocks(&self->idle);
+    }
+    loop_ret = participant_service_loop(self, 1, timeout_kind, timeout, c_callback, c_callback_user_data, py_callback);
+    pthread_mutex_lock(&self->cqe_mu);
+    signaled = self->wait_leave;
+    pthread_mutex_unlock(&self->cqe_mu);
+    Py_XDECREF(py_callback);
+    wait_participant_end(self, 1);
+    if (UringApiIdlePark_waiting_add(&self->idle, -1) < 0) {
+        assert(0);
+    }
+    if (loop_ret < 0) {
+        return -1;
+    }
+    return signaled ? 1 : 0;
+}
+
+int UringApiRing_wait_idle_impl(UringApiRing *self, const double *timeout_ptr) {
+    int delivering;
+    int timeout_kind;
+    struct __kernel_timespec timeout_value;
+    struct __kernel_timespec *timeout = NULL;
+
+    Py_BEGIN_CRITICAL_SECTION(self);
+    delivering = self->initialized && self->receive_state == URING_API_RECEIVE_DELIVERING;
+    Py_END_CRITICAL_SECTION();
+    if (!delivering) {
+        return UringApiRing_host_park(self, timeout_ptr);
+    }
+    if (timeout_ptr == NULL) {
+        timeout_kind = URING_API_WAIT_BLOCKING;
+    } else if (*timeout_ptr == 0.0) {
+        timeout_kind = URING_API_WAIT_PEEK;
+    } else {
+        double seconds = *timeout_ptr;
+
+        timeout_kind = URING_API_WAIT_TIMEOUT;
+        timeout_value.tv_sec = (long long)seconds;
+        timeout_value.tv_nsec = (long long)((seconds - (double)timeout_value.tv_sec) * 1000000000.0);
+        if (timeout_value.tv_nsec < 0) {
+            timeout_value.tv_nsec = 0;
+        }
+        if (timeout_value.tv_nsec > 999999999) {
+            timeout_value.tv_nsec = 999999999;
+        }
+        timeout = &timeout_value;
+    }
+    return wait_idle_join(self, timeout_kind, timeout);
 }
 
 PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {

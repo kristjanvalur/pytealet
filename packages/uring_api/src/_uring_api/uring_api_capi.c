@@ -193,7 +193,7 @@ int UringApiCapi_RingWaitIdle(PyObject *ring, double timeout, int *signaled) {
     } else {
         timeout_ptr = &timeout;
     }
-    int waited = UringApiRing_host_park(self, timeout_ptr);
+    int waited = UringApiRing_wait_idle_impl(self, timeout_ptr);
 
     if (waited < 0) {
         return -1;

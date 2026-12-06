@@ -200,6 +200,159 @@ def test_ring_wait_idle_signal_without_exception_returns():
         signal.signal(signal.SIGINT, previous)
 
 
+def test_wait_idle_joins_workers_delivers_and_leaves_on_break_wait():
+    """The host competes with the workers, and another thread's break_wait ends it.
+
+    The callback's follow-up SQE is published when the last awake thread
+    sleeps. wait_calls moves. The idle park does not do that.
+    """
+
+    require_uring()
+
+    left, right = socket.socketpair()
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
+        delivered: list[uring_api.Completion] = []
+
+        def callback(completion: uring_api.Completion) -> None:
+            if completion.user_data == 1:
+                assert ring.prepare_send(right.fileno(), b"pong", 0, 2) is not None
+                return
+            delivered.append(completion)
+
+        with uring_api.Ring(flags=0) as ring:
+            ring.callback = callback
+            worker_errors: list[BaseException] = []
+
+            def run_worker() -> None:
+                try:
+                    ring.serve_completions()
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            worker = threading.Thread(target=run_worker)
+            worker.start()
+            wait_until_running(ring)
+            buf = bytearray(4)
+            ring.prepare_recv(left.fileno(), buf, 0, 1)
+            assert ring.submit() >= 1
+
+            def send_then_wake() -> None:
+                deadline = time.monotonic() + 1.0
+                while not ring.driver_waiting and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                assert right.send(b"ping") == 4
+                while not delivered and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                break_wait_from_other_thread(ring)
+
+            sender = threading.Thread(target=send_then_wake)
+            sender.start()
+            try:
+                assert ring.wait_idle(2.0) is True
+            finally:
+                sender.join(1.0)
+                ring.stop_serving()
+                worker.join(1.0)
+            assert sender.is_alive() is False
+            assert worker.is_alive() is False
+            assert worker_errors == []
+            assert len(delivered) == 1
+            assert delivered[0].user_data == 2
+            assert bytes(buf) == b"ping"
+            stats = ring.stats()
+            assert stats["wait_calls"] == 1
+            assert stats["cqe"] >= 1
+            published = stats["submit_main_sqes"] + stats["submit_worker_sqes"] + stats["submit_sq_full_sqes"]
+            assert published == stats["sqe"]
+            assert stats["wait_front_cqes"] + stats["wait_back_cqes"] >= 1
+    finally:
+        left.close()
+        right.close()
+
+
+def test_wait_idle_timeout_while_workers_run():
+    """A joined wait_idle keeps the caller's deadline across 100ms slices."""
+
+    require_uring()
+
+    with uring_api.Ring(flags=0) as ring:
+        ring.callback = lambda _completion: None
+        worker_errors: list[BaseException] = []
+
+        def run_worker() -> None:
+            try:
+                ring.serve_completions()
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        worker = threading.Thread(target=run_worker)
+        worker.start()
+        wait_until_running(ring)
+        try:
+            started = time.monotonic()
+            assert ring.wait_idle(0.3) is False
+            elapsed = time.monotonic() - started
+            assert 0.2 < elapsed < 1.0
+            assert ring.stats()["wait_calls"] == 1
+            assert worker.is_alive() is True
+        finally:
+            ring.stop_serving()
+            worker.join(1.0)
+        assert worker.is_alive() is False
+        assert worker_errors == []
+
+
+def test_wait_idle_sigint_while_workers_run():
+    """SIGINT during a joined wait_idle raises inside one signal slice."""
+
+    require_uring()
+
+    previous = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with uring_api.Ring(flags=0) as ring:
+            ring.callback = lambda _completion: None
+            worker_errors: list[BaseException] = []
+
+            def run_worker() -> None:
+                try:
+                    ring.serve_completions()
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            worker = threading.Thread(target=run_worker)
+            worker.start()
+            wait_until_running(ring)
+            done = threading.Event()
+
+            def interrupt() -> None:
+                time.sleep(0.05)
+                os.kill(os.getpid(), signal.SIGINT)
+                if not done.wait(2.0):
+                    break_wait_from_other_thread(ring)
+
+            thread = threading.Thread(target=interrupt, daemon=True)
+            thread.start()
+            started = time.monotonic()
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    ring.wait_idle(5.0)
+                elapsed = time.monotonic() - started
+            finally:
+                done.set()
+                thread.join(1.0)
+                ring.stop_serving()
+                worker.join(1.0)
+            assert elapsed < 1.0
+            assert ring.driver_waiting is False
+            assert worker.is_alive() is False
+            assert worker_errors == []
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def test_ring_break_wait_wakes_wait_idle_when_available():
     require_uring()
 
@@ -1620,7 +1773,12 @@ def _unpublished(ring: uring_api.Ring) -> int:
 
 
 def test_single_issuer_worker_enter_fails_and_leaves_the_host_parked():
-    """The callback fills a free slot. The publish enter is EEXIST and does not wake the host."""
+    """The callback fills a free slot. The worker's publish enter is EEXIST.
+
+    ``wait_idle`` starts before the service thread, so it stays on the idle
+    park and does not reap. That enter does not wake the host. Closing the
+    ring opens the park. The filled SQE stays unpublished.
+    """
 
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
@@ -1650,16 +1808,15 @@ def test_single_issuer_worker_enter_fails_and_leaves_the_host_parked():
 
         ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER)
         ring.callback = callback
+        results: list[bool] = []
+        parked = threading.Thread(target=lambda: results.append(ring.wait_idle(2.0)))
+        parked.start()
+        _wait_driver(ring)
         worker = threading.Thread(target=run_worker)
         worker.start()
         wait_until_running(ring)
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
         assert ring.submit() >= 1
-
-        results: list[bool] = []
-        parked = threading.Thread(target=lambda: results.append(ring.wait_idle(2.0)))
-        parked.start()
-        _wait_driver(ring)
         assert right.send(b"ping") == 4
         assert prepared.wait(1.0)
         worker.join(2.0)
@@ -1692,8 +1849,9 @@ def test_single_issuer_full_queue_prepare_stops_the_worker_when_available():
     """A full SQ makes the worker enter. The kernel returns EEXIST.
 
     Nowait closes fill free slots. The following recv has no slot, so
-    make_room enters from the callback and that worker stops. The host
-    stays inside wait_idle. Closing the ring opens that park.
+    make_room enters from the callback and that worker stops. ``wait_idle``
+    starts first and stays on the idle park, so the host is not the thread
+    that enters. Closing the ring opens that park.
     """
 
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
@@ -1729,16 +1887,15 @@ def test_single_issuer_full_queue_prepare_stops_the_worker_when_available():
 
         ring = uring_api.Ring(entries=4, flags=uring_api.IORING_SETUP_SINGLE_ISSUER)
         ring.callback = callback
+        results: list[bool] = []
+        parked = threading.Thread(target=lambda: results.append(ring.wait_idle(2.0)))
+        parked.start()
+        _wait_driver(ring)
         worker = threading.Thread(target=run_worker)
         worker.start()
         wait_until_running(ring)
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
         assert ring.submit() >= 1
-
-        results: list[bool] = []
-        parked = threading.Thread(target=lambda: results.append(ring.wait_idle(2.0)))
-        parked.start()
-        _wait_driver(ring)
         assert right.send(b"ping") == 4
         assert prepared.wait(1.0) is False
         worker.join(2.0)
@@ -1834,8 +1991,8 @@ def test_single_issuer_worker_leaves_the_tail_while_the_host_is_awake():
 def test_single_issuer_auto_submit_off_worker_publish_is_eexist():
     """Service threads publish when they go idle, even with auto_submit off.
 
-    ``SINGLE_ISSUER`` rejects that enter. The worker stops, the SQE stays
-    unpublished, and ``wait_idle`` stays closed.
+    ``SINGLE_ISSUER`` rejects that enter. The worker stops and the SQE stays
+    unpublished. ``wait_idle`` starts before the worker, so it stays parked.
     """
 
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
@@ -1866,16 +2023,15 @@ def test_single_issuer_auto_submit_off_worker_publish_is_eexist():
 
         ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, auto_submit=False)
         ring.callback = callback
+        results: list[bool] = []
+        parked = threading.Thread(target=lambda: results.append(ring.wait_idle(2.0)))
+        parked.start()
+        _wait_driver(ring)
         worker = threading.Thread(target=run_worker)
         worker.start()
         wait_until_running(ring)
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
         assert ring.submit() >= 1
-
-        results: list[bool] = []
-        parked = threading.Thread(target=lambda: results.append(ring.wait_idle(2.0)))
-        parked.start()
-        _wait_driver(ring)
         assert right.send(b"ping") == 4
         assert prepared.wait(1.0)
         worker.join(2.0)
@@ -1903,7 +2059,11 @@ def test_single_issuer_auto_submit_off_worker_publish_is_eexist():
 
 
 def test_plain_ring_worker_does_not_wake_a_parked_host_when_available():
-    """A worker that may submit publishes the SQE itself and leaves wait_idle alone."""
+    """Publishing the callback SQE does not return from a joined wait_idle.
+
+    The host competes with the worker. Either thread may submit. break_wait
+    is what ends the wait.
+    """
 
     require_uring()
 

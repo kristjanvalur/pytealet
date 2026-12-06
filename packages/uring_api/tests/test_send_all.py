@@ -1791,7 +1791,11 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
 
 
 def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
-    """The worker copies the parked send-all, then its publish enter fails."""
+    """The worker copies the parked send-all, then its publish enter fails.
+
+    ``wait_idle`` starts before the service thread, so the host stays on
+    the idle park and the worker is the thread that enters.
+    """
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
     reader, writer = socket.socketpair()
@@ -1812,9 +1816,6 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
 
         with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
             ring.callback = on_batch
-            worker = threading.Thread(target=run_worker, args=(ring,))
-            worker.start()
-            wait_until_running(ring)
             parked_result: list[bool] = []
             parker = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
             parker.start()
@@ -1822,6 +1823,9 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
             while not ring.driver_waiting and time.monotonic() < park_deadline:
                 time.sleep(0.001)
             assert ring.driver_waiting is True
+            worker = threading.Thread(target=run_worker, args=(ring,))
+            worker.start()
+            wait_until_running(ring)
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
             assert second.prepared is False
@@ -2140,8 +2144,9 @@ def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | No
 def test_single_issuer_worker_next_leg_enter_fails():
     """A worker that publishes a next leg while the host is parked gets EEXIST.
 
-    The host parks before the send is submitted, so the worker is the thread
-    that enters for the next leg. The owner submit of the first leg is allowed.
+    ``wait_idle`` starts before the service thread, so it stays on the idle
+    park. The owner submit of the first leg is allowed. The worker is the
+    thread that enters for the next leg.
     """
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
@@ -2158,9 +2163,6 @@ def test_single_issuer_worker_next_leg_enter_fails():
 
         with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
             ring.callback = lambda _completion: None
-            worker = threading.Thread(target=run_worker, args=(ring,))
-            worker.start()
-            wait_until_running(ring)
             parked_result: list[bool] = []
             parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
             parked.start()
@@ -2168,6 +2170,9 @@ def test_single_issuer_worker_next_leg_enter_fails():
             while not ring.driver_waiting and time.monotonic() < park_deadline:
                 time.sleep(0.001)
             assert ring.driver_waiting is True
+            worker = threading.Thread(target=run_worker, args=(ring,))
+            worker.start()
+            wait_until_running(ring)
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             try:

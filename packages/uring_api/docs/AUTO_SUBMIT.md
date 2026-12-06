@@ -26,9 +26,10 @@ With `auto_submit` off:
 
 - a lone `wait()` and `poll()` do not publish it on their own.
 - a `serve_completions` thread publishes the whole tail only when its
-  sleep would leave nobody awake. The driving thread stays in that
-  count until a blocking `wait_idle`. Workers do not consult
-  `auto_submit`.
+  sleep would leave nobody awake. While workers are running, a blocking
+  `wait_idle` joins that loop and drops the count for each sleep. With
+  no service thread it drops the count for the whole park. Workers do
+  not consult `auto_submit`.
 - otherwise the SQE stays unpublished until `Ring.submit()`, until
   `make_room` submits a tail it is already on, or until a housekeeping
   publish on a lone `wait()` copies that tail.
@@ -46,20 +47,22 @@ The ring keeps an awake count, `cqe_unblocked`, under the same mutex as
 the completion condvar. It starts at 1 for the driving thread. Each
 `serve_completions` thread adds one on entry and drops it on the way
 out. A thread drops it while blocked in that condvar or in the kernel
-reap, and puts it back when it wakes. The driving thread drops it only
-for a blocking `wait_idle`: timeout `None` or greater than zero. A
-zero timeout is a poll and does not. A thread inside a callback is
-still awake.
+reap, and puts it back when it wakes. While workers are running, a
+blocking `wait_idle` is one of those threads: timeout `None` or greater
+than zero, and each sleep is capped at 100ms so a signal can be
+checked between slices. With no service thread the same call drops the
+count for the whole park. A zero timeout is a poll and does not. A
+thread inside a callback is still awake.
 
 The thread whose drop would hit zero publishes the unpublished tail
 (`sqe_tail` minus liburing's userspace head) and then blocks. One enter
 covers that tail, including a nowait-only queue and a send-all next
 leg. An empty publish does not enter on a plain ring. While the driving
 thread is outside `wait_idle`, the count stays at least 1, so a worker
-leaves the tail queued. The host's `submit()`, or the park itself when
-every worker is already asleep, publishes it. A callback that is still
-running does the same: the host parks without publishing, and that
-callback's thread publishes when it later sleeps.
+leaves the tail queued. The host's `submit()`, or the sleep that would
+leave nobody awake, publishes it. A callback that is still running
+does the same: that sleep does not publish, and the callback's thread
+publishes when it later sleeps.
 
 A driving thread that only polls never drops its count, so workers
 never publish. A later switch can take that thread out of the count.

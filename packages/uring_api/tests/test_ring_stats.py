@@ -281,8 +281,8 @@ def test_stats_parked_waiter_submits_send_all_next_leg():
             thread = threading.Thread(target=ring.serve_completions)
             thread.start()
             wait_until_running(ring)
-            # the host parks for the whole drain. the service thread publishes
-            # the next leg when it is about to sleep, not from inside the callback.
+            # the host joins the reap loop. either thread publishes a next
+            # leg when its sleep would leave nobody awake.
             ring.note_driver_waiting(True)
             try:
                 pending = ring.prepare_send_all(writer.fileno(), payload)
@@ -308,15 +308,18 @@ def test_stats_parked_waiter_submits_send_all_next_leg():
             stats = _stats(ring)
             if stats["next_leg"] == 0:
                 pytest.skip("kernel accepted the payload in one send")
-            assert stats["submit_worker_sqes"] >= stats["next_leg"]
             published = (
                 stats["submit_main_sqes"] + stats["submit_worker_sqes"] + stats["submit_sq_full_sqes"]
             )
             assert published == stats["sqe"]
-            assert stats["wait_calls"] == 0
-            assert stats["wait_front_events"] == 0
-            assert stats["wait_back_events"] >= 1
-            _assert_harvest(stats)
+            assert stats["wait_calls"] == 1
+            # one joined call stays in the loop, so it can reap more than once.
+            assert stats["wait_front_events"] + stats["wait_back_events"] >= 1
+            assert stats["cqe"] == stats["wait_front_cqes"] + stats["wait_back_cqes"]
+            if stats["wait_front_events"]:
+                assert stats["wait_front_cqes"] >= stats["wait_front_events"]
+            if stats["wait_back_events"]:
+                assert stats["wait_back_cqes"] >= stats["wait_back_events"]
     finally:
         reader.close()
         writer.close()

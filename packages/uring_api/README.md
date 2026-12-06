@@ -148,9 +148,11 @@ that call fails before a cancel SQE exists, a bit it just set is cleared, so
 a later CQE is not swallowed. `no_deliver_multi=False` does not clear a flag
 you set yourself, and a failed call does not clear that either.
 A service thread that fills a next leg publishes it with the rest of
-the tail when its sleep would leave nobody awake. The driving thread
-stays in that count until a blocking `wait_idle`, so a worker leaves
-the tail queued while the host is still outside that park. The next
+the tail when its sleep would leave nobody awake. While workers are
+running, a blocking `wait_idle` joins that loop and drops the count
+for each sleep. With no service thread the same call drops it for the
+whole park, so a worker leaves the tail queued while the host is still
+outside `wait_idle`. The next
 leg is not a publish of its own. A lone `wait()` still publishes the leg from this thread's
 publish count, and it still publishes housekeeping when `auto_submit`
 is off. A full
@@ -232,15 +234,17 @@ and let the next flush take both: the queue is ordered, so a non-waitable
 SQE already ahead of that waitable one rides the same enter. `SQPOLL`
 publishes an unpublished tail before that reap, including a nowait-only
 queue. A `serve_completions` thread publishes the whole tail only when its
-sleep would leave nobody awake. The driving thread counts until a
-blocking `wait_idle`. A zero timeout does not. A thread inside a
+sleep would leave nobody awake. While workers are running, a blocking
+`wait_idle` joins that loop and drops the count for each sleep, then
+puts it back on wake. With no service thread the same call drops the
+count for the whole park. A zero timeout does not. A thread inside a
 callback counts too. That covers a direct close, shutdown, or
 poll_remove, a next send, and a send-all leg. One enter submits the
 tail that has built up. An empty queue does not enter on a plain ring.
 `auto_submit` is not consulted. The publish does not open `wait_idle`.
 `prepare()` only fills, so several operations from one callback share
-that enter. While the driving thread is outside the park, workers
-leave the tail queued for `submit()` or for that later park.
+that enter. While the driving thread is outside `wait_idle`, workers
+leave the tail queued for `submit()` or for that later sleep.
 `auto_submit=False` means a lone `wait()` does not publish a caller
 `prepare()` on its own. A service thread still publishes when it is
 the last thread awake.
@@ -304,11 +308,11 @@ flushes them. The dict is monotonic — subtract two calls; there is no reset.
 | `cqe` | CQEs consumed, including NOPs, nowait, link-timeout timers, multishot legs, and zero-copy notifications |
 | `sq_full` | A fill attempt's first peek found no free slot |
 | `next_leg` | Send-all continuation sends filled, including one filled after abandon. A continuation that cannot be submitted fails that send-all. It is not a counter. |
-| `submit_main_events` / `submit_main_sqes` | Owning thread: `submit()`, the `wait()` flush, the `submit()` before `wait_idle`, and a blocking `wait_idle` that publishes because nobody else is awake |
+| `submit_main_events` / `submit_main_sqes` | Owning thread: `submit()`, the `wait()` flush, the `submit()` before `wait_idle`, and a blocking `wait_idle` sleep that publishes because nobody else is awake |
 | `submit_worker_events` / `submit_worker_sqes` | A non-owner publish when that sleep would leave nobody awake, including a non-owner `wait_idle` and a non-owner `break_wait` NOP. The whole tail is one enter, including a send-all continuation filled while handling the completion |
 | `submit_sq_full_events` / `submit_sq_full_sqes` | A make-room flush because the submission queue had no free slot |
-| `wait_calls` | Every `Ring.wait()` that reached the reap, including an empty return |
-| `wait_front_events` / `wait_front_cqes` | `Ring.wait()` harvests that got a completion |
+| `wait_calls` | Every `Ring.wait()` that reached the reap, and a `wait_idle()` that joined the service loop, including an empty return |
+| `wait_front_events` / `wait_front_cqes` | Harvests by that `wait()` or joined `wait_idle()` that got a completion |
 | `wait_back_events` / `wait_back_cqes` | `serve_completions()` reaper harvests |
 | `cq_overflow` | Kernel overflow count at this call; `0` after `close()` |
 
@@ -322,9 +326,10 @@ minus that sum is SQEs not yet published.
 
 A wait event is one reap that returned a completion; `*_cqes` is how
 many that drain took, so `cqes / events` is how many were gathered at a time.
-An empty `wait()` is not an event, so `wait_front_events / wait_calls` is
-how often the loop woke with something. `poll()` and `serve_completions()`
-are not `wait_calls`. `cqe` is
+An empty reap is not an event. A lone `wait()` usually notes one event
+for the burst that returns. A joined `wait()` or `wait_idle()` notes one
+event per non-empty reap, so that count can pass `wait_calls`. `poll()`
+and `serve_completions()` are not `wait_calls`. `cqe` is
 `wait_front_cqes + wait_back_cqes` (one completion of sampling skew aside).
 `cqe` can still run ahead of the submission-side fields.
 
@@ -898,10 +903,11 @@ does not. `break_wait()` does not raise.
 `break_wait()` is the single ring wakeup entry point. It opens the
 host-side `wait_idle()` park immediately, and that wake sticks if the
 waiter has not parked yet. It also latches a leave flag for a `wait()`
-that has joined the service reap loop, and broadcasts so a participant
-blocked on a copied CQE can return. A best-effort internal NOP (not a
-user completion) is posted when `wait()` or `poll()` is already inside
-`io_uring_enter`, which is what lets that park return on an empty CQ.
+or `wait_idle()` that has joined the service reap loop, and broadcasts
+so a participant blocked on a copied CQE can return. A best-effort
+internal NOP (not a user completion) is posted when that joined thread
+or `poll()` is already inside `io_uring_enter`, which is what lets that
+park return on an empty CQ.
 A `serve_completions()` worker blocked in the kernel is not NOP'd: the
 leave flag is enough for `wait()`, and the workers keep reaping.
 `stop_serving()` still forces a NOP so a worker blocked in the kernel
@@ -923,12 +929,16 @@ A service thread publishes a direct nowait when it goes idle. A lone
 `wait()` on a plain ring still leaves that nowait for `submit()` unless
 `SQPOLL` copies the tail.
 
-`wait_idle` is a **multi-signaller, single-waiter** park: many threads may call
-`break_wait()`, but only one host may park at a time (the proactor driver).
-Concurrent `wait_idle` waiters are not supported. A blocking park is
-interruptible: `SIGINT` raises `KeyboardInterrupt` in the caller, including
-when `timeout` is `None`. Any other interrupt returns false and leaves the
-gate closed.
+`wait_idle` is the host's wait. While `serve_completions()` is running,
+the caller joins that reap loop, competes for the harvest, and runs
+callbacks. It returns on `break_wait` or the timeout. Blocking sleeps
+are 100ms slices, so `SIGINT` raises `KeyboardInterrupt` without one
+long kernel wait, including when `timeout` is `None`. With no service
+thread it is still the idle park, and a call that has already parked
+does not join if workers start later. Many threads may call
+`break_wait()`, but only one host may be in `wait_idle` at a time.
+Concurrent `wait_idle` waiters are not supported. Any other interrupt
+on the park returns false and leaves the gate closed.
 
 If the submission queue is full, the NOP may be omitted and `break_wait()` still
 succeeds: a full SQ means outstanding work, so a real CQE will arrive soon
@@ -952,9 +962,10 @@ and either packs it or pushes a copy onto a work FIFO so other threads never
 enter the completion queue. Each packer takes **one** CQE, drops the mutex, and
 runs it to completion (package, `Ring.callback`, and any follow-up SQE that
 fits). A service thread publishes the unpublished tail only when its
-condvar wait or its kernel reap would leave nobody awake. The driving
-thread stays in that count until a blocking `wait_idle`, and a callback
-that is still running stays in it too. `auto_submit` is not consulted.
+condvar wait or its kernel reap would leave nobody awake. A joined
+`wait_idle` uses those same sleeps. With no service thread the driving
+thread drops the count for the whole park. A callback that is still
+running stays in the count too. `auto_submit` is not consulted.
 An empty queue does not enter on a plain ring. A host `prepare` while
 the reaper is already in `wait_cqe` still needs `submit()`, or the next
 last-awake publish, to become kernel-visible. A send-all next leg filled
@@ -1054,7 +1065,7 @@ The capsule currently exposes:
     `completion_set_sequence()`, `completion_result()`, and
     `completion_kind()` for native completion inspection. Kind values match
     `URING_API_COMPLETION_KIND_*` in `uring_api_completion_kinds.h` and
-    `CompletionKind` in Python; `ring_wait_idle()` parks until `break_wait`;
+    `CompletionKind` in Python; `ring_wait_idle()` joins the service reap when workers are running, and parks until `break_wait` when they are not;
 - `ring_set_nowait_error_handler()` and `ring_submit()` (flush prepared SQEs).
     Tagged nowait is `completion_set_skip_all` then `ring_prepare`; error-only
     delivery is `completion_set_skip_success` then `ring_prepare` (no dedicated C

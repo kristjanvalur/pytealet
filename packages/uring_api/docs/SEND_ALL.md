@@ -430,8 +430,9 @@ a full queue with `make_room` off and the leg fails. A failure fails the
 send-all and propagates the Python exception. The FIFO copy uses the same
 rule. A failure leaves the head queued and stops the worker. A worker
 submits the continuation with the rest of the tail when its sleep would
-leave nobody awake, which includes the driving thread until a blocking
-`wait_idle`. It does not enter just because the leg was filled. Inline `wait()` submits
+leave nobody awake. A joined `wait_idle` drops that count on each
+sleep. With no service thread the driving thread stays in the count
+until the park. It does not enter just because the leg was filled. Inline `wait()` submits
 a continuation this thread filled during the burst before it returns.
 With `auto_submit` off those automatic points stay off for a caller
 prepare. A lone `wait()` still publishes a next leg, and a copy off a

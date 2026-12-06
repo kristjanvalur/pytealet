@@ -343,8 +343,10 @@ struct UringApiRing {
     /* threads that can still publish later. starts at 1 for the driving
      * thread. each serve_completions thread adds one on entry and drops
      * it on the way out. a thread drops it while blocked in cond_wait or
-     * in the kernel reap, and the driving thread drops it for a blocking
-     * wait_idle. the thread that would hit zero publishes first. a host
+     * in the kernel reap. a blocking wait_idle that has joined that loop
+     * uses those same sleeps. with no service thread the driving thread
+     * drops it for the whole park. the thread that would hit zero
+     * publishes first. a host
      * that only polls never drops its count: workers then never publish,
      * and a later switch can take that thread out of the count. protected
      * by cqe_mu. */
@@ -366,11 +368,12 @@ struct UringApiRing {
      * a wake NOP for that enter. poll() does not join the reap loop. */
     int cqe_wake_sticky;
     int cqe_waiter_in_enter;
-    /* wait() in the shared reap loop. Not a service worker. The unique
-     * reaper adds it to the participant count and pushes a CQE copy when
-     * that count is more than one. wait_leave is sticky until this wait()
-     * returns. wait_in_enter is 1 only while that thread is inside
-     * io_uring_enter. break_wait also NOPs poll() (cqe_waiter_in_enter). */
+    /* wait() or a joined wait_idle() in the shared reap loop. Not a
+     * service worker. The unique reaper adds it to the participant count
+     * and pushes a CQE copy when that count is more than one. wait_leave
+     * is sticky until that call returns. wait_in_enter is 1 only while
+     * that thread is inside io_uring_enter. break_wait also NOPs poll()
+     * (cqe_waiter_in_enter). */
     int wait_in_loop;
     int wait_leave;
     int wait_in_enter;

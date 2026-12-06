@@ -13,15 +13,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the callback, including a lone ``wait()`` with no service workers. A
   ``wait()`` with no callback raises ``RuntimeError``.
 - A completion worker publishes the unpublished tail only when its
-  sleep would leave nobody awake. The driving thread stays in that
-  count until a blocking ``wait_idle``. A zero timeout does not count,
-  and a callback that is still running does not either. Another thread
+  sleep would leave nobody awake. While workers are running,
+  ``wait_idle`` joins that reap and drops the awake count for each
+  sleep, the same as a worker. With no service thread it still drops
+  the count for the whole park. A zero timeout does not count, and a
+  callback that is still running does not either. Another thread
   publishes later. A full submission queue still publishes through
   ``make_room``. Workers do not read ``auto_submit``. One enter submits
   the whole tail, including a nowait-only queue and a send-all next
   leg, and an empty queue does not enter on a plain ring. A lone
   ``wait()`` still consults ``auto_submit`` and publishes after its own
   burst. While workers are running a next leg follows ``make_room``.
+- ``wait_idle()`` competes with ``serve_completions()`` for the harvest
+  and runs callbacks. It returns on ``break_wait`` or the timeout.
+  Blocking sleeps are 100ms slices, so ``SIGINT`` raises
+  ``KeyboardInterrupt`` without waiting out one long kernel sleep. A
+  call that starts with no service thread stays on the idle park, even
+  if workers start later.
+
+### Changed
+
+- ``wait_idle()`` joins the service reap when ``serve_completions()``
+  is already running. The caller reaps and delivers, and it leaves on
+  ``break_wait`` or the timeout. Sleeps are capped at 100ms so a
+  signal can be checked between them. A call that has already taken
+  the idle park does not join a service loop that starts afterwards.
 
 ### Added
 
