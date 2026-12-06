@@ -490,7 +490,8 @@ void receive_wait_end(UringApiRing *self) {
 int ring_housekeeping_flush_if_full(UringApiRing *self) {
     /* DELIVERING is serve_completions, including a wait() that joined it.
      * the next leg is then just another SQE. WAITING is a lone wait(),
-     * which still enters on a full SQ. */
+     * or a wait_idle() with no service thread. both still enter on a
+     * full SQ. */
     if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
         return 0;
     }

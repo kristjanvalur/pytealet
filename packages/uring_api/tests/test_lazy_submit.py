@@ -395,8 +395,8 @@ def test_auto_submit_on_flushes_when_sq_full():
 def test_unique_waiter_flushes_prepared_ops(ring_flags: int | None):
     """A prepared recv is delivered without a host submit().
 
-    The driving thread parks first. That park is the last awake thread,
-    so it publishes the recv. The worker then delivers it.
+    With no service thread, wait_idle is the sole reaper. Its sleep is
+    the last awake thread, so it publishes the recv and then delivers it.
     """
 
     require_uring()
@@ -405,7 +405,7 @@ def test_unique_waiter_flushes_prepared_ops(ring_flags: int | None):
 
     def on_complete(completion: object) -> None:
         delivered.append(completion)
-        ring.stop_serving()
+        ring.break_wait()
 
     reader, writer = socket.socketpair()
     try:
@@ -420,18 +420,7 @@ def test_unique_waiter_flushes_prepared_ops(ring_flags: int | None):
             buf = bytearray(2)
             pending = ring.prepare_recv(reader.fileno(), buf, 0, object())
             writer.send(b"ok")
-            parked_result: list[bool] = []
-            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(2.0)))
-            parked.start()
-            deadline = time.monotonic() + 1.0
-            while not ring.driver_waiting and time.monotonic() < deadline:
-                time.sleep(0.001)
-            assert ring.driver_waiting is True
-            thread = threading.Thread(target=ring.serve_completions)
-            thread.start()
-            thread.join(1.0)
-            assert not thread.is_alive()
-            parked.join(1.0)
+            assert ring.wait_idle(2.0) is True
             assert pending in delivered
             assert bytes(buf) == b"ok"
     finally:

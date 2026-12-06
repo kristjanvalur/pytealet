@@ -13,31 +13,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the callback, including a lone ``wait()`` with no service workers. A
   ``wait()`` with no callback raises ``RuntimeError``.
 - A completion worker publishes the unpublished tail only when its
-  sleep would leave nobody awake. While workers are running,
-  ``wait_idle`` joins that reap and drops the awake count for each
-  sleep, the same as a worker. With no service thread it still drops
-  the count for the whole park. A zero timeout does not count, and a
-  callback that is still running does not either. Another thread
-  publishes later. A full submission queue still publishes through
-  ``make_room``. Workers do not read ``auto_submit``. One enter submits
-  the whole tail, including a nowait-only queue and a send-all next
-  leg, and an empty queue does not enter on a plain ring. A lone
-  ``wait()`` still consults ``auto_submit`` and publishes after its own
-  burst. While workers are running a next leg follows ``make_room``.
+  sleep would leave nobody awake. ``wait_idle`` uses that same reap
+  and drops the awake count for each sleep. With no service thread it
+  is the only participant, so those sleeps publish. A zero timeout
+  does not count, and a callback that is still running does not
+  either. Another thread publishes later. A full submission queue
+  still publishes through ``make_room``. Workers do not read
+  ``auto_submit``. One enter submits the whole tail, including a
+  nowait-only queue and a send-all next leg, and an empty queue does
+  not enter on a plain ring. A lone ``wait()`` still consults
+  ``auto_submit`` and publishes after its own burst. While workers
+  are running a next leg follows ``make_room``. A ``wait_idle`` with
+  no service thread holds the wait slot, so a full-SQ next leg still
+  enters, the same as that lone ``wait()``.
 - ``wait_idle()`` competes with ``serve_completions()`` for the harvest
-  and runs callbacks. It returns on ``break_wait`` or the timeout.
-  Blocking sleeps are 100ms slices, so ``SIGINT`` raises
-  ``KeyboardInterrupt`` without waiting out one long kernel sleep. A
-  call that starts with no service thread stays on the idle park, even
-  if workers start later.
+  and runs callbacks. With no service thread it is the sole reaper, and
+  ``serve_completions()`` cannot start until the call returns. It
+  returns on ``break_wait`` or the timeout. A ``break_wait()`` from the
+  creating thread sets that leave flag when the thread is already inside
+  ``wait_idle()``. Before the call, and while another thread is the
+  waiter, it still does nothing. A call from any other thread sets the
+  same flag. ``stop_serving()`` stops workers only. Blocking sleeps are 100ms
+  slices, so ``SIGINT`` raises ``KeyboardInterrupt``. A handler that
+  returns does not end the call.
 
 ### Changed
 
-- ``wait_idle()`` joins the service reap when ``serve_completions()``
-  is already running. The caller reaps and delivers, and it leaves on
-  ``break_wait`` or the timeout. Sleeps are capped at 100ms so a
-  signal can be checked between them. A call that has already taken
-  the idle park does not join a service loop that starts afterwards.
+- ``wait_idle()`` is the service reap loop even when no worker is
+  running. The caller is then the sole reaper and holds the receive
+  slot until it returns. Sleeps are capped at 100ms so a signal can
+  be checked between them. ``break_wait()`` from the creating thread
+  sets the leave flag once that thread is inside ``wait_idle()``.
+  ``stop_serving()`` does not end that call.
 
 ### Added
 
@@ -68,8 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - ``wait_idle()`` delivers ``KeyboardInterrupt`` when ``SIGINT`` interrupts
-  the park, including a park with no timeout. Any other interrupt returns
-  false and leaves the gate closed.
+  a blocking sleep, including a wait with no timeout. A handler that
+  returns does not end the call.
 - Cancelling an in-flight ``send_all`` sets abandon before the cancel
   is queued. The leg completion reads that bit under the ring lock
   before it arms another send, so a cancel from another thread is not

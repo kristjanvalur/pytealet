@@ -320,6 +320,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->cqe_wake_sticky = 0;
         self->cqe_waiter_in_enter = 0;
         self->wait_in_loop = 0;
+        self->owner_in_wait_idle = 0;
         self->wait_leave = 0;
         self->wait_in_enter = 0;
 
@@ -408,6 +409,15 @@ int UringApiRing_clear(UringApiRing *self) {
 PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     int failed = 0;
 
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->wait_in_loop) {
+        PyErr_SetString(PyExc_RuntimeError, "cannot close while a wait is active");
+        failed = 1;
+    }
+    Py_END_CRITICAL_SECTION();
+    if (failed) {
+        return NULL;
+    }
     if (delivery_check_not_running(self) < 0) {
         return NULL;
     }
@@ -837,10 +847,10 @@ static PyMethodDef UringApiRing_methods[] = {
      "queue had no free slot, on any thread.\n"
      "sqes/events is the average batch. sqe is not the sum of submit_*_sqes:\n"
      "the difference is SQEs not yet published.\n\n"
-     "wait_calls is every Ring.wait() that reached the reap, and a\n"
-     "wait_idle() that joined the service loop. Empty calls count.\n"
+     "wait_calls is every Ring.wait() that reached the reap, and every\n"
+     "wait_idle(). Empty calls count.\n"
      "poll() and serve_completions are not included. wait_front_* is a\n"
-     "reap by that wait() or joined wait_idle() that got a CQE.\n"
+     "reap by that wait() or wait_idle() that got a CQE.\n"
      "wait_back_* is the serve_completions reaper. One event is a reap that\n"
      "returned a CQE, and *_cqes is how many that drain consumed (following\n"
      "peeks are not extra events). An empty wait is not an event. cqe equals\n"
@@ -863,10 +873,10 @@ static PyMethodDef UringApiRing_methods[] = {
      "even when auto_submit is false. An application SQE already queued "
      "can go out with that publish. A setup flag the kernel rejects is OSError. "
      "A serve_completions thread publishes the whole tail only when its "
-     "sleep would leave nobody awake. While workers are running, a "
-     "blocking wait_idle joins that loop and drops the count for each "
-     "sleep, then puts it back on wake. With no service thread the same "
-     "call drops the count for the whole park. A zero timeout does not, "
+     "sleep would leave nobody awake. A blocking wait_idle uses that same "
+     "loop and drops the count for each sleep, then puts it back on wake. "
+     "With no service thread it is the only participant, so those sleeps "
+     "publish. A zero timeout does not, "
      "and a callback that is still running does not either. That includes a "
      "nowait-only queue and a send-all next leg. It does not read "
      "auto_submit, publish_threshold, or publish_interval, and it does "
@@ -1121,24 +1131,27 @@ static PyMethodDef UringApiRing_methods[] = {
     {"prepare_socket", _PyCFunction_CAST(UringApiRing_prepare_socket), URING_API_METH_KEYWORDS,
      "Construct and prepare a socket creation (convenience for construct_socket + prepare)."},
     {"break_wait", (PyCFunction)UringApiRing_break_wait, METH_NOARGS,
-     "Open the wait_idle park immediately. Latch the leave flag for a joined "
-     "wait() or wait_idle(), broadcast, "
+     "Latch the leave flag for a wait() or wait_idle() in the reap loop, "
+     "including a sole wait_idle(). Broadcast, "
      "and post a NOP if that thread or poll() is already inside io_uring_enter "
      "(no Completion object; tagged wake user_data). A service worker is not NOP'd. "
      "With skip_owner_break_wait (default, fixed at construction), a call from the thread that "
-     "created the ring does nothing: that thread looks at queued work before it parks. "
-     "Ring(skip_owner_break_wait=False) keeps the latch, including a call that arrives before "
-     "another thread parks in wait() or wait_idle(). stop_serving still posts a NOP "
-     "to kick the unique waiter. NOP failure still succeeds after signalling."},
+     "created the ring does nothing unless that thread is already inside wait_idle(). "
+     "It looks at queued work before it parks. A call from any other thread sets the same "
+     "leave flag. Ring(skip_owner_break_wait=False) keeps the latch, including a call that "
+     "arrives before another thread parks. stop_serving posts a NOP to kick a worker blocked "
+     "in the kernel. It does not end a sole wait_idle(). NOP failure still succeeds after "
+     "signalling."},
     {"wait_idle", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS,
-     "Host entry. While serve_completions() is running, this thread joins that "
-     "reap loop: it competes for the kernel harvest and runs callbacks from the "
-     "copy queue. It leaves on break_wait or when timeout elapses. Blocking sleeps "
+     "Host entry into the same reap loop as serve_completions(). While workers "
+     "are running, this thread competes for the kernel harvest and runs callbacks. "
+     "With no service thread it is the sole reaper: the receive slot stays "
+     "WAITING until this call returns, so a service thread cannot start. "
+     "It leaves on break_wait or when timeout elapses. Blocking sleeps "
      "are sliced to 100ms so a signal can be checked between them. SIGINT raises "
-     "KeyboardInterrupt. Returns True if break_wait signalled, False on timeout. "
-     "With no service thread this is the idle park, and that call stays a park "
-     "if workers start later. SIGINT raises KeyboardInterrupt "
-     "there too. Any other interrupt returns False and leaves the gate closed. "
+     "KeyboardInterrupt. A handler that returns does not end the call. "
+     "Returns True if break_wait signalled, False on timeout. "
+     "Requires a delivery callback. "
      "At most one of wait() and wait_idle() can be in the loop. "
      "A timeout of None or greater than zero latches driver_blocks. A zero timeout "
      "does not, and does not count as sleep."},
@@ -1230,10 +1243,10 @@ static PyGetSetDef UringApiRing_getset[] = {
      NULL},
     {"skip_owner_break_wait", (getter)UringApiRing_get_skip_owner_break_wait, NULL,
      "Fixed at construction (default true). When true, break_wait() from the thread that "
-     "created the ring does nothing. That thread looks at queued work before it parks, so a "
-     "wake from itself only adds an empty wait. Pass false when another thread will wait() "
+     "created the ring does nothing unless that thread is already inside wait_idle(). "
+     "It looks at queued work before it parks. Pass false when another thread will wait() "
      "or wait_idle() and this thread must arm that wake before the other thread parks. The "
-     "latch sticks if it arrives first. stop_serving still posts a NOP.",
+     "latch sticks if it arrives first. stop_serving still posts a NOP for a worker.",
      NULL},
     {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},
     {"exception_handler", (getter)UringApiRing_get_exception_handler, (setter)UringApiRing_set_exception_handler, NULL,

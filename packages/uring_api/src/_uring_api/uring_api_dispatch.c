@@ -293,17 +293,17 @@ static int consume_cqe(UringApiRing *self, struct io_uring_cqe *cqe, UringApiSta
 
 /*
  * Wake entry point:
- * - open the host idle park for wait_idle() immediately
- * - sticky leave for the wait() participant, plus a broadcast for anyone
- *   blocked on the copy queue
- * - best-effort internal NOP when wait() or poll() is inside
+ * - sticky leave for wait() or wait_idle(), plus a broadcast for anyone
+ *   blocked on the copy queue. the flag sticks if that thread has not
+ *   entered the loop yet
+ * - best-effort internal NOP when that thread or poll() is inside
  *   io_uring_enter (or force_nop, for stop_serving)
  *
  * A service worker blocked in the kernel is not NOP'd: the wait() thread
  * leaves via the flag and the broadcast. poll() is not in that loop, so
  * its enter still needs the NOP. When the SQ is full, NOP failure is
- * ignored: a real CQE will arrive soon enough. The idle park never waits
- * on the NOP path. The owner skip returns before the park.
+ * ignored: a real CQE will arrive soon enough. The owner skip returns
+ * before the latch, unless that thread is already inside wait_idle().
  */
 int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
     struct io_uring_sqe *sqe;
@@ -324,12 +324,23 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
     }
 
     /* the owning thread inspects queued work before it parks, so a
-     * break_wait from that thread would only force an extra empty wait.
+     * break_wait from that thread before the call, or while another
+     * thread is the waiter, would only force an empty return.
      * skip_owner_break_wait is fixed at init. when it is off, this call
      * must still latch if no waiter is inside yet: a later wait on
-     * another thread has to see it. */
+     * another thread has to see it. while the owner is already inside
+     * wait_idle(), the same call sets the leave flag: that thread is
+     * the waiter, and the flag is what ends this call. a joined wait()
+     * does not take that exception. */
     if (!force_nop && skip_owner && break_wait_from_owner_thread(self)) {
-        return 0;
+        int inside_idle = 0;
+
+        Py_BEGIN_CRITICAL_SECTION(self);
+        inside_idle = self->owner_in_wait_idle;
+        Py_END_CRITICAL_SECTION();
+        if (!inside_idle) {
+            return 0;
+        }
     }
 
     /* host park first: independent of SQ capacity and of the NOP */
@@ -393,7 +404,8 @@ PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *Py_UNUSED(ignore
 }
 
 /*
- * While serve_completions is running, join that reap loop. Otherwise park.
+ * Same reap loop as serve_completions. With workers running, compete.
+ * With none, this thread is the sole reaper until it returns.
  * timeout: None = forever, float/int seconds (0 = poll). True if signalled.
  */
 PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS) {
@@ -488,6 +500,8 @@ int UringApiRing_stop_delivery(UringApiRing *self) {
     pthread_mutex_unlock(&self->cqe_mu);
     Py_END_ALLOW_THREADS;
 
+    /* workers only. a sole wait_idle is the main thread, and it leaves
+     * on break_wait, not on this call. */
     if (!running) {
         return 0;
     }
@@ -1040,6 +1054,16 @@ static int wait_flush_keeping_error(UringApiRing *self, uint64_t prepared_at, ui
  *     break_wait, parks again with the time still left. A peek returns
  *     after step 3's flush. There is no further flush on the way out.
  */
+/* Caller holds the ring critical section. from_wait_idle marks the
+ * creating thread so its break_wait sets the leave flag. a joined
+ * wait() passes 0. */
+static void wait_loop_mark(UringApiRing *self, int from_wait_idle) {
+    self->wait_in_loop = 1;
+    if (from_wait_idle && break_wait_from_owner_thread(self)) {
+        self->owner_in_wait_idle = 1;
+    }
+}
+
 /* Drop the sticky leave from this wait(). joining also clears wait_in_loop
  * and, when no service worker remains, the receive slot. */
 static void wait_participant_end(UringApiRing *self, int joining) {
@@ -1051,6 +1075,7 @@ static void wait_participant_end(UringApiRing *self, int joining) {
     }
     Py_BEGIN_CRITICAL_SECTION(self);
     self->wait_in_loop = 0;
+    self->owner_in_wait_idle = 0;
     if (self->delivery_active_workers == 0) {
         self->receive_state = URING_API_RECEIVE_IDLE;
     }
@@ -1083,7 +1108,7 @@ PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __
             PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
             failed = 1;
         } else {
-            self->wait_in_loop = 1;
+            wait_loop_mark(self, 0);
             joining = 1;
         }
     } else if (self->receive_state != URING_API_RECEIVE_IDLE) {
@@ -1816,7 +1841,10 @@ static int waiter_consume_burst(UringApiRing *self, struct io_uring_cqe *first, 
                 Py_XDECREF(exc_tb);
                 return -1;
             }
-            if (delivery_should_stop(self) && !callback_failed) {
+            /* a service worker stops mid-burst. the host keeps the ready
+             * queue and leaves between reaps, including a sole wait_idle
+             * whose receive slot is WAITING rather than DELIVERING. */
+            if (!note_front && delivery_should_stop(self) && !callback_failed) {
                 break;
             }
         } else if (cqe_queue_push(self, &staged) < 0) {
@@ -2003,14 +2031,15 @@ static int host_kernel_slice(struct __kernel_timespec *slice, const struct times
 }
 
 /* Shared reap loop for serve_completions() and for a host that joins it
- * (wait() or wait_idle()). Solo wait() does not enter: it has no service
- * waiter role. as_wait is that extra participant. It leaves on its deadline
- * or on the sticky leave flag. Its condvar and kernel sleeps are 100ms
- * slices so a signal can raise between them. With more than one participant
- * the unique reaper pushes a copy. A thread publishes only when its
- * cond_wait or its kernel reap would drop cqe_unblocked to zero, so a
- * callback still running or a driving thread outside this loop keeps the
- * tail queued. Returns 0, or -1 with an exception set. */
+ * (wait() or wait_idle()). A lone wait() does not enter. as_wait is the
+ * host participant. It leaves on its deadline or on the sticky leave flag.
+ * Its condvar and kernel sleeps are 100ms slices so a signal can raise
+ * between them. With no other participant the claim always takes the
+ * reaper and completions run inline. With more than one, the unique
+ * reaper pushes a copy. A thread publishes only when its cond_wait or
+ * its kernel reap would drop cqe_unblocked to zero, so a callback still
+ * running or a driving thread outside this loop keeps the tail queued.
+ * Returns 0, or -1 with an exception set. */
 static int participant_service_loop(UringApiRing *self, int as_wait, int timeout_kind,
                                     struct __kernel_timespec *timeout, UringApiCompletionCallback c_callback,
                                     void *c_callback_user_data, PyObject *py_callback) {
@@ -2188,10 +2217,13 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
     return failed ? -1 : 0;
 }
 
-/* Host joins the reap loop. The driving-thread slot is the initial
- * cqe_unblocked and is not added again. Sleeps inside the loop publish
- * when they would leave nobody awake. Returns 1 if break_wait is set,
- * 0 on timeout, -1 with an exception. */
+/* Host joins the reap loop. While workers are running it competes.
+ * With no service thread the receive slot becomes WAITING, so this
+ * call is the only participant and serve_completions cannot start.
+ * The driving-thread slot is the initial cqe_unblocked and is not
+ * added again. Sleeps inside the loop publish when they would leave
+ * nobody awake. Returns 1 if break_wait is set, 0 on timeout, -1
+ * with an exception. */
 static int wait_idle_join(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     UringApiCompletionCallback c_callback = NULL;
     void *c_callback_user_data = NULL;
@@ -2211,8 +2243,16 @@ static int wait_idle_join(UringApiRing *self, int timeout_kind, struct __kernel_
     } else if (!self->delivery_callback && !self->c_delivery_callback) {
         PyErr_SetString(PyExc_RuntimeError, "delivery callback is not set");
         failed = 1;
+    } else if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
+        wait_loop_mark(self, 1);
+    } else if (self->receive_state != URING_API_RECEIVE_IDLE) {
+        PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
+        failed = 1;
     } else {
-        self->wait_in_loop = 1;
+        /* sole reaper for this call. WAITING blocks a service thread
+         * and a second wait() until wait_participant_end. */
+        self->receive_state = URING_API_RECEIVE_WAITING;
+        wait_loop_mark(self, 1);
     }
     Py_END_CRITICAL_SECTION();
     if (failed) {
@@ -2242,18 +2282,13 @@ static int wait_idle_join(UringApiRing *self, int timeout_kind, struct __kernel_
 }
 
 int UringApiRing_wait_idle_impl(UringApiRing *self, const double *timeout_ptr) {
-    int delivering;
     int timeout_kind;
     struct __kernel_timespec timeout_value;
     struct __kernel_timespec *timeout = NULL;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
-    delivering = self->initialized && self->receive_state == URING_API_RECEIVE_DELIVERING;
-    Py_END_CRITICAL_SECTION();
-    if (!delivering) {
-        return UringApiRing_host_park(self, timeout_ptr);
-    }
-    if (timeout_ptr == NULL) {
+    /* NULL is forever. A negative C-API timeout is forever too.
+     * Python rejects a negative before it calls this. */
+    if (timeout_ptr == NULL || *timeout_ptr < 0.0) {
         timeout_kind = URING_API_WAIT_BLOCKING;
     } else if (*timeout_ptr == 0.0) {
         timeout_kind = URING_API_WAIT_PEEK;

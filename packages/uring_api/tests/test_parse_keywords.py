@@ -33,6 +33,7 @@ def test_ring_wait_idle_accepts_timeout_keyword():
     require_uring()
 
     with uring_api.Ring() as ring:
+        ring.callback = lambda _completion: None
         assert ring.wait_idle(timeout=0) is False
 
 
