@@ -21,6 +21,10 @@ enum {
 int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop);
 PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS);
+/* Blocking wait_idle. Drops the driving thread out of cqe_unblocked for
+ * the park and publishes first when that would leave nobody awake.
+ * A zero timeout does not. Returns the idle-park result. */
+int UringApiRing_host_park(UringApiRing *self, const double *timeout_ptr);
 PyObject *UringApiRing_note_driver_waiting(UringApiRing *self, PyObject *arg);
 PyObject *UringApiRing_get_driver_waiting(UringApiRing *self, void *closure);
 PyObject *UringApiRing_get_driver_blocks(UringApiRing *self, void *closure);

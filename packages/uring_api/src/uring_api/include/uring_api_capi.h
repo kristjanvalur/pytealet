@@ -209,9 +209,10 @@ typedef struct UringApi_CAPI {
      * and timeout > 0 waits for at most that many seconds.
      * When auto_submit is on, flushes prepared SQEs first. When off, caller
      * prepares stay unpublished unless a housekeeping publish copies a
-     * tail they are already on. A send-all next leg, or a copy off a
-     * per-fd FIFO, is still published. An enter the kernel rejects is
-     * OSError.
+     * tail they are already on. On a lone wait(), a send-all next leg, or
+     * a copy off a per-fd FIFO, is still published. A service thread
+     * publishes that SQE with the rest of the tail. An enter the kernel
+     * rejects is OSError.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);
 
@@ -243,10 +244,11 @@ typedef struct UringApi_CAPI {
     int (*ring_submit)(PyObject *ring, int *submitted);
 
     /* Read the value fixed at Ring construction. ring_new leaves it on.
-     * Independent of make_room. When false, wait/serve do not publish a
-     * caller prepare on their own. A send-all next leg, and a copy off
-     * a per-fd FIFO, are still published from any thread. An application SQE already queued can go
-     * out with that publish, and with a make_room flush. */
+     * Independent of make_room. When false, a lone wait() does not publish a
+     * caller prepare on its own. That wait still publishes a send-all next
+     * leg, and a copy off a per-fd FIFO. An application SQE already queued
+     * can go out with that publish, and with a make_room flush. A service
+     * thread publishes the tail at its own bounds either way. */
     int (*ring_auto_submit)(PyObject *ring, int *value);
 
     /* Waitable Completions still in flight, plus one per link-timeout CQE
@@ -287,9 +289,10 @@ typedef struct UringApi_CAPI {
     /* Read the value fixed at Ring construction. ring_new leaves it on.
      * Independent of auto_submit. When true, prepare submits and waits
      * until it can take a slot. When false, a full SQ raises
-     * SubmissionQueueFull and does not enter. A send-all next leg, and the
-     * FIFO copy that completion starts, still flush. An enter the kernel
-     * rejects is OSError. */
+     * SubmissionQueueFull and does not enter. On a lone wait(), a send-all
+     * next leg and the FIFO copy that completion starts still flush.
+     * While serve_completions is running they follow this flag. An enter
+     * the kernel rejects is OSError. */
     int (*ring_make_room)(PyObject *ring, int *value);
     /* Mark the pipeline this completion belongs to and set SO_LINGER
      * {1, 0}. Then cancel the in-progress send_all. Stores 1 in

@@ -104,7 +104,9 @@ Kernel sees the send-all first leg and the recv. **Close is not published.**
 **4. Partial CQE for A** (64 KiB of 1 MiB)
 
 Same Completion A, offset advanced. Next-leg SQE into the kernel SQ when a
-slot is free, including a flush when the queue is full. If that enter
+slot is free. On a lone `wait()` a full queue flushes even when
+`make_room` is off. While workers are running the leg follows
+`make_room` and waits for the service publish. If that enter
 fails, the send-all fails. C stays on
 conflict.
 Recv may complete independently.
@@ -112,7 +114,8 @@ Recv may complete independently.
 **5. Terminal CQE for A**
 
 `busy[5]` cleared. The completion copies `conflict[5]`: C fills an SQE, and
-the housekeeping publish enters. Close follows the finished drain.
+the lone-wait housekeeping publish enters. While workers are running
+that copy waits for the service publish. Close follows the finished drain.
 
 **6. Caller order `A, B, cancel(B), close`**
 
@@ -240,17 +243,19 @@ On a partial send CQE (`res > 0`, bytes remain):
 1. Advance the retained view offset on `active`.
 2. Under the ring lock, if abandon is set, arm nothing. The caller completes
    `-ECANCELED`.
-3. Otherwise take a slot with `flush_if_full` on, ignoring `make_room`. A
-   free slot is filled from any thread. A full queue publishes the
-   unpublished tail and then takes the slot. That counts as
-   `submit_sq_full`. An enter the kernel rejects fails the send-all.
+3. Otherwise take a slot. On a lone `wait()` `flush_if_full` is on, so a
+   full queue publishes the unpublished tail and then takes the slot even
+   when `make_room` is off. While workers are running the fill follows
+   `make_room`. A free slot is filled from any thread, with no enter.
+   A full-queue enter counts as `submit_sq_full`. An enter the kernel
+   rejects fails the send-all.
    Prep the next `IORING_OP_SEND` (same Completion pointer, `POLL_FIRST`
-   on later legs). The handler's publish submits the leg with the other
-   SQEs from this completion when the callback policy says to enter.
-   Inline `wait()` submits a continuation this thread filled during the
-   burst, on that same call, when this thread's waitable count moved.
+   on later legs). The leg waits with the other SQEs from this completion.
+   A service thread publishes that tail when its sleep would leave nobody
+   awake. Inline `wait()` submits a continuation this thread filled during
+   the burst, on that same call, when this thread's waitable count moved.
    The harvest flush and host `submit()` publish a leg this thread did
-   not prepare, or one the callback policy left queued.
+   not prepare, or one an earlier publish left queued.
 4. If the flush cannot take a slot, or that submit fails, fail the
    send-all. `res` is `-ENOMEM` when the error is `MemoryError`,
    otherwise `-EIO`. The Python exception is what `wait()` raises, and
@@ -261,8 +266,9 @@ On a partial send CQE (`res > 0`, bytes remain):
    finished as `-EIO`. `wait()` raises. A `serve_completions` worker stops.
 
 The conflict FIFO is separate. The send-all completion copies it until
-the next send-all is active or the FIFO is empty. A full queue enters.
-`make_room` is not read. If that enter cannot take a slot, the head
+the next send-all is active or the FIFO is empty. On a lone `wait()` a
+full queue enters and `make_room` is not read. While workers are running
+the copy follows `make_room`. If that enter cannot take a slot, the head
 stays queued and the exception propagates. Operations copied earlier in
 the same walk are already SQEs. Nothing else drains the FIFO, and the
 library does not complete the ones left behind. See
@@ -271,7 +277,7 @@ A new prepare may take a free slot. A two-slot op that does not fit
 does not take the first slot.
 
 The issuer submits from `submit()` and from inline `wait()`. A service
-thread submits after its handler when the callback policy allows that enter.
+thread submits when its sleep would leave nobody awake.
 
 ### A second send-all queues
 
@@ -417,20 +423,24 @@ Prepare, the fd table, and both queues run under the ring critical section.
 harvest-then-package buffer. A send-all partial is re-armed before that CQE
 is delivered, so Python sees one completion for the drain.
 
-A next leg calls `get_sqe_try` with `flush_if_full` on. Return 1 fills the
-SQE. Return 0 should not happen on that path. A failure fails the send-all
-and propagates the Python exception. The FIFO copy uses the same enter.
-A failure leaves the head queued and stops the worker. A worker submits once after the callback
-and that fill, under the callback policy, covering the continuation and
-the parked copy. Inline `wait()` submits a continuation this thread filled
-during the burst before it returns. With `auto_submit` off those automatic
-points stay off for a caller prepare. A next leg, and a copy off
-a per-fd queue, are still published from every thread. That publish can take an application SQE
-already on the tail with it. `wait()` then keeps
+A next leg calls `get_sqe_try`. On a lone `wait()` `flush_if_full` is on:
+return 1 fills the SQE, and return 0 should not happen. While workers are
+running the flag is off and the fill follows `make_room`, so return 0 is
+a full queue with `make_room` off and the leg fails. A failure fails the
+send-all and propagates the Python exception. The FIFO copy uses the same
+rule. A failure leaves the head queued and stops the worker. A worker
+submits the continuation with the rest of the tail when its sleep would
+leave nobody awake, which includes the driving thread until a blocking
+`wait_idle`. It does not enter just because the leg was filled. Inline `wait()` submits
+a continuation this thread filled during the burst before it returns.
+With `auto_submit` off those automatic points stay off for a caller
+prepare. A lone `wait()` still publishes a next leg, and a copy off a
+per-fd queue. That publish can take an application SQE already on the
+tail with it. `wait()` then keeps
 reaping if that publish armed a leg and the burst delivered nothing. An
 enter the kernel rejects is `OSError`.
 The harvest flush and host `submit()` publish a waitable SQE this thread
-did not prepare, or one the callback policy left queued.
+did not prepare, or one an earlier publish left queued.
 
 Do not set `IORING_SETUP_SINGLE_ISSUER` without `SQPOLL` when a worker
 must enter. A worker can fill a free slot. The following publish is

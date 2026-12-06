@@ -8,7 +8,7 @@ import time
 
 import pytest
 from conftest import require_uring
-from helpers import wait_batch, wait_until_running
+from helpers import break_wait_from_other_thread, wait_batch, wait_until_running
 
 import uring_api
 
@@ -281,8 +281,8 @@ def test_stats_parked_waiter_submits_send_all_next_leg():
             thread = threading.Thread(target=ring.serve_completions)
             thread.start()
             wait_until_running(ring)
-            # the host is in its blocking wait for the whole drain, so the
-            # service thread's publish after each partial submits the next leg.
+            # the host parks for the whole drain. the service thread publishes
+            # the next leg when it is about to sleep, not from inside the callback.
             ring.note_driver_waiting(True)
             try:
                 pending = ring.prepare_send_all(writer.fileno(), payload)
@@ -344,8 +344,18 @@ def test_stats_next_leg_flushes_when_the_sq_is_full():
             assert ring.submit() >= 1
             for _ in range(ring.sq_entries):
                 ring.prepare_recv(idle_r.fileno(), bytearray(1))
+            # park before the worker reaps, so this sleep publishes the
+            # full SQ. the next leg then fits.
+            parked_result: list[bool] = []
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
+            parked.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             thread = threading.Thread(target=ring.serve_completions)
             thread.start()
+            wait_until_running(ring)
             try:
                 deadline = time.monotonic() + 2.0
                 while pending not in delivered and time.monotonic() < deadline:
@@ -359,11 +369,16 @@ def test_stats_next_leg_flushes_when_the_sq_is_full():
                 stats = _stats(ring)
                 if stats["next_leg"] == 0:
                     pytest.skip("kernel accepted the payload in one send")
-                assert stats["submit_sq_full_sqes"] >= 1
+                # the host park, or the worker once that park holds the
+                # driving slot, publishes the filler recvs. the next leg
+                # then fits. that enter is not the full-SQ make-room flush.
+                assert stats["submit_worker_sqes"] >= 1
                 assert stats["wait_calls"] == 0
                 assert stats["wait_front_events"] == 0
                 _assert_harvest(stats)
             finally:
+                break_wait_from_other_thread(ring)
+                parked.join(1.0)
                 try:
                     ring.submit()
                 except Exception:

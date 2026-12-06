@@ -10,7 +10,14 @@ import time
 
 import pytest
 from conftest import require_uring, require_uring_capability
-from helpers import connected_tcp_pair, require_setup_flags, so_linger, wait_batch
+from helpers import (
+    break_wait_from_other_thread,
+    connected_tcp_pair,
+    require_setup_flags,
+    so_linger,
+    wait_batch,
+    wait_until_running,
+)
 
 import uring_api
 
@@ -1749,6 +1756,13 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
             close = ring.construct_close(writer.fileno())
             assert ring.prepare(close) == 1
             assert close.prepared is False
+            parked_result: list[bool] = []
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
+            parked.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             worker = threading.Thread(target=run_worker, args=(ring,))
             worker.start()
             try:
@@ -1760,6 +1774,8 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
                 assert pending.res == 5
                 assert close.prepared is True
             finally:
+                break_wait_from_other_thread(ring)
+                parked.join(1.0)
                 ring.stop_serving()
                 worker.join(1.0)
                 assert worker.is_alive() is False
@@ -1796,12 +1812,20 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
 
         with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
             ring.callback = on_batch
+            worker = threading.Thread(target=run_worker, args=(ring,))
+            worker.start()
+            wait_until_running(ring)
+            parked_result: list[bool] = []
+            parker = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
+            parker.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
             assert second.prepared is False
             assert ring.submit() >= 1
-            worker = threading.Thread(target=run_worker, args=(ring,))
-            worker.start()
             try:
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and first not in delivered and not errors:
@@ -1821,6 +1845,8 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
                 assert isinstance(errors[0], OSError)
                 assert errors[0].errno == errno.EEXIST
             finally:
+                break_wait_from_other_thread(ring)
+                parker.join(1.0)
                 if worker.is_alive():
                     ring.stop_serving()
                     worker.join(1.0)
@@ -2005,10 +2031,10 @@ def test_auto_submit_off_worker_publishes_fd_queue_copy(ring_flags: int | None):
         reader.setblocking(False)
         writer.setblocking(False)
         done = threading.Event()
-        parked: dict[str, uring_api.Completion] = {}
+        handles: dict[str, uring_api.Completion] = {}
 
         def on_complete(completion: uring_api.Completion) -> None:
-            second = parked.get("second")
+            second = handles.get("second")
             if second is not None and completion is second and completion.result is not None:
                 done.set()
 
@@ -2016,11 +2042,19 @@ def test_auto_submit_off_worker_publishes_fd_queue_copy(ring_flags: int | None):
             ring.callback = on_complete
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
-            parked["second"] = second
+            handles["second"] = second
             assert second.prepared is False
             assert ring.submit() >= 1
             worker = threading.Thread(target=ring.serve_completions)
             worker.start()
+            wait_until_running(ring)
+            parked_result: list[bool] = []
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
+            parked.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             try:
                 deadline = time.monotonic() + 2.0
                 while not done.is_set() and time.monotonic() < deadline:
@@ -2033,6 +2067,8 @@ def test_auto_submit_off_worker_publishes_fd_queue_copy(ring_flags: int | None):
                 assert second.res == 5
                 assert ring.stats()["submit_worker_sqes"] >= 1
             finally:
+                break_wait_from_other_thread(ring)
+                parked.join(1.0)
                 ring.stop_serving()
                 worker.join(1.0)
                 assert worker.is_alive() is False
@@ -2049,10 +2085,10 @@ def test_auto_submit_off_worker_publishes_fd_queue_copy(ring_flags: int | None):
     ],
 )
 def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | None):
-    """A service thread that may submit publishes a next leg when auto_submit is off.
+    """A service thread publishes a next leg once the host is parked.
 
-    The host is not in wait(), and it does not call submit() again. The
-    partial completion never reaches the callback.
+    auto_submit is off. The host does not call submit() again, and it is
+    not in wait(). The partial completion never reaches the callback.
     """
 
     require_uring()
@@ -2072,6 +2108,14 @@ def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | No
             assert ring.submit() >= 1
             worker = threading.Thread(target=ring.serve_completions)
             worker.start()
+            wait_until_running(ring)
+            parked_result: list[bool] = []
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
+            parked.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             try:
                 deadline = time.monotonic() + 2.0
                 while not done.is_set() and time.monotonic() < deadline:
@@ -2083,6 +2127,8 @@ def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | No
                 assert pending.res == len(payload)
                 assert ring.stats()["submit_worker_sqes"] >= 1
             finally:
+                break_wait_from_other_thread(ring)
+                parked.join(1.0)
                 ring.stop_serving()
                 worker.join(1.0)
                 assert worker.is_alive() is False
@@ -2092,7 +2138,11 @@ def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | No
 
 
 def test_single_issuer_worker_next_leg_enter_fails():
-    """A worker that fills a next leg then tries to publish gets EEXIST."""
+    """A worker that publishes a next leg while the host is parked gets EEXIST.
+
+    The host parks before the send is submitted, so the worker is the thread
+    that enters for the next leg. The owner submit of the first leg is allowed.
+    """
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
     reader, writer = _blocked_pair()
@@ -2108,10 +2158,18 @@ def test_single_issuer_worker_next_leg_enter_fails():
 
         with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
             ring.callback = lambda _completion: None
-            pending = ring.prepare_send_all(writer.fileno(), payload)
-            assert ring.submit() >= 1
             worker = threading.Thread(target=run_worker, args=(ring,))
             worker.start()
+            wait_until_running(ring)
+            parked_result: list[bool] = []
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
+            parked.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
+            pending = ring.prepare_send_all(writer.fileno(), payload)
+            assert ring.submit() >= 1
             try:
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and not errors and pending.result is None:
@@ -2128,6 +2186,8 @@ def test_single_issuer_worker_next_leg_enter_fails():
                 assert errors[0].errno == errno.EEXIST
                 assert pending.res != len(payload)
             finally:
+                break_wait_from_other_thread(ring)
+                parked.join(1.0)
                 if worker.is_alive():
                     ring.stop_serving()
                     worker.join(1.0)
@@ -2137,7 +2197,11 @@ def test_single_issuer_worker_next_leg_enter_fails():
 
 
 def test_worker_next_leg_flushes_when_sq_full():
-    """A worker that may submit flushes to place the next leg. make_room stays off."""
+    """The filler recvs go out when the last awake thread sleeps.
+
+    make_room is off. The host parks, so that sleep publishes the full SQ
+    and the next leg then fits. The same publish point submits the leg.
+    """
     require_uring()
 
     reader, writer = _blocked_pair()
@@ -2157,9 +2221,19 @@ def test_worker_next_leg_flushes_when_sq_full():
             assert ring.submit() >= 1
             for _ in range(ring.sq_entries):
                 ring.prepare_recv(idle_r.fileno(), bytearray(1))
+            # park before the workers reap, so this sleep publishes the
+            # full SQ. the next leg then fits.
+            parked_result: list[bool] = []
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
+            parked.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
             for thread in threads:
                 thread.start()
+            wait_until_running(ring)
             try:
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and pending not in delivered:
@@ -2173,8 +2247,10 @@ def test_worker_next_leg_flushes_when_sq_full():
                 stats = ring.stats()
                 if stats["next_leg"] == 0:
                     pytest.skip("kernel accepted the payload in one send")
-                assert stats["submit_sq_full_sqes"] >= 1
+                assert stats["submit_worker_sqes"] >= 1
             finally:
+                break_wait_from_other_thread(ring)
+                parked.join(1.0)
                 try:
                     ring.submit()
                 except Exception:

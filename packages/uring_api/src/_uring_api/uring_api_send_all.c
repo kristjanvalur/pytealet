@@ -136,11 +136,12 @@ static int send_all_abort_unparked(UringApiRing *self, UringApiCompletion *compl
 /* 0: next leg filled. 1: abandon is set, nothing armed.
  * -1: error, and a filled leg may still be in flight. -2: error,
  * nothing filled. the caller completes the op.
- * a full SQ is the one handled case: this call always flushes, even
- * when make_room is off. there is no caller to retry. any other
- * failure is not recoverable. a free slot is filled here; the
- * housekeeping publish that follows tries to enter, and a setup flag
- * the kernel rejects fails that enter. */
+ * a full SQ is the handled miss. there is no caller to retry. on a
+ * lone wait() this call enters even when make_room is off. while
+ * serve_completions is running the fill follows make_room, and the
+ * service publish submits the leg with the rest of the tail. a free
+ * slot is filled either way. a setup flag the kernel rejects fails
+ * that enter. */
 static int send_all_try_next_leg(UringApiRing *self, UringApiCompletion *completion) {
     struct io_uring_sqe *sqe;
     int failed = 0;
@@ -158,28 +159,30 @@ static int send_all_try_next_leg(UringApiRing *self, UringApiCompletion *complet
         abandoned = 1;
     } else {
         /* a timeout must not take one slot unless the timer slot is
-         * reserved too. flush_if_full ignores make_room. */
+         * reserved too. a service thread uses make_room. a lone wait()
+         * still enters on a full SQ. */
+        int flush_if_full = ring_housekeeping_flush_if_full(self);
         int got;
 
         if (completion->has_link_timeout) {
-            int reserved = reserve_link_timeout_sqes(self, 1, NULL);
+            int reserved = reserve_link_timeout_sqes(self, flush_if_full, NULL);
 
             if (reserved < 0) {
                 got = -1;
             } else if (reserved != 1) {
                 got = 0;
             } else {
-                got = get_sqe_try(self, 1, NULL, &sqe);
+                got = get_sqe_try(self, flush_if_full, NULL, &sqe);
             }
         } else {
-            got = get_sqe_try(self, 1, NULL, &sqe);
+            got = get_sqe_try(self, flush_if_full, NULL, &sqe);
         }
         if (got < 0) {
             failed = 1;
             unparked = 1;
         } else if (got == 0) {
-            /* flush_if_full is set. 0 means the call did not enter.
-             * this path always asks to enter. */
+            /* make_room is off and the SQ had no slot. the leg cannot
+             * wait for a later prepare to retry it. */
             if (!PyErr_Occurred()) {
                 PyErr_SetString(UringApiSubmissionQueueFullError, "no submission queue entries available");
             }

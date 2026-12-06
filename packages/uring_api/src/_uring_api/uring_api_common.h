@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #if !defined(IO_URING_VERSION_MAJOR) || !defined(IO_URING_VERSION_MINOR)
@@ -232,14 +233,15 @@ struct UringApiFdSlot {
     struct UringApiFdSlot *hash_next;
 };
 
-/* callback publish rule. auto_submit must also be on.
- * WHEN_WAITER_HELD: this thread committed a waitable SQE since the
- * snapshot, the unique waiter is held, and once the host has blocked it
- * is inside that park. before the first block the sleep flag is ignored.
- * a handler that prepared only non-waitables does not publish.
- * END_OF_TURN: this thread kept any SQE since the snapshot, including a
- * direct nowait. the unique waiter and the host park are not checked.
- * SQPOLL uses that rule. publishing the tail is not an io_uring_enter. */
+/* solo wait() publish rule. auto_submit must also be on.
+ * service threads do not read this. they publish only when the
+ * unblocked count would hit zero, and an empty publish does not
+ * enter on a plain ring.
+ * WHEN_WAITER_HELD is the stored value for a plain ring. nothing reads
+ * it. the solo flush uses the per-thread publish count directly.
+ * END_OF_TURN: SQPOLL. the solo flush publishes when the count moved,
+ * including a direct nowait. publishing that tail is not an
+ * io_uring_enter from this thread. */
 enum {
     URING_API_CALLBACK_SUBMIT_OFF = 0,
     URING_API_CALLBACK_SUBMIT_WHEN_WAITER_HELD = 1,
@@ -251,30 +253,32 @@ enum {
  * every thread. setup flags such as SINGLE_ISSUER and DEFER_TASKRUN are
  * not read here: a thread that must not enter finds out from
  * io_uring_enter, as OSError. a path that does not enter does not raise.
- * before_reap and the callback publish follow auto_submit. on_sq_full
+ * before_reap follows auto_submit and is the lone wait() flush. on_sq_full
  * follows make_room. the two are independent and both default on.
- * SQPOLL uses the same points. io_uring_submit copies the tail and the
- * kernel thread issues. callback_submit is END_OF_TURN in that mode, so
- * a direct nowait counts and the waiter and host-park gates stay off.
+ * service threads ignore both. they publish when cqe_unblocked would
+ * hit zero, which includes the driving thread until it parks.
+ * SQPOLL uses the same lone-wait points. io_uring_submit copies the tail
+ * and the kernel thread issues. callback_submit is END_OF_TURN in that
+ * mode, so a direct nowait moves the solo publish count.
  * a full SQ with make_room off returns
- * without entering and the caller raises SubmissionQueueFull. wait()
- * publishes before the first reap, and again after a burst when this
- * thread's publish count moved. under SQPOLL the before-reap publish
- * includes a nowait-only queue. liburing copies the
+ * without entering and the caller raises SubmissionQueueFull. a lone
+ * wait() publishes before the first reap, and again after a burst when
+ * this thread's publish count moved. under SQPOLL that before-reap
+ * publish includes a nowait-only queue. liburing copies the
  * tail when its userspace head is behind and skips the enter when that
- * copy published nothing. sq_waitable, the unique waiter, and the
- * driver_blocks latch stay runtime checks for WHEN_WAITER_HELD. both
- * rules compare one per-thread count. a plain ring moves it for a
- * waitable SQE. SQPOLL also moves it for a direct nowait. submit stats
+ * copy published nothing. a plain ring moves the count for a waitable
+ * SQE. SQPOLL also moves it for a direct nowait. submit stats
  * in that mode count sqe_tail minus liburing's userspace head, not SQEs
  * the kernel thread has not issued. housekeeping is a next leg, or a
- * copy off a per-fd FIFO. both always flush when the SQ is full.
- * make_room is not consulted. the send_all completion is the only FIFO
- * drain. a failed copy leaves the head queued and raises. the
- * library does not complete those parked ops. housekeeping
- * does not follow auto_submit. every thread tries to publish it.
- * the publish copies the whole unpublished tail, so an application SQE
- * already queued can ride along. see docs/AUTO_SUBMIT.md. */
+ * copy off a per-fd FIFO. on a lone wait() both flush when the SQ is
+ * full even if make_room is off, and the post-burst publish ignores
+ * auto_submit. that publish copies the whole unpublished tail, so an
+ * application SQE already queued can ride along. while
+ * serve_completions is running they follow make_room, the same as a
+ * caller prepare, and go out on the service publish. the send_all
+ * completion is the only FIFO drain. a failed copy leaves the head
+ * queued and raises. the library does not complete those parked ops.
+ * see docs/AUTO_SUBMIT.md. */
 typedef struct UringApiSubmissionPolicy {
     bool auto_submit;
     /* prepare submits to free a slot. independent of auto_submit. */
@@ -315,6 +319,11 @@ typedef struct UringApiStatCounters {
     _Atomic uint64_t wait_back_cqes;
 } UringApiStatCounters;
 
+/* omitted Ring(publish_threshold=) and an empty URING_API_PUBLISH_THRESHOLD.
+ * stored only. the service loop publishes when cqe_unblocked would hit
+ * zero and does not read this. */
+#define URING_API_DEFAULT_PUBLISH_THRESHOLD 0u
+
 struct UringApiRing {
     PyObject_HEAD struct io_uring ring;
     PyObject *delivery_callback;
@@ -331,6 +340,26 @@ struct UringApiRing {
     pthread_cond_t cqe_cv;
     UringApiCqeFifo cqe_queue;
     int cqe_waiting;
+    /* threads that can still publish later. starts at 1 for the driving
+     * thread. each serve_completions thread adds one on entry and drops
+     * it on the way out. a thread drops it while blocked in cond_wait or
+     * in the kernel reap, and the driving thread drops it for a blocking
+     * wait_idle. the thread that would hit zero publishes first. a host
+     * that only polls never drops its count: workers then never publish,
+     * and a later switch can take that thread out of the count. protected
+     * by cqe_mu. */
+    int cqe_unblocked;
+    /* stored from the constructor. the service loop does not read it:
+     * a thread publishes only when cqe_unblocked would hit zero.
+     * lone wait() does not read it either. */
+    unsigned int publish_threshold;
+    /* stored from the constructor, in nanoseconds. the service loop
+     * does not read it. lone wait() does not read it either. */
+    uint64_t publish_interval_ns;
+    /* CLOCK_MONOTONIC of the last publish that copied SQEs, or of ring
+     * open when nothing has been copied yet. 0 if that clock read failed.
+     * an empty flush does not move it. */
+    uint64_t last_publish_ns;
     /* poll(), and the latch a wait() consumes before it parks. break_wait
      * sets cqe_wake_sticky; the next blocking poll/wait consumes it.
      * cqe_waiter_in_enter is poll() inside io_uring_enter. break_wait posts
@@ -408,11 +437,27 @@ static inline void ring_note_sq_full(UringApiRing *self) { self->stats.sq_full++
 
 static inline void ring_note_next_leg(UringApiRing *self) { self->stats.next_leg++; }
 
+/* 0 when the clock read fails. caller may hold the ring CS: this is a vDSO call. */
+static inline uint64_t ring_monotonic_ns(void) {
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 static inline void ring_note_submit(UringApiRing *self, int submitted) {
     unsigned int kind;
+    uint64_t now;
 
     if (submitted <= 0) {
         return;
+    }
+    /* an empty flush must not restart the publish interval. */
+    now = ring_monotonic_ns();
+    if (now != 0) {
+        self->last_publish_ns = now;
     }
     kind = self->submit_kind;
     assert(kind < URING_API_SUBMIT_KIND_COUNT);

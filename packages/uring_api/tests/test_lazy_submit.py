@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import socket
 import threading
+import time
 
 import pytest
 
@@ -392,10 +393,10 @@ def test_auto_submit_on_flushes_when_sq_full():
     ],
 )
 def test_unique_waiter_flushes_prepared_ops(ring_flags: int | None):
-    """A service thread delivers a prepared recv without a host submit().
+    """A prepared recv is delivered without a host submit().
 
-    ``plain`` enters because this thread holds the waiter. ``sqpoll-default``
-    publishes at end of turn. Both must deliver the recv.
+    The driving thread parks first. That park is the last awake thread,
+    so it publishes the recv. The worker then delivers it.
     """
 
     require_uring()
@@ -419,10 +420,18 @@ def test_unique_waiter_flushes_prepared_ops(ring_flags: int | None):
             buf = bytearray(2)
             pending = ring.prepare_recv(reader.fileno(), buf, 0, object())
             writer.send(b"ok")
+            parked_result: list[bool] = []
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(2.0)))
+            parked.start()
+            deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             thread = threading.Thread(target=ring.serve_completions)
             thread.start()
             thread.join(1.0)
             assert not thread.is_alive()
+            parked.join(1.0)
             assert pending in delivered
             assert bytes(buf) == b"ok"
     finally:

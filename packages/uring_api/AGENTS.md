@@ -237,16 +237,18 @@ pointer), not a second stored `user_data`.
   unique waiter. `sq_full` is the first peek of a fill attempt, not the
   post-flush retry or an `SQPOLL` spin. A continuation that cannot be
   submitted fails that send-all. It is not a counter.
-  `submit_main` is the owning thread: `submit()`, the `wait()` flush, and
-  the `submit()` before `wait_idle`. `wait_idle` itself does not enter.
-  `poll()` does not submit. `submit_worker` is the `serve_completions`
-  harvest flush (not inline `wait()`), and one enter after a
-  `serve_completions` callback on a non-owner thread when that thread
-  prepared a waitable SQE, the unique waiter is already held, and, once the
-  host has blocked, the host is inside that blocking wait. Until the
-  first blocking wait the sleep check stays off. On the owning
-  thread that enter counts as `submit_main`. A send-all continuation
-  filled while handling that completion is part of the same enter.
+  `submit_main` is the owning thread: `submit()`, the `wait()` flush, the
+  `submit()` before `wait_idle`, and a blocking `wait_idle` that publishes
+  because it would leave nobody awake. A zero timeout does not. `poll()`
+  does not submit. `submit_worker` is a non-owner publish: a
+  `serve_completions` thread whose sleep would drop `cqe_unblocked` to
+  zero, a non-owner `wait_idle` in that same case, and a non-owner
+  `break_wait` NOP. The whole tail goes out, including a nowait-only
+  queue and a send-all next leg. `auto_submit`, `publish_threshold`,
+  `publish_interval`, and the per-thread publish count are not consulted.
+  The depth is `sqe_tail - sqe_head`. An empty queue does not enter on a
+  plain ring. On the owning thread that enter counts as `submit_main`. A send-all continuation filled while handling that
+  completion is part of the same enter.
   `submit_sq_full` is a `get_sqe_try` make-room
   flush on any thread, not counted in the other buckets. `sqe` minus the
   submit `*_sqes` sum is unpublished SQ. On a normal ring that is what
@@ -269,65 +271,63 @@ pointer), not a second stored `user_data`.
 - **Lazy submit:** ordinary `prepare_*` and all nowait helpers only fill SQEs
   (including cancel / poll_remove). Flush with `Ring.submit()`, or — when
   `auto_submit` is on (default) — **`wait()` / host `submit()`** (the
-  `submit()` before `wait_idle`; `wait_idle` itself does not enter).
+  `submit()` before `wait_idle`; a blocking `wait_idle` also publishes
+  when that park would leave nobody awake).
   **`poll()` does not submit.** A peek that does not enter does not fail a
-  setup flag. SQ-full `get_sqe_try` with `make_room` on still enters. The **unique CQ waiter**
-  also `io_uring_submit` before harvest when `auto_submit` is on. After a
-  `serve_completions` callback returns, that thread submits once if it
-  prepared a waitable SQE during the handling and the unique waiter is already
-  held (`cqe_waiting`), including while it is inside `io_uring_wait_cqe`.
-  Once the host has blocked in `wait_idle` with a timeout other than
-  zero, or opened a `note_driver_waiting(True)` span, the host must also
-  be inside that span. `driver_blocks` stays set. Before it is set the
-  sleep flag is ignored, so a host that only polls still gets the enter
-  for a waitable SQE. A non-waitable-only batch does not enter even then.
-  That is the non-SQPOLL rule. A forbidden enter is `OSError` (`EEXIST`)
-  on that worker.
-  SQPOLL publishes any SQE the handler kept,
-  including that batch, when the handler returns.
-  One per-thread count, snapshotted at handler entry
-  (`ring_thread_publish_sqes` / `ring_should_we_submit`), is the SQEs this
-  thread prepared that the publish rule cares about. A plain ring moves it
-  for a waitable SQE: a `Completion*` fill (`sqe_set_completion`), a cancel
-  that sets `sq_waitable`, or a close, shutdown, or poll_remove filled from
-  a park. `SQPOLL` also moves it for a direct nowait close, shutdown,
-  poll_remove, or a silenced multishot cancel, because publishing that tail
-  is cheap. Not at `get_sqe_try`, not for a wake NOP, and not for a link-timeout
-  SQE. A plain-ring handler that prepared only a direct nowait does not
-  enter. When the count did move,
-  one enter covers the whole ordered queue, so a non-waitable already in it
-  rides along, including a waitable parked fill after the callback. A callback
-  that did not move the count does not enter. Inline `wait()` snapshots
-  the same count around each burst and submits after the burst when it
-  moved. The flush before the first reap stays: a plain ring uses
+  setup flag. SQ-full `get_sqe_try` with `make_room` on still enters. A
+  `serve_completions` thread publishes the whole unpublished tail only
+  when its sleep would drop `cqe_unblocked` to zero. The count starts
+  at 1 for the driving thread, and each service thread adds one. A
+  thread drops it for a condvar wait or a kernel reap. The driving
+  thread drops it only for a blocking `wait_idle`. A zero timeout does
+  not. A callback still running stays awake, so the tail waits.
+  `publish_threshold` and `publish_interval` are stored and are not
+  read here. Both default to 0. Omitted,
+  `URING_API_PUBLISH_THRESHOLD` and `URING_API_PUBLISH_INTERVAL`
+  override the stored values. `auto_submit` is not consulted.
+  A nowait-only queue is included. An empty publish does not enter on a
+  plain ring. While the driving thread is outside `wait_idle` the count
+  stays at least 1. `driver_blocks` stays a host latch and is not read
+  on this path. A host that only polls never drops its count. A
+  forbidden enter is `OSError` (`EEXIST`) on that worker.
+  The per-thread count (`ring_thread_publish_sqes`) is for a lone
+  `wait()` only. A plain ring moves it for a waitable SQE: a
+  `Completion*` fill (`sqe_set_completion`), a cancel that sets
+  `sq_waitable`, or a close, shutdown, or poll_remove filled from a park.
+  `SQPOLL` also moves it for a direct nowait close, shutdown,
+  poll_remove, or a silenced multishot cancel. Not at `get_sqe_try`, not
+  for a wake NOP, and not for a link-timeout SQE. Inline `wait()`
+  snapshots that count around each burst and submits after the burst when
+  it moved. The flush before the first reap stays: a plain ring uses
   `sq_waitable`, and `SQPOLL` publishes an unpublished tail, including a
   nowait-only queue. A silent repark does not submit again before the
   next reap, and `wait()` does not flush on the way out. `prepare()` stays lazy, so
-  several operations from one callback share that enter. On a free-threaded build the
-  callback overlaps the waiter; on the GIL the same hole opens if the callback
-  drops the GIL before `prepare`. A callback that returns before any waiter is
-  held leaves the SQEs for the next harvest flush or host `submit()`. That
-  flush still skips a queue of only non-waitable SQEs. `make_room=False` raises `SubmissionQueueFull`
+  several operations from one callback share the idle enter. `make_room=False` raises `SubmissionQueueFull`
   instead of flushing from prepare, and does not enter. With `make_room` on
   a full SQ enters; an enter the kernel rejects is `OSError`. A free slot
   is still filled. `make_room` defaults on and does not follow `auto_submit`.
-  Wait/serve do not publish a caller prepare when
-  `auto_submit` is off. A send-all next leg, and a copy off
-  a per-fd FIFO, are still published from every thread.
-  That publish copies the whole unpublished tail, so an
-  application SQE already queued can ride along. See `docs/AUTO_SUBMIT.md`.
-  A send-all next leg flushes even when `make_room` is off. The send-all
+  A lone `wait()` does not publish a caller prepare when
+  `auto_submit` is off. A service thread still publishes that tail at
+  the last-awake publish. A send-all next leg, and
+  a copy off a per-fd FIFO, are ordinary SQEs on that path: they follow
+  `make_room` and go out with the same publish. On a lone `wait()` they
+  are still published even when `auto_submit` is off, and that publish
+  copies the whole unpublished tail, so an application SQE already
+  queued can ride along. See `docs/AUTO_SUBMIT.md`.
+  A send-all next leg on a lone `wait()` flushes even when `make_room`
+  is off. While workers are running it does not. The send-all
   completion copies its FIFO the same way, until the next send-all is
   active or the FIFO is empty. A failed copy leaves the head queued
   and raises. The library does not complete those parked operations
   or wait for `pending_count` to reach 0. See `docs/AUTO_SUBMIT.md`.
   `submit()` publishes SQEs already in the queue and never raises
-  `SubmissionQueueFull`. `wait()` before
-  the first reap, and `serve_completions` before harvest, submit a plain
-  ring only when `sq_waitable` is set. `SQPOLL` publishes there even for a
-  nowait-only queue. After a burst, `wait()` submits when
-  `ring_thread_publish_sqes` moved. A plain ring moves that count for a
-  waitable SQE. `SQPOLL` also moves it for a direct nowait. A cancel sets it
+  `SubmissionQueueFull`. A lone `wait()` before
+  the first reap submits a plain ring only when `sq_waitable` is set.
+  `SQPOLL` publishes there even for a nowait-only queue. After a burst,
+  that `wait()` submits when `ring_thread_publish_sqes` moved. A plain
+  ring moves that count for a waitable SQE. `SQPOLL` also moves it for a
+  direct nowait. Service threads do not read
+  the count: they publish when `cqe_unblocked` would hit zero. A cancel sets it
   unless the cancel is nowait and the target is `recv_multishot` with
   `no_deliver_multi`. A direct close, shutdown, or poll_remove does not. One
   copied out of a park does, so with ``auto_submit`` on the wait that
@@ -344,34 +344,29 @@ pointer), not a second stored `user_data`.
   `SQPOLL` only (`END_OF_TURN` when `auto_submit` is on). Neither flag is
   settable afterwards. Both default on and they are independent. The same
   fields apply on every thread. `on_sq_full` follows `make_room`.
-  `before_reap` and `callback_sqes` follow `auto_submit`. Setup flags that
+  `before_reap` follows `auto_submit` and is the lone `wait()` flush.
+  Service threads do not read it. Setup flags that
   restrict which task may enter are not stored. A forbidden `io_uring_enter`
   is `OSError` (`EEXIST`). With `SQPOLL` any thread may publish, including
   the full-SQ make-room when `make_room` is on.
-  `callback_submit` selects the callback rule.
-  `URING_API_CALLBACK_SUBMIT_WHEN_WAITER_HELD` is the rule above.
-  `IORING_SETUP_SQPOLL` keeps the same publish points: `on_sq_full`,
-  `before_reap`, and the callback publish. `io_uring_submit` copies the
-  tail and the kernel thread issues. `callback_submit` is
-  `URING_API_CALLBACK_SUBMIT_END_OF_TURN`, so a handler also publishes a
-  direct nowait close, shutdown, poll_remove, or a silenced multishot
-  cancel, without the unique-waiter or `driver_blocks` gates. Single-thread
-  `wait()` publishes before the first reap, and again after a burst when
-  `ring_thread_publish_sqes` moved. A silent repark does not submit
-  again before the next reap, and `wait()` does not flush on the way
-  out. Under `SQPOLL` the
-  entry flush still publishes an unpublished tail, including a nowait-only
-  queue, before the thread blocks. liburing copies the tail
-  when its userspace head is behind and skips the enter when that copy
-  published nothing. `submit_*_sqes` and the `submit()` return count that
-  copy (`sqe_tail - sqe_head`), not SQEs the kernel thread has not issued.
-  Housekeeping does not follow `auto_submit`. Every thread tries that
-  publish: a next leg, and a copy off a per-fd FIFO. The whole unpublished
-  tail goes with it. A rejected enter is `OSError`. Call sites read
-  `ring_policy_*`. `submit()` does not. `sq_waitable`,
-  the unique waiter, and `driver_blocks` stay runtime checks for
-  `WHEN_WAITER_HELD`. Both rules compare `ring_thread_publish_sqes`.
-  Under `SQPOLL` that count includes a direct nowait.
+  `callback_submit` is stored for that lone flush.
+  `END_OF_TURN` under `SQPOLL` makes the count include a direct nowait.
+  `WHEN_WAITER_HELD` is the plain-ring value and nothing reads it.
+  Single-thread `wait()` publishes before the first reap, and again after
+  a burst when `ring_thread_publish_sqes` moved. A silent repark does not
+  submit again before the next reap, and `wait()` does not flush on the
+  way out. Under `SQPOLL` the entry flush still publishes an unpublished
+  tail, including a nowait-only queue, before the thread blocks. liburing
+  copies the tail when its userspace head is behind and skips the enter
+  when that copy published nothing. `submit_*_sqes` and the `submit()`
+  return count that copy (`sqe_tail - sqe_head`), not SQEs the kernel
+  thread has not issued. On a lone `wait()`, housekeeping does not follow
+  `auto_submit`. A service thread publishes that same tail when
+  `cqe_unblocked` would hit zero, and a next leg does not
+  publish ahead of it. A
+  rejected enter is `OSError`. Call sites read `ring_policy_*`.
+  `submit()` does not. Under `SQPOLL` the lone-wait count includes a
+  direct nowait.
 - **Cargo then `user_data`:** `construct_*` / `prepare_*` take SQE cargo
   first and `user_data` last. METH_FASTCALL three-arg send/accept is flags,
   not a token. `openat` is `dfd, path, flags, mode, user_data`.
@@ -413,8 +408,9 @@ pointer), not a second stored `user_data`.
   still fills an SQE when one is free. Cancel of a FIFO-queued target parks behind it; cancel
   of an already-prepared (SQ / in-kernel) send on that fd fills now.
   The send-all completion is the only FIFO drain. It copies until the
-  next send-all is active or the FIFO is empty, and a full SQ enters.
-  `make_room` is not consulted. `prepare()`, `submit()`, and `wait()`
+  next send-all is active or the FIFO is empty. On a lone `wait()` a
+  full SQ enters and `make_room` is not consulted. While workers are
+  running the copy follows `make_room`. `prepare()`, `submit()`, and `wait()`
   do not walk the FIFO. A failed copy leaves the head queued: `wait()`
   raises, and that worker stops. The library does not complete those
   parked operations or wait for `pending_count` to reach 0. A two-slot
@@ -436,7 +432,7 @@ pointer), not a second stored `user_data`.
   submitted with SQE fd `-1`. The stored fd stays. `make_room` off raises
   `SubmissionQueueFull` and does not park an idle close. A
   full SQ with `make_room` on enters, and a rejected enter is `OSError`.
-  A send-all next leg flushes even when `make_room` is off. `make_room=False`
+  A send-all next leg on a lone `wait()` flushes even when `make_room` is off. While workers are running it follows `make_room`. `make_room=False`
   still raises `SubmissionQueueFull` from a user prepare, and does not enter.
 - Nowait helpers (`prepare_close_nowait`, `prepare_shutdown_nowait`,
   `prepare_cancel_nowait`, `prepare_poll_remove_nowait`): post a **tagged**
@@ -498,7 +494,9 @@ a stuck queue / dead poller. That stuck error is the same for `need=1` and
 `SubmissionQueueFull` and does not enter; the caller should `submit()` and
 retry. `prepare()` returns the number prepared; a mid-batch
 `SubmissionQueueFull` can leave the prefix prepared. Internal fill (next-leg and the send-all FIFO copy) uses ``get_sqe_try``
-with ``flush_if_full`` on: 1 + SQE, -1 error. A user prepare uses
+with ``flush_if_full`` on during a lone ``wait()``: 1 + SQE, -1 error.
+While ``serve_completions`` is running that fill uses the flag off and
+follows ``make_room``. A user prepare uses
 ``get_sqe_try`` with the flag off: 1 + SQE, 0 this call did not enter
 (no exception), -1 error. Return 0 is ``make_room`` off. That is
 ``sq_prepare_room(need=1)`` then ``io_uring_get_sqe``. A link timeout calls
@@ -507,9 +505,10 @@ helper does not take a slot. 1 means `need` slots are free, with no thread
 check and no enter. 0 means they are not and this call must not enter.
 -1 is a ring that cannot hold `need`, a stuck queue, or a flush ``OSError``,
 including a make-room enter the kernel rejected. Enter is policy
-(``on_sq_full`` / ``make_room``) or always (``submit()``, ``wait()``, a
-send-all next leg, and the FIFO copy that completion starts, even when
-``make_room`` is off). ``flush_if_full`` maps
+(``on_sq_full`` / ``make_room``) or always (``submit()``, ``wait()``, and
+a send-all next leg or FIFO copy on a lone ``wait()``, even when
+``make_room`` is off). A service-thread next leg uses policy.
+``flush_if_full`` maps
 to always; otherwise policy. A user prepare that must not enter returns 0
 and raises ``SubmissionQueueFull``. A parked copy that cannot take a slot leaves the head queued and
 raises. The wake NOP uses
@@ -561,35 +560,30 @@ get_sqe_try/re-validate protocol across prepare).
   harvest-then-package staging buffer. Completion workers share a CQE FIFO
   (mutex + condvar): the unique waiter waits, consumes ready CQEs, and
   either packs them (one worker) or pushes copies so other threads never
-  enter the CQ. The unique waiter ``io_uring_submit``s before harvest when
-  ``auto_submit`` is on. A next-leg uses ``get_sqe_try`` with
-  ``flush_if_full`` on, so a full SQ publishes even when ``make_room`` is
-  off. A failure fails that send-all and propagates: ``wait()`` raises, and
-  that ``serve_completions`` worker stops. ``exception_handler`` stays for
-  a delivery-callback exception, including a user ``prepare`` that raises
-  inside the callback. The send-all completion copies its FIFO and always
-  enters on a full SQ. A rejected enter is ``OSError`` and stops the
-  worker. A link-timeout allocation failure on that copy leaves the
-  head queued and stops the worker the same way. A next-leg timer
-  failure aborts that leg. A
-  filled next-leg only prepares.
-  The publish after the handler submits it with the other SQEs that
-  handler filled, as main or worker. With ``auto_submit`` off that publish
-  still runs for a next leg and for a parked copy. Every thread tries it,
-  and it does not use the waiter gates. The
-  whole unpublished tail goes with it. Inline ``wait()`` does not
-  hold the waiter role, so the callback publish does not run. The wait loop
-  submits when ``ring_thread_publish_sqes`` moved during the burst, and,
-  with ``auto_submit`` off, when this burst filled a housekeeping SQE. It then
-  reparks if nothing user-visible was delivered. After a delivery
-  callback returns, that service thread uses `ring_should_we_submit` and
-  counts as main or worker. The decision is that count: waitable SQEs on
-  a plain ring, and any SQE this thread kept under ``SQPOLL``. When the
-  count moved, the whole queue is flushed. A callback that prepared
-  nothing the count cares about does not enter.
-  `prepare()` stays lazy.
-  TAKE does not submit when the cared count did not move. On a plain ring
-  it also stays queued when no waiter is held.
+  enter the CQ. A copied callback publishes the unpublished tail when it
+  would leave nobody awake. The driving thread stays in
+  ``cqe_unblocked`` until a blocking ``wait_idle``, so a worker does
+  not publish while that thread is outside the park. A callback that
+  is still running stays in the count too. Neither path reads
+  ``auto_submit``. A
+  next-leg on a lone ``wait()`` uses ``get_sqe_try`` with
+  ``flush_if_full`` on, so a full SQ publishes even when ``make_room``
+  is off. While workers are running the leg follows ``make_room`` and
+  does not publish the rest of the tail. A failure fails that send-all and propagates:
+  ``wait()`` raises, and that ``serve_completions`` worker stops.
+  ``exception_handler`` stays for a delivery-callback exception, including
+  a user ``prepare`` that raises inside the callback. The send-all
+  completion copies its FIFO. On a lone ``wait()`` a full SQ enters.
+  While workers are running the copy follows ``make_room``. A rejected
+  enter is ``OSError`` and stops the worker. A link-timeout allocation
+  failure on that copy leaves the head queued and stops the worker the
+  same way. A next-leg timer failure aborts that leg. A filled next-leg
+  only prepares. The last-awake publish submits it with the other SQEs that
+  handling filled, as main or worker, including when ``auto_submit`` is
+  off. Inline ``wait()`` does not hold the waiter role. It submits when
+  ``ring_thread_publish_sqes`` moved during the burst, and, with
+  ``auto_submit`` off, when this burst filled a housekeeping SQE. It then
+  reparks if nothing user-visible was delivered. `prepare()` stays lazy.
   ``SINGLE_ISSUER`` without ``SQPOLL``: a worker may fill a free SQE.
   The following publish is ``OSError`` (``EEXIST``) and that worker stops.
   The filled SQE stays unpublished. A full SQ with ``make_room`` on is the same error

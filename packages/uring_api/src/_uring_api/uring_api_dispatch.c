@@ -20,7 +20,6 @@ static bool delivery_snapshot(UringApiRing *self, UringApiCompletionCallback *c_
                               PyObject **py_callback);
 static void report_nowait_error(UringApiRing *self, int res, unsigned int flags, unsigned int kind, int has_fd, int fd);
 
-static int publish_after_callback(UringApiRing *self, uint64_t prepared_at_entry, uint64_t internal_at);
 static int deliver_staged_one(UringApiRing *self, const UringApiStagedCQE *staged,
                               UringApiCompletionCallback c_callback, void *c_callback_user_data, PyObject *py_callback);
 static int process_staged_cqe(UringApiRing *self, const UringApiStagedCQE *staged,
@@ -30,6 +29,8 @@ static int delivery_invoke_one(UringApiRing *self, PyObject *completion, UringAp
 static int participant_service_loop(UringApiRing *self, int as_wait, int timeout_kind,
                                     struct __kernel_timespec *timeout, UringApiCompletionCallback c_callback,
                                     void *c_callback_user_data, PyObject *py_callback);
+static int service_publish(UringApiRing *self);
+static int deadline_passed(const struct timespec *deadline);
 
 static int break_wait_from_owner_thread(UringApiRing *self) {
     unsigned long long owner = self->owner_thread_id;
@@ -422,7 +423,7 @@ PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS) {
         timeout_ptr = &timeout_sec;
     }
 
-    signaled = UringApiIdlePark_wait(&self->idle, timeout_ptr);
+    signaled = UringApiRing_host_park(self, timeout_ptr);
     if (signaled < 0) {
         return NULL;
     }
@@ -706,11 +707,6 @@ static int apply_ready_cqe(UringApiRing *self, const UringApiStagedCQE *staged, 
                            PyObject **exc_value, PyObject **exc_tb) {
     int saw = 0;
     PyObject *result = NULL;
-    /* snapshot before package. the next-leg fill and the FIFO copy
-     * run inside package_ready_completion. the publish below
-     * compares against these counts so it sees those SQEs. */
-    uint64_t prepared_at_entry = ring_thread_publish_sqes();
-    uint64_t internal_at = ring_thread_housekeeping_sqes();
 
     if (package_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index, &result) <
         0) {
@@ -728,17 +724,9 @@ static int apply_ready_cqe(UringApiRing *self, const UringApiStagedCQE *staged, 
         }
         Py_DECREF(result);
     }
-    /* the send_all completion already copied its FIFO. on a service
-     * thread, publish is the one enter. host wait() is not
-     * DELIVERING, so publish does not enter. the burst flush after
-     * the loop is that enter. */
-    if (publish_after_callback(self, prepared_at_entry, internal_at) < 0) {
-        if (*callback_failed) {
-            PyErr_WriteUnraisable((PyObject *)self);
-            return 0;
-        }
-        return -1;
-    }
+    /* solo wait() flushes after the burst, from the publish count.
+     * a service thread with one participant inlines here and publishes
+     * before the next sleep. neither path enters from this function. */
     return saw;
 }
 
@@ -831,8 +819,9 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
         }
 
         /* this burst's handling: callbacks, a send-all leg, a parked fill.
-         * the count is the same signal a service thread uses. internal_at
-         * is the caller's blind spot: a next leg, or a parked copy. */
+         * solo wait submits when the publish count moves. a service thread
+         * does not read it. internal_at is housekeeping this burst filled:
+         * a next leg, or a parked copy. */
         prepared_at = ring_thread_publish_sqes();
         internal_at = ring_thread_housekeeping_sqes();
 
@@ -1451,7 +1440,42 @@ enum {
     CQE_CLAIM_WAIT = 2,
     CQE_CLAIM_STOP = 3,
     CQE_CLAIM_LEAVE = 4,
+    CQE_CLAIM_FAIL = 5,
 };
+
+/* Mutex is held. Drop this thread out of cqe_unblocked and, when that
+ * hits zero, publish before the cond_wait. 0: caller waits, count stays
+ * down. 1: caller loops, count restored. -1: publish failed, mutex
+ * released, count restored. The GIL is not held on entry. */
+static int claim_prepare_sleep(UringApiRing *self, int as_wait, const struct timespec *deadline) {
+    int publish;
+    PyGILState_STATE gstate;
+    int rc;
+
+    assert(self->cqe_unblocked > 0);
+    self->cqe_unblocked--;
+    publish = self->cqe_unblocked == 0;
+    if (!publish) {
+        return 0;
+    }
+    pthread_mutex_unlock(&self->cqe_mu);
+    gstate = PyGILState_Ensure();
+    rc = service_publish(self);
+    PyGILState_Release(gstate);
+    pthread_mutex_lock(&self->cqe_mu);
+    if (rc < 0) {
+        self->cqe_unblocked++;
+        pthread_mutex_unlock(&self->cqe_mu);
+        return -1;
+    }
+    /* a push or a stop during the publish has to be seen before we wait. */
+    if (self->cqe_queue.count > 0 || !self->cqe_waiting || self->delivery_stop_requested ||
+        (as_wait && (self->wait_leave || (deadline != NULL && deadline_passed(deadline))))) {
+        self->cqe_unblocked++;
+        return 1;
+    }
+    return 0;
+}
 
 static int deliver_staged_one(UringApiRing *self, const UringApiStagedCQE *staged,
                               UringApiCompletionCallback c_callback, void *c_callback_user_data,
@@ -1473,71 +1497,13 @@ static int deliver_staged_one(UringApiRing *self, const UringApiStagedCQE *stage
     return 0;
 }
 
-/* One publish when ring_should_we_submit is true. prepared_at_entry is
- * the policy count from before the callback, a next leg filled on this
- * thread, and a parked fill after it. WHEN_WAITER_HELD needs a waitable
- * SQE and the unique waiter. END_OF_TURN needs any SQE this thread kept,
- * including a direct nowait. A non-waitable already in that queue rides
- * the same publish. Host wait() is WAITING, not DELIVERING, and keeps
- * its own flush.
- * Caller does not hold the ring CS. An error already set is kept; a
- * submit error beside it is unraisable. */
-static int publish_after_callback(UringApiRing *self, uint64_t prepared_at_entry, uint64_t internal_at) {
-    PyObject *exc_type = NULL;
-    PyObject *exc_value = NULL;
-    PyObject *exc_tb = NULL;
-    int had;
-    int ret = 0;
-
-    had = PyErr_Occurred() != NULL;
-    if (had) {
-        PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
-    }
-    Py_BEGIN_CRITICAL_SECTION(self);
-    if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
-        /* auto_submit on keeps the waiter rule, including a refusal.
-         * off: only housekeeping publishes, and the whole tail goes
-         * with it. */
-        if (ring_should_we_submit(self, prepared_at_entry)) {
-            ret = ring_publish_if_waiter_active(self, prepared_at_entry);
-        } else if (!ring_policy_callback_sqes(self)) {
-            ret = ring_flush_internal_since(self, internal_at);
-        }
-    }
-    Py_END_CRITICAL_SECTION();
-    if (had) {
-        if (ret < 0) {
-            PyErr_WriteUnraisable((PyObject *)self);
-        }
-        PyErr_Restore(exc_type, exc_value, exc_tb);
-        return -1;
-    }
-    return ret;
-}
-
-/* One copied CQE: package, callback, then publish. The send_all
- * completion copies its FIFO inside package. */
+/* One copied CQE: package, then the callback. The send_all completion
+ * copies its FIFO inside package. Publishing waits until a later sleep
+ * would leave nobody awake. */
 static int process_staged_cqe(UringApiRing *self, const UringApiStagedCQE *staged,
                               UringApiCompletionCallback c_callback, void *c_callback_user_data,
                               PyObject *py_callback) {
-    /* before deliver: package may fill a next leg and copy the FIFO.
-     * the callback runs after that. all of those are this thread. */
-    uint64_t prepared_at_entry = ring_thread_publish_sqes();
-    uint64_t internal_at = ring_thread_housekeeping_sqes();
-    int failed = 0;
-
-    if (deliver_staged_one(self, staged, c_callback, c_callback_user_data, py_callback) < 0) {
-        failed = 1;
-    }
-    /* one enter for this handler. the snapshot is from before the
-     * callback and the parked fill, so both show up on the thread
-     * count. publish keeps a fill or callback error and still enters.
-     * auto_submit off still publishes housekeeping this fill or the
-     * callback noted, and an application SQE already on that tail. */
-    if (publish_after_callback(self, prepared_at_entry, internal_at) < 0) {
-        failed = 1;
-    }
-    return failed ? -1 : 0;
+    return deliver_staged_one(self, staged, c_callback, c_callback_user_data, py_callback);
 }
 
 static int deadline_passed(const struct timespec *deadline) {
@@ -1609,12 +1575,23 @@ static int cqe_queue_claim(UringApiRing *self, UringApiStagedCQE *item, int as_w
             result = CQE_CLAIM_LEAVE;
             break;
         }
+        {
+            int prepared = claim_prepare_sleep(self, as_wait, deadline);
+
+            if (prepared < 0) {
+                return CQE_CLAIM_FAIL;
+            }
+            if (prepared > 0) {
+                continue;
+            }
+        }
         if (as_wait && deadline != NULL) {
             struct timespec rt;
             int rc;
 
             monotonic_deadline_to_realtime(deadline, &rt);
             rc = pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &rt);
+            self->cqe_unblocked++;
             if (rc == ETIMEDOUT) {
                 result = CQE_CLAIM_LEAVE;
                 break;
@@ -1622,6 +1599,7 @@ static int cqe_queue_claim(UringApiRing *self, UringApiStagedCQE *item, int as_w
             continue;
         }
         pthread_cond_wait(&self->cqe_cv, &self->cqe_mu);
+        self->cqe_unblocked++;
     }
     pthread_mutex_unlock(&self->cqe_mu);
     return result;
@@ -1793,11 +1771,156 @@ static int waiter_consume_burst(UringApiRing *self, struct io_uring_cqe *first, 
     return 0;
 }
 
+/* Owning thread counts as main. Any other service thread is a worker. */
+static unsigned char service_submit_kind(UringApiRing *self) {
+    if (break_wait_from_owner_thread(self)) {
+        return URING_API_SUBMIT_MAIN;
+    }
+    return URING_API_SUBMIT_WORKER;
+}
+
+/* One publish of the unpublished tail. Does not read auto_submit, the
+ * per-thread publish count, publish_threshold, or publish_interval.
+ * A plain ring with an empty SQ does not enter. Caller does not hold
+ * cqe_mu. make_room is a separate enter at prepare time. */
+static int service_publish(UringApiRing *self) {
+    unsigned char saved_kind;
+    int ret = 0;
+
+    Py_BEGIN_CRITICAL_SECTION(self);
+    saved_kind = ring_submit_kind_push(self, service_submit_kind(self));
+    if (ring_check_open(self) < 0) {
+        ret = -1;
+    } else if (ring_flush_pending(self, NULL) < 0) {
+        ret = -1;
+    }
+    ring_submit_kind_pop(self, saved_kind);
+    Py_END_CRITICAL_SECTION();
+    return ret;
+}
+
+/* Blocking wait_idle. The driving thread drops out of cqe_unblocked for
+ * the park and publishes first when that would leave nobody awake.
+ * A zero timeout is a poll and does not. Returns the idle-park result.
+ * Caller holds the GIL and does not hold cqe_mu. */
+int UringApiRing_host_park(UringApiRing *self, const double *timeout_ptr) {
+    int blocking = timeout_ptr == NULL || *timeout_ptr > 0.0;
+    int signaled;
+
+    if (blocking) {
+        int publish;
+
+        pthread_mutex_lock(&self->cqe_mu);
+        assert(self->cqe_unblocked > 0);
+        self->cqe_unblocked--;
+        publish = self->cqe_unblocked == 0;
+        pthread_mutex_unlock(&self->cqe_mu);
+        if (publish && service_publish(self) < 0) {
+            pthread_mutex_lock(&self->cqe_mu);
+            self->cqe_unblocked++;
+            pthread_mutex_unlock(&self->cqe_mu);
+            return -1;
+        }
+    }
+    signaled = UringApiIdlePark_wait(&self->idle, timeout_ptr);
+    if (blocking) {
+        pthread_mutex_lock(&self->cqe_mu);
+        self->cqe_unblocked++;
+        pthread_mutex_unlock(&self->cqe_mu);
+    }
+    return signaled;
+}
+
+/* Drop this thread out of cqe_unblocked. When that hits zero, publish
+ * before the caller blocks. -1 restores the count and sets an exception.
+ * Caller holds the GIL and does not hold cqe_mu. */
+static int begin_service_sleep(UringApiRing *self) {
+    int publish;
+
+    pthread_mutex_lock(&self->cqe_mu);
+    assert(self->cqe_unblocked > 0);
+    self->cqe_unblocked--;
+    publish = self->cqe_unblocked == 0;
+    pthread_mutex_unlock(&self->cqe_mu);
+    if (!publish) {
+        return 0;
+    }
+    if (service_publish(self) < 0) {
+        pthread_mutex_lock(&self->cqe_mu);
+        self->cqe_unblocked++;
+        pthread_mutex_unlock(&self->cqe_mu);
+        return -1;
+    }
+    return 0;
+}
+
+static void end_service_sleep(UringApiRing *self) {
+    pthread_mutex_lock(&self->cqe_mu);
+    self->cqe_unblocked++;
+    pthread_mutex_unlock(&self->cqe_mu);
+}
+
+/* Publish, keeping an exception that is already set. A flush error beside
+ * that exception is unraisable. *publish_failed is set when the flush
+ * itself failed, so the caller does not enter again on the way out.
+ * Returns -1 when an exception is set on return. */
+static int service_publish_keeping_error(UringApiRing *self, int *publish_failed) {
+    PyObject *exc_type = NULL;
+    PyObject *exc_value = NULL;
+    PyObject *exc_tb = NULL;
+    int had;
+    int ret;
+
+    had = PyErr_Occurred() != NULL;
+    if (had) {
+        PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
+    }
+    ret = service_publish(self);
+    if (ret < 0) {
+        *publish_failed = 1;
+    }
+    if (had) {
+        if (ret < 0) {
+            /* the same enter failure twice is the error already stored.
+             * a different failure beside it is unraisable. */
+            if (PyErr_ExceptionMatches(exc_type)) {
+                PyErr_Clear();
+            } else {
+                PyErr_WriteUnraisable((PyObject *)self);
+            }
+        }
+        PyErr_Restore(exc_type, exc_value, exc_tb);
+        return -1;
+    }
+    return ret;
+}
+
+/* Drop a serve_completions thread out of cqe_unblocked. Publish when
+ * that leaves nobody awake. A joined wait() is the driving thread and
+ * does not call this. */
+static int service_depart(UringApiRing *self) {
+    int publish;
+    int publish_failed = 0;
+
+    pthread_mutex_lock(&self->cqe_mu);
+    assert(self->cqe_unblocked > 0);
+    self->cqe_unblocked--;
+    publish = self->cqe_unblocked == 0;
+    pthread_mutex_unlock(&self->cqe_mu);
+    if (!publish) {
+        return 0;
+    }
+    return service_publish_keeping_error(self, &publish_failed);
+}
+
 /* Shared reap loop for serve_completions() and for wait() once a service
  * worker is already in it. Solo wait() does not enter: it has no service
  * waiter role. as_wait is that extra participant. It leaves on its deadline
  * or on the sticky leave flag. With more than one participant the unique
- * reaper pushes a copy. Returns 0, or -1 with an exception set. */
+ * reaper pushes a copy. A thread publishes only when its cond_wait or its
+ * kernel reap would drop cqe_unblocked to zero, so a callback still running
+ * or a driving thread outside wait_idle keeps the tail queued.
+ * Returns 0, or -1 with an exception set. */
 static int participant_service_loop(UringApiRing *self, int as_wait, int timeout_kind,
                                     struct __kernel_timespec *timeout, UringApiCompletionCallback c_callback,
                                     void *c_callback_user_data, PyObject *py_callback) {
@@ -1825,20 +1948,15 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
         claim = cqe_queue_claim(self, &item, as_wait, deadline, peek);
         Py_END_ALLOW_THREADS;
 
+        if (claim == CQE_CLAIM_FAIL) {
+            failed = 1;
+            break;
+        }
         if (claim == CQE_CLAIM_STOP || claim == CQE_CLAIM_LEAVE) {
             break;
         }
         if (claim == CQE_CLAIM_TAKE) {
-            uint64_t prepared_at = ring_thread_publish_sqes();
-            uint64_t internal_at = ring_thread_housekeeping_sqes();
-
             if (process_staged_cqe(self, &item, c_callback, c_callback_user_data, py_callback) < 0) {
-                failed = 1;
-                break;
-            }
-            /* service publish runs inside process when the state is still
-             * DELIVERING. a wait() left as the last participant flushes here. */
-            if (as_wait && driver_flush_if_prepared(self, prepared_at, internal_at) < 0) {
                 failed = 1;
                 break;
             }
@@ -1853,10 +1971,11 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
             int reap_kind = URING_API_WAIT_BLOCKING;
             struct __kernel_timespec reap_ts;
             struct __kernel_timespec *reap_ptr = NULL;
-            unsigned char flush_kind = URING_API_SUBMIT_WORKER;
-            uint64_t prepared_at;
-            uint64_t internal_at;
+            int slept = 0;
 
+            /* stop and leave before the sleep, so those breaks do not
+             * drop cqe_unblocked. a peek does not block. publish only
+             * when this kernel wait would leave nobody awake. */
             if (!as_wait && delivery_should_stop(self)) {
                 break;
             }
@@ -1871,23 +1990,13 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
                     reap_kind = URING_API_WAIT_TIMEOUT;
                     reap_ptr = &reap_ts;
                 }
-                if (break_wait_from_owner_thread(self)) {
-                    flush_kind = URING_API_SUBMIT_MAIN;
-                }
-            }
-            /* unique waiter flushes before harvest when this thread's
-             * before_reap policy flag is set. TAKE never submits. */
-            if (ring_policy_before_reap(self)) {
-                if (wait_flush_pending_sqes(self, flush_kind) < 0) {
-                    failed = 1;
-                    break;
-                }
             }
             if (as_wait) {
                 int leave_now = 0;
 
-                /* arm the enter flag in the same critical section as the
-                 * leave check, after the flush. a peek does not enter. */
+                /* arm the enter flag before the sleep. a break_wait during
+                 * the publish still sees it and submits the wake NOP.
+                 * a peek does not enter. */
                 pthread_mutex_lock(&self->cqe_mu);
                 if (self->wait_leave || (deadline != NULL && deadline_passed(deadline))) {
                     leave_now = 1;
@@ -1900,9 +2009,24 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
                     break;
                 }
             }
+            if (reap_kind != URING_API_WAIT_PEEK) {
+                if (begin_service_sleep(self) < 0) {
+                    failed = 1;
+                    if (as_wait) {
+                        pthread_mutex_lock(&self->cqe_mu);
+                        self->wait_in_enter = 0;
+                        pthread_mutex_unlock(&self->cqe_mu);
+                    }
+                    break;
+                }
+                slept = 1;
+            }
             Py_BEGIN_ALLOW_THREADS;
             reap_ret = reap_one_cqe(self, reap_kind, reap_ptr, &cqe);
             Py_END_ALLOW_THREADS;
+            if (slept) {
+                end_service_sleep(self);
+            }
             if (as_wait && reap_kind != URING_API_WAIT_PEEK) {
                 pthread_mutex_lock(&self->cqe_mu);
                 self->wait_in_enter = 0;
@@ -1923,14 +2047,8 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
                 }
                 continue;
             }
-            prepared_at = ring_thread_publish_sqes();
-            internal_at = ring_thread_housekeeping_sqes();
             if (waiter_consume_burst(self, cqe, c_callback, c_callback_user_data, py_callback, &join_take, as_wait) <
                 0) {
-                failed = 1;
-                break;
-            }
-            if (as_wait && driver_flush_if_prepared(self, prepared_at, internal_at) < 0) {
                 failed = 1;
                 break;
             }
@@ -1998,10 +2116,22 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
         return NULL;
     }
 
+    /* this worker can still publish. the driving thread's slot is the
+     * initial 1 and is not added again. a joined wait() does not enter
+     * here. */
+    pthread_mutex_lock(&self->cqe_mu);
+    self->cqe_unblocked++;
+    pthread_mutex_unlock(&self->cqe_mu);
+
     (void)delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
 
     if (participant_service_loop(self, 0, URING_API_WAIT_BLOCKING, NULL, c_callback, c_callback_user_data,
                                  py_callback) < 0) {
+        wait_failed = true;
+    }
+    /* leaving drops the slot. publish when that leaves nobody awake,
+     * including when the loop already set an exception. */
+    if (service_depart(self) < 0) {
         wait_failed = true;
     }
 

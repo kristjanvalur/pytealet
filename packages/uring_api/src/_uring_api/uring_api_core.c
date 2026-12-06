@@ -367,10 +367,9 @@ void ring_submission_policy_apply(UringApiRing *self, int auto_submit, int make_
      * sees one wait either way. SINGLE_ISSUER and DEFER_TASKRUN are
      * not consulted. a forbidden io_uring_enter is OSError. */
     int room = make_room != 0;
-    /* same publish points with or without SQPOLL. under SQPOLL,
-     * io_uring_submit copies the tail and the kernel thread issues.
-     * END_OF_TURN also counts a direct nowait and skips the waiter
-     * and host-park gates. */
+    /* lone wait() uses the publish count. under SQPOLL, END_OF_TURN
+     * also counts a direct nowait. service threads do not read
+     * callback_submit: they publish when cqe_unblocked would hit zero. */
     int end_of_turn = enabled && sqpoll;
 
     policy->auto_submit = enabled;
@@ -388,11 +387,9 @@ int ring_policy_on_sq_full(UringApiRing *self) { return self->submission_policy.
 
 int ring_policy_before_reap(UringApiRing *self) { return self->submission_policy.auto_submit; }
 
-int ring_policy_callback_sqes(UringApiRing *self) { return self->submission_policy.auto_submit; }
-
 /* SQEs liburing will copy on the next submit. sqe_head is the last tail it
  * published. caller holds the ring CS. this does not read ktail or khead. */
-static unsigned ring_sq_to_publish(UringApiRing *self) {
+unsigned ring_sq_to_publish(UringApiRing *self) {
     unsigned count = self->ring.sq.sqe_tail - self->ring.sq.sqe_head;
 
     assert(count <= self->ring.sq.ring_entries);
@@ -490,71 +487,14 @@ void receive_wait_end(UringApiRing *self) {
     Py_END_CRITICAL_SECTION();
 }
 
-int cqe_unique_waiter_active(UringApiRing *self) {
-    int waiting;
-
-    pthread_mutex_lock(&self->cqe_mu);
-    waiting = self->cqe_waiting;
-    pthread_mutex_unlock(&self->cqe_mu);
-    return waiting;
-}
-
-int ring_should_we_submit(UringApiRing *self, uint64_t prepared_at_entry) {
-    if (!ring_policy_callback_sqes(self)) {
-        return 0;
-    }
-    if (self->submission_policy.callback_submit == URING_API_CALLBACK_SUBMIT_OFF) {
-        return 0;
-    }
-    /* nothing new this thread cares about. a plain ring's count moves
-     * for a waitable SQE. SQPOLL's count also moves for a direct nowait.
-     * leave another thread's SQEs for its own turn, the harvest flush,
-     * or submit(). */
-    if (ring_thread_publish_sqes() == prepared_at_entry) {
-        return 0;
-    }
-    if (self->submission_policy.callback_submit == URING_API_CALLBACK_SUBMIT_END_OF_TURN) {
-        return 1;
-    }
-    if (self->submission_policy.callback_submit != URING_API_CALLBACK_SUBMIT_WHEN_WAITER_HELD) {
-        return 0;
-    }
-    /* after the host has blocked once, it submits on the way into the
-     * next wait. while it is outside that park, leave the queue for that
-     * submit. until the first blocking wait, an external poller may never
-     * park, so the sleep flag stays out of the decision. */
-    if (UringApiIdlePark_has_blocked(&self->idle) && !UringApiIdlePark_is_waiting(&self->idle)) {
-        return 0;
-    }
-    /* cqe_waiting is set before the waiter's own flush, and it stays set
-     * across io_uring_wait_cqe. a handler that returns while it is set
-     * has already missed that flush. */
-    if (!cqe_unique_waiter_active(self)) {
+int ring_housekeeping_flush_if_full(UringApiRing *self) {
+    /* DELIVERING is serve_completions, including a wait() that joined it.
+     * the next leg is then just another SQE. WAITING is a lone wait(),
+     * which still enters on a full SQ. */
+    if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
         return 0;
     }
     return 1;
-}
-
-int ring_publish_if_waiter_active(UringApiRing *self, uint64_t prepared_at_entry) {
-    unsigned char saved_kind;
-    unsigned char kind;
-    int flush_ret;
-
-    /* the decision is the cared count. when it is true the whole
-     * ordered queue is entered, so a non-waitable already queued rides
-     * along. an empty queue is a no-op. */
-    if (!ring_should_we_submit(self, prepared_at_entry)) {
-        return 0;
-    }
-    if (self->owner_thread_id != 0 && self->owner_thread_id == (unsigned long long)PyThread_get_thread_ident()) {
-        kind = URING_API_SUBMIT_MAIN;
-    } else {
-        kind = URING_API_SUBMIT_WORKER;
-    }
-    saved_kind = ring_submit_kind_push(self, kind);
-    flush_ret = ring_flush_pending(self, NULL);
-    ring_submit_kind_pop(self, saved_kind);
-    return flush_ret;
 }
 
 int ring_flush_internal_since(UringApiRing *self, uint64_t internal_at) {
@@ -565,8 +505,9 @@ int ring_flush_internal_since(UringApiRing *self, uint64_t internal_at) {
     if (ring_thread_housekeeping_sqes() == internal_at) {
         return 0;
     }
-    /* auto_submit does not cover these. every thread tries to publish.
-     * a setup flag the kernel rejects comes back as OSError. */
+    /* lone wait() only. a service thread does not call this.
+     * auto_submit does not cover these. a setup flag the kernel
+     * rejects comes back as OSError. */
     if (self->owner_thread_id != 0 && self->owner_thread_id == (unsigned long long)PyThread_get_thread_ident()) {
         kind = URING_API_SUBMIT_MAIN;
     } else {

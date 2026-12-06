@@ -12,6 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ``Ring.wait()`` always returns ``None``. Completions are delivered through
   the callback, including a lone ``wait()`` with no service workers. A
   ``wait()`` with no callback raises ``RuntimeError``.
+- A completion worker publishes the unpublished tail only when its
+  sleep would leave nobody awake. The driving thread stays in that
+  count until a blocking ``wait_idle``. A zero timeout does not count,
+  and a callback that is still running does not either. Another thread
+  publishes later. A full submission queue still publishes through
+  ``make_room``. Workers do not read ``auto_submit``. One enter submits
+  the whole tail, including a nowait-only queue and a send-all next
+  leg, and an empty queue does not enter on a plain ring. A lone
+  ``wait()`` still consults ``auto_submit`` and publishes after its own
+  burst. While workers are running a next leg follows ``make_room``.
 
 ### Added
 

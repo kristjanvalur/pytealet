@@ -816,13 +816,13 @@ def test_callback_nowait_close_rides_a_waitable_prepare_when_available(ring_flag
         right.close()
 
 
-def test_callback_nowait_close_stays_queued_while_the_other_worker_waits_when_available():
-    """Without SQPOLL, a callback that prepared only a non-waitable SQE does not enter.
+def test_callback_nowait_close_publishes_when_the_last_worker_sleeps():
+    """A plain ring publishes a nowait-only close when the last worker goes idle.
 
-    ``prepare_close_nowait`` does not move the waitable thread count, so the
-    worker leaves it queued even while the other worker holds the reaper and
-    the host is parked in ``wait_idle``. ``submit()`` publishes it.
-    ``flags=0`` keeps this ring off the SQPOLL default.
+    The callback blocks until the other worker holds the reaper and the host
+    is parked in ``wait_idle``. The close does not move the waitable count.
+    The last-awake publish submits it anyway, and that enter does not open the
+    host park. ``flags=0`` keeps this ring off the SQPOLL default.
     """
 
     require_uring()
@@ -871,24 +871,21 @@ def test_callback_nowait_close_stays_queued_while_the_other_worker_waits_when_av
         queued = before["submit_main_sqes"] + before["submit_worker_sqes"]
         release_callback.set()
         assert prepared.wait(1.0)
-        # publish runs after the callback returns. a submit would land well
-        # inside this window.
-        time.sleep(0.2)
-        stats = ring.stats()
-        assert stats["submit_main_sqes"] + stats["submit_worker_sqes"] == queued
-        os.fstat(spare_fd)
-        assert ring.submit() == 1
         deadline = time.monotonic() + 1.0
         closed = False
         while time.monotonic() < deadline:
+            stats = ring.stats()
+            published = stats["submit_main_sqes"] + stats["submit_worker_sqes"]
             try:
                 os.fstat(spare_fd)
             except OSError as exc:
                 assert exc.errno == errno.EBADF
+                assert published == queued + 1
                 closed = True
                 break
             time.sleep(0.01)
         assert closed
+        assert parked.is_alive() is True
         break_wait_from_other_thread(ring)
         parked.join(2.0)
         assert parked_result == [True]
@@ -908,12 +905,205 @@ def test_callback_nowait_close_stays_queued_while_the_other_worker_waits_when_av
         right.close()
 
 
-def test_sqpoll_callback_publishes_nowait_close():
-    """SQPOLL publishes a nowait close when the handler returns.
+def _published(stats: dict[str, int]) -> int:
+    return stats["submit_main_sqes"] + stats["submit_worker_sqes"]
 
-    The same close stays queued on a ring without SQPOLL. The worker's
-    end-of-turn publish is enough here: the fd closes without another
-    ``submit()``.
+
+def test_publish_threshold_does_not_submit_while_the_host_is_awake():
+    """Workers leave the tail queued while the driving thread is outside wait_idle.
+
+    A copied callback fills the closes. ``publish_threshold`` is not read
+    on that path, so the tail stays put until this thread's ``submit()``.
+    """
+
+    require_uring()
+
+    closes = 5
+    for threshold in (3, 0):
+        left, right = socket.socketpair()
+        spare_fds: list[int] = []
+        threads: list[threading.Thread] = []
+        ring: uring_api.Ring | None = None
+        release_callback = threading.Event()
+        try:
+            left.setblocking(False)
+            right.setblocking(False)
+            entered = threading.Event()
+
+            def callback(completion: uring_api.Completion) -> None:
+                if completion.user_data == 0:
+                    entered.set()
+                    assert release_callback.wait(2.0)
+                    return
+                if not isinstance(completion.user_data, int):
+                    return
+                index = completion.user_data - 1
+                if index < 0 or index >= closes:
+                    return
+                assert ring is not None
+                assert ring.prepare_close_nowait(spare_fds[index]) is None
+
+            ring = uring_api.Ring(entries=32, flags=0, publish_threshold=threshold)
+            assert ring.publish_threshold == threshold
+            ring.callback = callback
+            threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            wait_until_running(ring)
+            ring.prepare_recv(left.fileno(), bytearray(1), 0, 0)
+            assert ring.submit() == 1
+            assert right.send(b"x") == 1
+            assert entered.wait(1.0)
+            for _ in range(closes):
+                spare = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                spare_fds.append(spare.detach())
+                ring.prepare_recv(left.fileno(), bytearray(1), 0, len(spare_fds))
+            assert ring.submit() == closes
+            queued = _published(ring.stats())
+            sqe_at = ring.stats()["sqe"]
+            assert right.send(b"x" * closes) == closes
+            deadline = time.monotonic() + 1.0
+            filled = False
+            while time.monotonic() < deadline:
+                stats = ring.stats()
+                if stats["sqe"] - sqe_at >= closes:
+                    assert _published(stats) - queued == 0
+                    filled = True
+                    break
+                time.sleep(0.005)
+            assert filled
+            assert ring.submit() == closes
+            deadline = time.monotonic() + 1.0
+            closed = 0
+            while time.monotonic() < deadline:
+                closed = 0
+                for fd in spare_fds:
+                    try:
+                        os.fstat(fd)
+                    except OSError as exc:
+                        assert exc.errno == errno.EBADF
+                        closed += 1
+                if closed == closes:
+                    break
+                time.sleep(0.01)
+            assert closed == closes
+            assert _published(ring.stats()) - queued == closes
+        finally:
+            release_callback.set()
+            if ring is not None:
+                ring.stop_serving()
+            for thread in threads:
+                thread.join(2.0)
+            if ring is not None:
+                ring.close()
+            for fd in spare_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            left.close()
+            right.close()
+
+
+def test_publish_interval_does_not_submit_while_the_host_is_awake():
+    """Workers leave a short tail queued while the driving thread is awake.
+
+    ``publish_interval`` is not read on that path. A wait longer than a
+    short interval still does not publish. This thread's ``submit()`` does.
+    """
+
+    require_uring()
+
+    for interval in (0.05, 0.0, 30.0):
+        left, right = socket.socketpair()
+        spare = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        spare_fd = spare.detach()
+        threads: list[threading.Thread] = []
+        ring: uring_api.Ring | None = None
+        release_callback = threading.Event()
+        try:
+            left.setblocking(False)
+            right.setblocking(False)
+            entered = threading.Event()
+
+            def callback(completion: uring_api.Completion) -> None:
+                if completion.user_data == 0:
+                    entered.set()
+                    assert release_callback.wait(2.0)
+                    return
+                if completion.user_data != 1:
+                    return
+                assert ring is not None
+                assert ring.prepare_close_nowait(spare_fd) is None
+
+            ring = uring_api.Ring(
+                entries=32,
+                flags=0,
+                publish_threshold=0,
+                publish_interval=interval,
+            )
+            assert ring.publish_threshold == 0
+            assert ring.publish_interval == pytest.approx(interval)
+            ring.callback = callback
+            threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            wait_until_running(ring)
+            ring.prepare_recv(left.fileno(), bytearray(1), 0, 0)
+            assert ring.submit() == 1
+            assert right.send(b"x") == 1
+            assert entered.wait(1.0)
+            ring.prepare_recv(left.fileno(), bytearray(1), 0, 1)
+            assert ring.submit() == 1
+            queued = _published(ring.stats())
+            sqe_at = ring.stats()["sqe"]
+            assert right.send(b"y") == 1
+            deadline = time.monotonic() + 1.0
+            filled = False
+            while time.monotonic() < deadline:
+                stats = ring.stats()
+                if stats["sqe"] - sqe_at >= 1:
+                    filled = True
+                    break
+                time.sleep(0.005)
+            assert filled
+            time.sleep(0.06)
+            assert _published(ring.stats()) - queued == 0
+            assert ring.submit() == 1
+            deadline = time.monotonic() + 1.0
+            closed = False
+            while time.monotonic() < deadline:
+                try:
+                    os.fstat(spare_fd)
+                except OSError as exc:
+                    assert exc.errno == errno.EBADF
+                    closed = True
+                    break
+                time.sleep(0.01)
+            assert closed
+            assert _published(ring.stats()) - queued == 1
+        finally:
+            release_callback.set()
+            if ring is not None:
+                ring.stop_serving()
+            for thread in threads:
+                thread.join(2.0)
+            if ring is not None:
+                ring.close()
+            try:
+                os.close(spare_fd)
+            except OSError:
+                pass
+            left.close()
+            right.close()
+
+
+def test_sqpoll_callback_publishes_nowait_close():
+    """A service thread publishes a nowait close once the host is parked.
+
+    The fd closes without another ``submit()``. The worker enters only
+    when that park has dropped the driving thread out of the awake count.
+    Under SQPOLL the copied SQE is counted on the worker.
     """
 
     require_setup_flags(uring_api.IORING_SETUP_SQPOLL)
@@ -924,14 +1114,17 @@ def test_sqpoll_callback_publishes_nowait_close():
     threads: list[threading.Thread] = []
     ring: uring_api.Ring | None = None
     release_callback = threading.Event()
+    parked: threading.Thread | None = None
     try:
         left.setblocking(False)
         right.setblocking(False)
+        callback_entered = threading.Event()
         prepared = threading.Event()
 
         def callback(completion: uring_api.Completion) -> None:
             if completion.user_data != 1:
                 return
+            callback_entered.set()
             assert release_callback.wait(2.0)
             assert ring is not None
             assert ring.prepare_close_nowait(spare_fd) is None
@@ -946,196 +1139,38 @@ def test_sqpoll_callback_publishes_nowait_close():
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
         assert ring.submit() == 1
         assert right.send(b"ping") == 4
-        before = ring.stats()
-        queued = before["submit_main_sqes"] + before["submit_worker_sqes"]
-        release_callback.set()
-        assert prepared.wait(1.0)
-        time.sleep(0.2)
-        stats = ring.stats()
-        assert stats["submit_main_sqes"] + stats["submit_worker_sqes"] == queued + 1
-        deadline = time.monotonic() + 1.0
-        closed = False
-        while time.monotonic() < deadline:
-            try:
-                os.fstat(spare_fd)
-            except OSError as exc:
-                assert exc.errno == errno.EBADF
-                closed = True
-                break
-            time.sleep(0.01)
-        assert closed
-    finally:
-        release_callback.set()
-        if ring is not None:
-            ring.stop_serving()
-        for thread in threads:
-            thread.join(2.0)
-        if ring is not None:
-            ring.close()
-        try:
-            os.close(spare_fd)
-        except OSError:
-            pass
-        left.close()
-        right.close()
-
-
-def test_callback_nowait_close_stays_queued_before_the_host_has_blocked_when_available():
-    """Without SQPOLL, a poll-only host does not enter for a non-waitable-only batch.
-
-    Qt ``turn()`` only calls ``wait(0)``. ``driver_blocks`` stays false, and
-    ``wait(0)`` flushes only a waitable queue. The close stays queued until
-    ``submit()``. ``flags=0`` keeps this ring off the SQPOLL default.
-    """
-
-    require_uring()
-
-    left, right = socket.socketpair()
-    spare = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    spare_fd = spare.detach()
-    threads: list[threading.Thread] = []
-    ring: uring_api.Ring | None = None
-    release_callback = threading.Event()
-    try:
-        left.setblocking(False)
-        right.setblocking(False)
-        callback_entered = threading.Event()
-        prepared = threading.Event()
-
-        def callback(completion: uring_api.Completion) -> None:
-            if completion.user_data != 1:
-                return
-            callback_entered.set()
-            assert release_callback.wait(2.0)
-            assert ring is not None
-            assert ring.prepare_close_nowait(spare_fd) is None
-            prepared.set()
-
-        ring = uring_api.Ring(flags=0)
-        assert ring.driver_blocks is False
-        ring.callback = callback
-        threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        wait_until_running(ring)
-        ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
-        ring.submit()
-        assert right.send(b"ping") == 4
         assert callback_entered.wait(1.0)
-        # let the other worker take the unique-waiter role and enter
-        time.sleep(0.05)
-        assert ring.driver_blocks is False
-        assert ring.driver_waiting is False
+        parked_result: list[bool] = []
+        parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(2.0)))
+        parked.start()
+        _wait_driver(ring)
         before = ring.stats()
         queued = before["submit_main_sqes"] + before["submit_worker_sqes"]
         release_callback.set()
         assert prepared.wait(1.0)
-        time.sleep(0.2)
-        stats = ring.stats()
-        assert stats["submit_main_sqes"] + stats["submit_worker_sqes"] == queued
-        assert ring.driver_blocks is False
-        os.fstat(spare_fd)
-        assert ring.submit() == 1
         deadline = time.monotonic() + 1.0
         closed = False
         while time.monotonic() < deadline:
+            stats = ring.stats()
+            published = stats["submit_main_sqes"] + stats["submit_worker_sqes"]
             try:
                 os.fstat(spare_fd)
             except OSError as exc:
                 assert exc.errno == errno.EBADF
+                assert published == queued + 1
                 closed = True
                 break
             time.sleep(0.01)
         assert closed
+        assert parked.is_alive() is True
+        break_wait_from_other_thread(ring)
+        parked.join(2.0)
+        assert parked_result == [True]
     finally:
         release_callback.set()
-        if ring is not None:
-            ring.stop_serving()
-        for thread in threads:
-            thread.join(2.0)
-        if ring is not None:
-            ring.close()
-        try:
-            os.close(spare_fd)
-        except OSError:
-            pass
-        left.close()
-        right.close()
-
-
-def test_callback_nowait_close_waits_for_the_awake_host_after_it_has_blocked_when_available():
-    """Without SQPOLL, an awake host owns the next submit after it has blocked once.
-
-    The callback fills a nowait close while the other worker is the reaper
-    and the host is not inside its park. The close stays queued, and the
-    fd stays open, until the host calls ``submit()``. ``flags=0`` keeps this
-    ring off the SQPOLL default.
-    """
-
-    require_uring()
-
-    left, right = socket.socketpair()
-    spare = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    spare_fd = spare.detach()
-    threads: list[threading.Thread] = []
-    ring: uring_api.Ring | None = None
-    release_callback = threading.Event()
-    try:
-        left.setblocking(False)
-        right.setblocking(False)
-        callback_entered = threading.Event()
-        prepared = threading.Event()
-
-        def callback(completion: uring_api.Completion) -> None:
-            if completion.user_data != 1:
-                return
-            callback_entered.set()
-            assert release_callback.wait(2.0)
-            assert ring is not None
-            assert ring.prepare_close_nowait(spare_fd) is None
-            prepared.set()
-
-        ring = uring_api.Ring(flags=0)
-        ring.note_driver_waiting(True)
-        ring.note_driver_waiting(False)
-        assert ring.driver_blocks is True
-        assert ring.driver_waiting is False
-        ring.callback = callback
-        threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        wait_until_running(ring)
-        ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
-        ring.submit()
-        assert right.send(b"ping") == 4
-        assert callback_entered.wait(1.0)
-        # let the other worker take the unique-waiter role and enter
-        time.sleep(0.05)
-        assert ring.driver_waiting is False
-        before = ring.stats()
-        queued = before["submit_main_sqes"] + before["submit_worker_sqes"]
-        release_callback.set()
-        assert prepared.wait(1.0)
-        # publish runs after the callback returns. a submit would land well
-        # inside this window; the latch must keep the close queued.
-        time.sleep(0.2)
-        stats = ring.stats()
-        assert stats["submit_main_sqes"] + stats["submit_worker_sqes"] == queued
-        os.fstat(spare_fd)
-        assert ring.submit() == 1
-        deadline = time.monotonic() + 1.0
-        closed = False
-        while time.monotonic() < deadline:
-            try:
-                os.fstat(spare_fd)
-            except OSError as exc:
-                assert exc.errno == errno.EBADF
-                closed = True
-                break
-            time.sleep(0.01)
-        assert closed
-    finally:
-        release_callback.set()
+        if ring is not None and parked is not None and parked.is_alive():
+            break_wait_from_other_thread(ring)
+            parked.join(2.0)
         if ring is not None:
             ring.stop_serving()
         for thread in threads:
@@ -1736,8 +1771,12 @@ def test_single_issuer_full_queue_prepare_stops_the_worker_when_available():
                 pass
 
 
-def test_single_issuer_worker_runs_callback_when_the_host_is_awake():
-    """The delivery callback runs. The publish enter fails and leaves wait_idle closed."""
+def test_single_issuer_worker_leaves_the_tail_while_the_host_is_awake():
+    """The callback runs. The worker does not enter while the host is awake.
+
+    ``SINGLE_ISSUER`` would reject that enter. The SQE stays queued for the
+    host, and a zero-timeout ``wait_idle`` does not publish it either.
+    """
 
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
@@ -1773,13 +1812,15 @@ def test_single_issuer_worker_runs_callback_when_the_host_is_awake():
         assert ring.submit() >= 1
         assert right.send(b"ping") == 4
         assert prepared.wait(1.0)
-        worker.join(2.0)
-        assert worker.is_alive() is False
-        assert len(errors) == 1
-        assert isinstance(errors[0], OSError)
-        assert errors[0].errno == errno.EEXIST
+        time.sleep(0.05)
+        assert worker.is_alive() is True
+        assert errors == []
         assert ring.wait_idle(0) is False
         assert _unpublished(ring) >= 1
+        ring.stop_serving()
+        worker.join(2.0)
+        assert worker.is_alive() is False
+        assert errors == []
     finally:
         if ring is not None and worker is not None and worker.is_alive():
             ring.stop_serving()
@@ -1790,7 +1831,13 @@ def test_single_issuer_worker_runs_callback_when_the_host_is_awake():
         right.close()
 
 
-def test_single_issuer_auto_submit_off_does_not_wake_a_parked_host():
+def test_single_issuer_auto_submit_off_worker_publish_is_eexist():
+    """Service threads publish when they go idle, even with auto_submit off.
+
+    ``SINGLE_ISSUER`` rejects that enter. The worker stops, the SQE stays
+    unpublished, and ``wait_idle`` stays closed.
+    """
+
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
     left, right = socket.socketpair()
@@ -1801,6 +1848,7 @@ def test_single_issuer_auto_submit_off_does_not_wake_a_parked_host():
         left.setblocking(False)
         right.setblocking(False)
         prepared = threading.Event()
+        errors: list[BaseException] = []
 
         def callback(completion: uring_api.Completion) -> None:
             if completion.user_data != 1:
@@ -1809,9 +1857,16 @@ def test_single_issuer_auto_submit_off_does_not_wake_a_parked_host():
             ring.prepare_recv(left.fileno(), bytearray(4), 0, 2)
             prepared.set()
 
+        def run_worker() -> None:
+            assert ring is not None
+            try:
+                ring.serve_completions()
+            except BaseException as exc:
+                errors.append(exc)
+
         ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, auto_submit=False)
         ring.callback = callback
-        worker = threading.Thread(target=ring.serve_completions)
+        worker = threading.Thread(target=run_worker)
         worker.start()
         wait_until_running(ring)
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
@@ -1823,9 +1878,13 @@ def test_single_issuer_auto_submit_off_does_not_wake_a_parked_host():
         _wait_driver(ring)
         assert right.send(b"ping") == 4
         assert prepared.wait(1.0)
-        time.sleep(0.05)
-        assert parked.is_alive() is True
+        worker.join(2.0)
+        assert worker.is_alive() is False
+        assert len(errors) == 1
+        assert isinstance(errors[0], OSError)
+        assert errors[0].errno == errno.EEXIST
         assert _unpublished(ring) >= 1
+        assert parked.is_alive() is True
         break_wait_from_other_thread(ring)
         parked.join(1.0)
         assert parked.is_alive() is False
