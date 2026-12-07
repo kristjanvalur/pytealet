@@ -18,12 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is the only participant, so those sleeps publish. A zero timeout
   does not count, and a callback that is still running does not
   either. Another thread publishes later. A full submission queue
-  still publishes through ``make_room``.
+  always enters to take a slot.
   One enter submits the whole tail, including a
   nowait-only queue and a send-all next leg, and an empty queue does
   not enter on a plain ring. A lone ``wait()`` publishes before it
-  sleeps and again after its own burst. While workers
-  are running a next leg follows ``make_room``. A ``wait_idle`` with
+  sleeps and again after its own burst. A next leg enters the same
+  way when the queue is full. A ``wait_idle`` with
   no service thread holds the wait slot, so a full-SQ next leg still
   enters, the same as that lone ``wait()``.
 - ``wait_idle()`` competes with ``serve_completions()`` for the harvest
@@ -39,12 +39,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- ``make_room`` and ``SubmissionQueueFull`` are gone. A full submission
+  queue always enters: a caller ``prepare()``, a send-all next leg, and
+  a copy off a conflict FIFO. A ring that cannot hold the operation
+  raises ``RuntimeError`` before that enter. A rejected enter is
+  ``OSError``. A stuck poller is ``RuntimeError``. The C slot
+  ``ring_make_room`` is gone. Removing it shifts later capsule
+  pointers. The ABI stays 1.
 - ``auto_submit`` is gone. A lone ``wait()`` always publishes before it
   sleeps: a plain ring when the queue holds a waitable SQE, and
   ``SQPOLL`` for any unpublished tail, then again after a burst when
-  this thread's publish count moved. ``make_room`` stays and still
-  defaults on. The C slot ``ring_auto_submit`` is gone. The capsule ABI
-  stays 1.
+  this thread's publish count moved. The C slot ``ring_auto_submit``
+  is gone. The capsule ABI stays 1.
 - ``wait_idle()`` returns ``None``. ``break_wait`` and the timeout are the
   same return. A signal handler that raises still propagates. The C
   slot ``ring_wait_idle`` no longer writes a signalled flag. The capsule

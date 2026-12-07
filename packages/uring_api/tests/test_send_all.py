@@ -317,9 +317,9 @@ def test_send_all_cancel_in_flight():
 def test_cancel_abandons_parked_continuation_before_flush():
     """A full queue does not park the next leg. Cancel still abandons it.
 
-    make_room is off, so a user prepare cannot enter. The continuation
-    flushes anyway. A cancel that finds no slot raises SubmissionQueueFull.
-    submit() makes room, and abandon stops a later leg.
+    The fillers are waitable recvs, so wait() may publish them before the
+    reap. prepare_cancel posts, flushing first when the queue is still full.
+    A second cancel is ValueError once the target is gone.
     """
     require_uring()
 
@@ -329,7 +329,7 @@ def test_cancel_abandons_parked_continuation_before_flush():
         idle_r.setblocking(False)
         idle_w.setblocking(False)
         payload = b"x" * (256 * 1024)
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
@@ -341,7 +341,7 @@ def test_cancel_abandons_parked_continuation_before_flush():
                 pytest.skip("send_all finished before a continuation could park")
             try:
                 ring.prepare_cancel(pending)
-            except uring_api.SubmissionQueueFull:
+            except ValueError:
                 pass
             assert ring.submit() >= 1
             try:
@@ -621,8 +621,8 @@ def test_failed_nowait_send_all_makes_a_later_close_abortive():
             pass
 
 
-def test_idle_abortive_close_raises_when_the_sq_is_full():
-    """make_room off does not park an idle close. The mark stays until a later fill."""
+def test_idle_abortive_close_fills_when_the_sq_is_full():
+    """A full SQ enters for an idle close. The close SQE keeps SO_LINGER."""
     require_uring()
 
     fd = _unconnected_tcp_fd()
@@ -630,7 +630,7 @@ def test_idle_abortive_close_raises_when_the_sq_is_full():
     held = os.dup(fd)
     try:
         holder_r.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             send_all = ring.construct_send_all(fd, b"hi")
             send_all.skip_all = True
             assert ring.prepare(send_all) == 1
@@ -643,13 +643,10 @@ def test_idle_abortive_close_raises_when_the_sq_is_full():
             assert so_linger(fd) == (1, 0)
             for _ in range(ring.sq_entries):
                 assert ring.prepare_recv(holder_r.fileno(), bytearray(1)).prepared is True
-            with pytest.raises(uring_api.SubmissionQueueFull):
-                ring.prepare_close(fd)
-            assert so_linger(fd) == (1, 0)
-            assert ring.submit() >= 1
             close = ring.prepare_close(fd)
             assert close.prepared is True
-            assert so_linger(held) == (1, 0)
+            assert so_linger(fd) == (1, 0)
+            assert ring.stats()["submit_sq_full_events"] >= 1
             assert ring.submit() >= 1
             assert _wait_handle(ring, close).res == 0
     finally:
@@ -662,11 +659,10 @@ def test_idle_abortive_close_raises_when_the_sq_is_full():
                 pass
 
 
-def test_sq_full_close_retry_clears_the_slot_mark():
-    """A full SQ leaves a normal close's own flag alone.
+def test_sq_full_close_clears_the_slot_mark():
+    """A full SQ enters and the close SQE clears the slot mark.
 
-    The slot mark stays. That same completion's later SQE clears it, so a
-    send on the number afterwards is not EBADF.
+    A later send on the restored number is EPIPE, not EBADF.
     """
     require_uring()
 
@@ -675,7 +671,7 @@ def test_sq_full_close_retry_clears_the_slot_mark():
     held = os.dup(fd)
     try:
         holder_r.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             send_all = ring.construct_send_all(fd, b"hi")
             send_all.skip_all = True
             assert ring.prepare(send_all) == 1
@@ -689,14 +685,10 @@ def test_sq_full_close_retry_clears_the_slot_mark():
             for _ in range(ring.sq_entries):
                 assert ring.prepare_recv(holder_r.fileno(), bytearray(1)).prepared is True
             close = ring.construct_close(fd)
-            with pytest.raises(uring_api.SubmissionQueueFull):
-                ring.prepare(close)
-            assert close.prepared is False
-            assert so_linger(held) == (1, 0)
-            assert ring.submit() >= 1
             assert ring.prepare(close) == 1
             assert close.prepared is True
             assert so_linger(held) == (1, 0)
+            assert ring.stats()["submit_sq_full_events"] >= 1
             assert ring.submit() >= 1
             assert _wait_handle(ring, close).res == 0
             os.dup2(held, fd)
@@ -1521,7 +1513,7 @@ def test_cancel_of_queued_send_all_after_active():
 
 
 def test_send_all_next_leg_flushes_when_sq_full():
-    """A continuation submits to take a slot even when make_room is off.
+    """A continuation submits to take a slot when the queue is full.
 
     The fillers are direct nowait closes. A lone wait() does not publish
     those before it reaps, so the queue is still full when the next leg
@@ -1533,7 +1525,7 @@ def test_send_all_next_leg_flushes_when_sq_full():
     closes: list[int] = []
     try:
         payload = b"x" * (256 * 1024)
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             published = ring.stats()["submit_main_sqes"]
             assert ring.submit() >= 1
@@ -1572,19 +1564,20 @@ def test_send_all_next_leg_flushes_when_sq_full():
 
 
 def test_sq_full_does_not_spill_onto_conflict_fifo():
+    """An idle fd is not parked. A full SQ enters and fills the send."""
     require_uring()
 
     reader, writer = socket.socketpair()
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             ring.prepare_recv(reader.fileno(), bytearray(1))
             ring.prepare_recv(reader.fileno(), bytearray(1))
             extra = ring.construct_send(writer.fileno(), b"x")
-            with pytest.raises(uring_api.SubmissionQueueFull):
-                ring.prepare(extra)
-            assert extra.prepared is False
+            assert ring.prepare(extra) == 1
+            assert extra.prepared is True
+            assert ring.stats()["submit_sq_full_events"] == 1
     finally:
         reader.close()
         writer.close()
@@ -1597,7 +1590,7 @@ def test_busy_fd_send_parks_when_sq_full():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), b"hello")
             ring.prepare_recv(reader.fileno(), bytearray(5))
             extra = ring.construct_send(writer.fileno(), b"x")
@@ -1619,7 +1612,7 @@ def test_conflict_parks_when_leftover_drain_hits_sq_full():
         idle_r.setblocking(False)
         idle_w.setblocking(False)
         payload = b"x" * (256 * 1024)
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
@@ -1652,7 +1645,7 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full():
         writer.setblocking(False)
         idle_r.setblocking(False)
         idle_w.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), b"hello")
             assert ring.submit() >= 1
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
@@ -1673,8 +1666,8 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full():
         idle_w.close()
 
 
-def test_send_all_completion_copies_fifo_with_make_room_off():
-    """make_room off does not stop the completion from copying a parked close."""
+def test_send_all_completion_copies_a_parked_close():
+    """The send-all completion copies a parked close after the queue was full."""
     require_uring()
 
     reader, writer = socket.socketpair()
@@ -1684,7 +1677,7 @@ def test_send_all_completion_copies_fifo_with_make_room_off():
         writer.setblocking(False)
         idle_r.setblocking(False)
         idle_w.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             close = _send_all_copies_fifo_when_the_queue_is_full(ring, writer, idle_r)
             extra = ring.construct_recv(reader.fileno(), bytearray(1))
             assert ring.prepare(extra) == 1
@@ -1700,8 +1693,8 @@ def test_send_all_completion_copies_fifo_with_make_room_off():
         idle_w.close()
 
 
-def test_single_issuer_completion_copies_fifo_with_make_room_off():
-    """The issuer's send-all completion enters to copy the FIFO. make_room stays off."""
+def test_single_issuer_completion_copies_fifo():
+    """The issuer's send-all completion copies the FIFO. The other thread does not enter."""
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
     reader, writer = socket.socketpair()
@@ -1711,7 +1704,7 @@ def test_single_issuer_completion_copies_fifo_with_make_room_off():
         writer.setblocking(False)
         idle_r.setblocking(False)
         idle_w.setblocking(False)
-        with uring_api.Ring(entries=2, flags=uring_api.IORING_SETUP_SINGLE_ISSUER, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
             close = _send_all_copies_fifo_when_the_queue_is_full(ring, writer, idle_r)
             errors: list[BaseException] = []
 
@@ -1753,7 +1746,7 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
         def on_batch(completion: uring_api.Completion) -> None:
             delivered.append(completion)
 
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             ring.callback = on_batch
             pending = ring.prepare_send_all(writer.fileno(), b"hello")
             assert ring.submit() >= 1
@@ -2186,8 +2179,8 @@ def test_single_issuer_worker_next_leg_enter_fails():
 def test_worker_next_leg_flushes_when_sq_full():
     """The filler recvs go out when the last awake thread sleeps.
 
-    make_room is off. The host parks, so that sleep publishes the full SQ
-    and the next leg then fits. The same publish point submits the leg.
+    The host parks, so that sleep publishes the full SQ and the next leg
+    then fits. The same publish point submits the leg.
     """
     require_uring()
 
@@ -2202,7 +2195,7 @@ def test_worker_next_leg_flushes_when_sq_full():
         def on_complete(completion: uring_api.Completion) -> None:
             delivered.append(completion)
 
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             ring.callback = on_complete
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1

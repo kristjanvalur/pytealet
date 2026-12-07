@@ -31,7 +31,6 @@ int UringApiCapi_RingServeCompletions(PyObject *ring);
 int UringApiCapi_RingStopServing(PyObject *ring);
 int UringApiCapi_RingResetServing(PyObject *ring);
 int UringApiCapi_RingSubmit(PyObject *ring, int *submitted);
-int UringApiCapi_RingMakeRoom(PyObject *ring, int *value);
 int UringApiCapi_RingAbortQueue(PyObject *ring, PyObject *completion, int *cancelled);
 int UringApiCapi_RingStats(PyObject *ring, UringApiRingStats *out);
 int UringApiCapi_CompletionCheck(PyObject *completion);

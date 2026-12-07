@@ -188,7 +188,7 @@ def test_skip_all_timeout_outlives_the_completion():
     reader, writer = socket.socketpair()
     try:
         fd = os.dup(writer.fileno())
-        with uring_api.Ring(make_room=False) as ring:
+        with uring_api.Ring() as ring:
             completion = ring.construct_close(fd)
             completion.skip_all = True
             completion.timeout = 1.0
@@ -222,20 +222,17 @@ def test_recv_link_timeout_reserves_two_sq_slots():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=8, make_room=False) as ring:
+        with uring_api.Ring(entries=8) as ring:
             assert ring.sq_entries >= 2
             filled = ring.sq_entries - 1
             for _ in range(filled):
                 ring.prepare_recv(reader.fileno(), bytearray(1))
             assert ring.stats()["sqe"] == filled
             assert ring.pending_count() == filled
-            with pytest.raises(uring_api.SubmissionQueueFull, match="no submission queue entries available"):
-                ring.prepare_recv(reader.fileno(), bytearray(1), timeout=1.0)
-            assert ring.stats()["sqe"] == filled
-            assert ring.pending_count() == filled
-            ring.prepare_recv(reader.fileno(), bytearray(1))
-            assert ring.stats()["sqe"] == filled + 1
-            assert ring.pending_count() == filled + 1
+            ring.prepare_recv(reader.fileno(), bytearray(1), timeout=1.0)
+            assert ring.stats()["sqe"] == filled + 2
+            assert ring.stats()["submit_sq_full_sqes"] == filled
+            assert ring.pending_count() == filled + 2
     finally:
         reader.close()
         writer.close()
@@ -252,7 +249,7 @@ def test_link_timeout_rejects_a_ring_smaller_than_the_pair():
     reader, writer = socket.socketpair()
     try:
         reader.setblocking(False)
-        with uring_api.Ring(entries=1, make_room=False) as ring:
+        with uring_api.Ring(entries=1) as ring:
             assert ring.sq_entries == 1
             plain = ring.prepare_recv(reader.fileno(), bytearray(1))
             assert plain.prepared is True
@@ -266,19 +263,13 @@ def test_link_timeout_rejects_a_ring_smaller_than_the_pair():
             assert "poller" not in str(exc_info.value)
             assert ring.pending_count() == 0
             assert ring.stats()["sqe"] == 0
-        with uring_api.Ring(entries=1, make_room=False) as ring:
-            with pytest.raises(RuntimeError, match="sq_entries is 1") as exc_info:
-                ring.prepare_recv(reader.fileno(), bytearray(1), timeout=1.0)
-            assert type(exc_info.value) is RuntimeError
-            assert ring.stats()["sqe"] == 0
-            assert ring.pending_count() == 0
     finally:
         reader.close()
         writer.close()
 
 
 def test_send_all_timeout_flushes_when_pair_does_not_fit():
-    """A timed continuation submits to free two slots. make_room stays off.
+    """A timed continuation submits to free two slots.
 
     The fillers are direct nowait closes. A lone wait() does not publish
     those before it reaps, so the queue is still full when the pair is filled.
@@ -293,7 +284,7 @@ def test_send_all_timeout_flushes_when_pair_does_not_fit():
         writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024)
         reader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
         payload = b"x" * (256 * 1024)
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.construct_send_all(writer.fileno(), payload)
             pending.timeout = 30.0
             assert ring.prepare(pending) == 1

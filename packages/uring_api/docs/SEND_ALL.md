@@ -27,17 +27,15 @@ lazy batching.**
 ### Where a prepared Completion sits
 
 `prepare()` fills a kernel SQE immediately when it can. `submit()` calls
-`io_uring_submit`. That kernel queue is the lazy batch. A full queue follows
-`make_room`, which is on by default. When
-it is on, `prepare()` flushes and then takes a slot. An enter the kernel
-rejects is `OSError`. When it is off, `prepare()` raises
-`SubmissionQueueFull` and does not enter.
+`io_uring_submit`. That kernel queue is the lazy batch. A full queue
+enters, then `prepare()` takes a slot. An enter the kernel rejects is
+`OSError`.
 
 The submission queue cannot host send-all serialisation by itself: anything
 in it is published on the next enter, including a close sitting behind a
 send-all that still has remaining legs. The one userspace queue in front of
 it is the per-fd conflict FIFO. Any thread may fill a free slot. A full SQ
-with `make_room` on enters.
+enters.
 
 | Place | What | Role |
 | --- | --- | --- |
@@ -52,8 +50,8 @@ prepare()
       │
       ├─ no conflict        get_sqe_try + prep_*  → kernel SQ
       │                     if send-all: fd becomes busy
-      │                     make_room: flush SQ if full
-      │                     a rejected enter is OSError; make_room off: SubmissionQueueFull
+      │                     a full SQ enters
+      │                     a rejected enter is OSError
       └─ conflicts          append that fd’s conflict FIFO
                             (except cancel-of-active send-all → SQ)
 
@@ -76,8 +74,7 @@ serialisation, not SQ backpressure.
 ### Worked example — send-all, close, recv, second send-all
 
 Same fd=5 except the recv, which is full-duplex and does not conflict.
-`prepare()` fills SQEs as it goes. `make_room` decides whether a full SQ
-flushes or raises.
+`prepare()` fills SQEs as it goes. A full SQ enters.
 
 **1. `prepare(send_all A)` (1 MiB)**
 
@@ -104,9 +101,8 @@ Kernel sees the send-all first leg and the recv. **Close is not published.**
 **4. Partial CQE for A** (64 KiB of 1 MiB)
 
 Same Completion A, offset advanced. Next-leg SQE into the kernel SQ when a
-slot is free. On a lone `wait()` a full queue flushes even when
-`make_room` is off. While workers are running the leg follows
-`make_room` and waits for the service publish. If that enter
+slot is free. A full queue enters. While workers are running the
+leg waits for the service publish. If that enter
 fails, the send-all fails. C stays on
 conflict.
 Recv may complete independently.
@@ -200,7 +196,7 @@ No, not for the existing lazy path, and not enough of a win for the new
 conflict FIFO.
 
 The kernel SQ **already is** the cyclic array of pending SQEs. `prepare()`
-fills one in place (and `make_room` flushes if it is full); `submit()`
+fills one in place (and a full SQ enters); `submit()`
 publishes. Do not add a second userspace SQE array or a ring-wide Completion
 list in front of it.
 
@@ -243,10 +239,9 @@ On a partial send CQE (`res > 0`, bytes remain):
 1. Advance the retained view offset on `active`.
 2. Under the ring lock, if abandon is set, arm nothing. The caller completes
    `-ECANCELED`.
-3. Otherwise take a slot. On a lone `wait()` `flush_if_full` is on, so a
-   full queue publishes the unpublished tail and then takes the slot even
-   when `make_room` is off. While workers are running the fill follows
-   `make_room`. A free slot is filled from any thread, with no enter.
+3. Otherwise take a slot. A full queue publishes the unpublished tail
+   and then takes the slot. A free slot is filled from any thread, with
+   no enter.
    A full-queue enter counts as `submit_sq_full`. An enter the kernel
    rejects fails the send-all.
    Prep the next `IORING_OP_SEND` (same Completion pointer, `POLL_FIRST`
@@ -266,9 +261,8 @@ On a partial send CQE (`res > 0`, bytes remain):
    finished as `-EIO`. `wait()` raises. A `serve_completions` worker stops.
 
 The conflict FIFO is separate. The send-all completion copies it until
-the next send-all is active or the FIFO is empty. On a lone `wait()` a
-full queue enters and `make_room` is not read. While workers are running
-the copy follows `make_room`. If that enter cannot take a slot, the head
+the next send-all is active or the FIFO is empty. A full queue enters.
+If that enter cannot take a slot, the head
 stays queued and the exception propagates. Operations copied earlier in
 the same walk are already SQEs. Nothing else drains the FIFO, and the
 library does not complete the ones left behind. See
@@ -311,9 +305,8 @@ reverse `Completion* → fd` map would only duplicate the sidecar fd.
   critical section while it reads that bit and, when the bit is clear, arms
   the next leg. A cancel from another thread therefore either sees that new
   leg or the completion does not create one. There is no parked next leg.
-  A full queue raises `SubmissionQueueFull` from `prepare_cancel` when
-  `make_room` is off. That path does not enter. With `make_room` on the
-  cancel enters, and an enter the kernel rejects is `OSError`. If that send's CQE
+  A full queue enters from `prepare_cancel`. An enter the kernel rejects
+  is `OSError`. If that send's CQE
   arrives first and bytes remain, abandon finishes the drain with
   `-ECANCELED` and does not arm another leg. If the leg empties the buffer,
   the drain succeeds. A
@@ -329,8 +322,8 @@ reverse `Completion* → fd` map would only duplicate the sidecar fd.
   the kernel SQ today.
 
 **While the fd is send-all-busy, `prepare(cancel)` of the *active* send-all
-still fills an SQE when one is free.** A full queue follows the same
-`make_room` rule as any other prepare. Cancel of a
+still fills an SQE when one is free.** A full queue enters, the same
+as any other prepare. Cancel of a
 *queued* target parks behind it. Cancel of an already-prepared send on that
 fd fills now (`ASYNC_CANCEL` is not delayed until the drain terminals).
 Other prepares for that fd go to conflict.
@@ -423,12 +416,9 @@ Prepare, the fd table, and both queues run under the ring critical section.
 harvest-then-package buffer. A send-all partial is re-armed before that CQE
 is delivered, so Python sees one completion for the drain.
 
-A next leg calls `get_sqe_try`. On a lone `wait()` `flush_if_full` is on:
-return 1 fills the SQE, and return 0 should not happen. While workers are
-running the flag is off and the fill follows `make_room`, so return 0 is
-a full queue with `make_room` off and the leg fails. A failure fails the
-send-all and propagates the Python exception. The FIFO copy uses the same
-rule. A failure leaves the head queued and stops the worker. A worker
+A next leg calls `get_sqe_try`. A full queue enters: return 1 fills the
+SQE, and return -1 fails the send-all. The FIFO copy uses the same call.
+A failure leaves the head queued and stops the worker. A worker
 submits the continuation with the rest of the tail when its sleep would
 leave nobody awake. `wait_idle` drops that count on each sleep. With
 no service thread it is the only participant, so the sleep publishes.
@@ -471,10 +461,9 @@ and is not this op.
    stops a racing success CQE from re-arming.
 2. **Queued cancel behind queued send-all** — FIFO submits the send-all, then
    send-all-cancel of the now-active drain; no unlink.
-3. **SQ full, `make_room=False`** — a user `prepare` raises
-   `SubmissionQueueFull` and does not enter. A send-all next leg, and
-   the FIFO copy that the send-all completion starts, still enter to
-   take a slot. That completion copies until the next send-all is
+3. **SQ full** — a user `prepare` enters and takes a slot. A send-all
+   next leg, and the FIFO copy that the send-all completion starts, do
+   the same. That completion copies until the next send-all is
    active or the FIFO is empty. If making room fails, the head stays
    queued, `wait()` raises, and the worker stops. The library does not
    complete that head or wait for `pending_count` to reach 0. A filled
@@ -488,8 +477,7 @@ and is not this op.
 6. **Fd reuse after ring close** of the previous occupant.
 7. **`prepare()` of a mixed batch** — each item is SQ or conflict in order
    (`prepare([send_all, close])` fills send-all then parks close). A full
-   SQ still raises or flushes as today; it does not spill onto the
-   conflict FIFO. A full SQ with `make_room` on enters. A rejected enter
+   SQ enters and does not spill onto the conflict FIFO. A rejected enter
    is `OSError`.
 8. **Worker-thread CQE** — a free-slot next leg is filled by the worker.
    The following publish enters. Without `SQPOLL` that enter is
@@ -557,10 +545,8 @@ requires `SINGLE_ISSUER`) also pins completion reaping to that thread.
 The extension does not pre-check either flag. A forbidden enter is
 `OSError` with `errno` `EEXIST`.
 
-- Any thread may `prepare` into a free slot. `make_room` decides whether
-  a full SQ is flushed from prepare. With `make_room` off that prepare
-  raises `SubmissionQueueFull` and does not enter. With `make_room` on
-  it enters, and a rejected enter is `OSError`.
+- Any thread may `prepare` into a free slot. A full SQ enters, and a
+  rejected enter is `OSError`.
 - Do not set `SINGLE_ISSUER` without `SQPOLL` when a worker needs to
   enter. `SQPOLL` with that flag still lets any thread publish. Do not
   set `DEFER_TASKRUN` for a worker that enters.
@@ -569,17 +555,17 @@ The extension does not pre-check either flag. A forbidden enter is
   is `OSError`. There is nothing to queue: the submission queue already
   holds the work.
 - A send-all next-leg fills from any thread that finds a slot, including a
-  completion worker. It flushes when the queue is full, ignoring
-  `make_room`. Every thread then tries to publish it. A leg that cannot
-  be submitted fails the send-all. A filled leg whose later publish is
-  rejected stops that worker with `OSError`.
+  completion worker. A full queue enters. The leg waits for the
+  last-awake publish, or for the lone `wait()` flush when this thread's
+  publish count moved. A leg that cannot be submitted fails the
+  send-all. A filled leg whose later publish is rejected stops that
+  worker with `OSError`.
 - The send-all completion is the only conflict-FIFO drain. It copies
   until the next send-all is active or the FIFO is empty, and a full
-  queue enters. `make_room` is not read. A failure fails that
-  completion and stops the worker.
+  queue enters. A failure fails that completion and stops the worker.
 - The conflict FIFO is fd-busy serialisation. A recv on a send-all-busy fd
-  is not a conflict. A worker recv with a full SQ and `make_room` on
-  enters, and a rejected enter is `OSError`.
+  is not a conflict. A worker recv with a full SQ enters, and a rejected
+  enter is `OSError`.
 
 `UringProactor` does not default `SINGLE_ISSUER`. One thread enters; the
 ring critical section already serialises who writes an SQE.
@@ -646,8 +632,8 @@ ring critical section already serialises who writes an SQE.
 2. **No ring-wide lazy list.** `prepare()` fills an SQE. SQ size is the
    batch limit.
 3. **Conflict check at `prepare()`.** If the fd is send-all-busy and the op
-   conflicts, park on that fd’s FIFO; otherwise `get_sqe_try` and prep
-   (`make_room` unchanged).
+   conflicts, park on that fd’s FIFO; otherwise `get_sqe_try` and prep.
+   A full SQ enters.
 4. **Conflict FIFO holds Completions**, published later by the same
    `prepare_one_constructed` path.
 5. **Per-fd FIFO** + continuation slot. Next-leg is not a second FIFO entry.
@@ -659,9 +645,8 @@ ring critical section already serialises who writes an SQE.
 8. **Nowait send-all still counts as pending** until terminal.
 9. **tealetio calls `construct_send_all`.** `SendBuffer` still coalesces.
 10. **Do not default `SINGLE_ISSUER`.** Any thread may prepare into a
-    free slot. A full SQ with `make_room` on enters and is `OSError` if
-    the kernel rejects it. `make_room` off is `SubmissionQueueFull` with
-    no enter. A next leg that cannot be submitted fails the send-all.
+    free slot. A full SQ enters and is `OSError` if the kernel rejects
+    it. A next leg that cannot be submitted fails the send-all.
     A worker that must enter needs `SQPOLL` with `SINGLE_ISSUER`, and
     must not use `DEFER_TASKRUN`.
 
@@ -673,8 +658,7 @@ ring critical section already serialises who writes an SQE.
 - Recv-side bundling, poll_many between-leg pending_count.
 - Automatic SQ-full FIFO for *all* prepares (explicitly rejected in
   `ROADMAP.md` Queue Pressure Notes). The conflict FIFO is **fd-busy
-  serialisation**, not SQ backpressure. SQ-full still raises
-  `SubmissionQueueFull` when `make_room` is off, or flushes when it is on.
+  serialisation**, not SQ backpressure. A full SQ enters.
 - A ring-wide userspace list in front of the kernel SQ.
 - Storing conflict entries as copied `io_uring_sqe` structs. Completions on
   the per-fd FIFO are enough; drain fills the kernel SQE.

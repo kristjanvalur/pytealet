@@ -276,7 +276,7 @@ pointer), not a second stored `user_data`.
   A blocking `wait_idle` also publishes when its sleep would leave nobody
   awake, including when that call is the sole reaper.
   **`poll()` does not submit.** A peek that does not enter does not fail a
-  setup flag. SQ-full `get_sqe_try` with `make_room` on still enters. A
+  setup flag. SQ-full `get_sqe_try` enters. A
   `serve_completions` thread publishes the whole unpublished tail only
   when its sleep would drop `cqe_unblocked` to zero. The count starts
   at 1 for the driving thread, and each service thread adds one. A
@@ -306,24 +306,20 @@ pointer), not a second stored `user_data`.
   `sq_waitable`, and `SQPOLL` publishes an unpublished tail, including a
   nowait-only queue. A silent repark does not submit again before the
   next reap, and `wait()` does not flush on the way out. `prepare()` stays lazy, so
-  several operations from one callback share the idle enter. `make_room=False` raises `SubmissionQueueFull`
-  instead of flushing from prepare, and does not enter. With `make_room` on
-  a full SQ enters; an enter the kernel rejects is `OSError`. A free slot
-  is still filled. `make_room` defaults on. There is no `auto_submit`
-  switch. A lone `wait()` publishes a caller prepare when the queue is
-  waitable, and `SQPOLL` publishes any unpublished tail. A service thread
-  still publishes that tail at the last-awake publish. A send-all next
-  leg, and a copy off a per-fd FIFO, move the same publish count and go
-  out with that publish, so an application SQE already queued can ride
-  along. See `docs/AUTO_SUBMIT.md`.
-  A send-all next leg on a lone `wait()` flushes even when `make_room`
-  is off. While workers are running it does not. The send-all
+  several operations from one callback share the idle enter. A full SQ
+  enters; an enter the kernel rejects is `OSError`. A free slot is still
+  filled. There is no `auto_submit` switch. A lone `wait()` publishes a
+  caller prepare when the queue is waitable, and `SQPOLL` publishes any
+  unpublished tail. A service thread still publishes that tail at the
+  last-awake publish. A send-all next leg, and a copy off a per-fd FIFO,
+  move the same publish count and go out with that publish, so an
+  application SQE already queued can ride along. See `docs/AUTO_SUBMIT.md`.
+  A send-all next leg enters when the queue is full. The send-all
   completion copies its FIFO the same way, until the next send-all is
   active or the FIFO is empty. A failed copy leaves the head queued
   and raises. The library does not complete those parked operations
   or wait for `pending_count` to reach 0. See `docs/AUTO_SUBMIT.md`.
-  `submit()` publishes SQEs already in the queue and never raises
-  `SubmissionQueueFull`. A lone `wait()` before
+  `submit()` publishes SQEs already in the queue. A lone `wait()` before
   the first reap submits a plain ring only when `sq_waitable` is set.
   `SQPOLL` publishes there even for a nowait-only queue. After a burst,
   that `wait()` submits when `ring_thread_publish_sqes` moved. A plain
@@ -341,16 +337,15 @@ pointer), not a second stored `user_data`.
   SINGLE_ISSUER-style exclusive prep.
 - **Submission policy:** automatic enters read `UringApiSubmissionPolicy`
   (`submission_policy` on the ring, `uring_api_common.h`).
-  `ring_submission_policy_apply` fills it from `make_room` and `SQPOLL`
+  `ring_submission_policy_apply` fills `callback_submit` from `SQPOLL`
   only (`END_OF_TURN` when the ring is `SQPOLL`, otherwise
-  `WHEN_WAITER_HELD`). `make_room` defaults on and is not settable
-  afterwards. The same fields apply on every thread. `on_sq_full`
-  follows `make_room`. There is no `before_reap` flag: a lone `wait()`
+  `WHEN_WAITER_HELD`). The same field applies on every thread. A full SQ
+  always enters. There is no `before_reap` flag: a lone `wait()`
   always publishes before it sleeps. Service threads do not take that
   flush. Setup flags that
   restrict which task may enter are not stored. A forbidden `io_uring_enter`
   is `OSError` (`EEXIST`). With `SQPOLL` any thread may publish, including
-  the full-SQ make-room when `make_room` is on.
+  the enter that frees a full SQ.
   `callback_submit` is stored for that lone flush.
   `END_OF_TURN` under `SQPOLL` makes the count include a direct nowait.
   `WHEN_WAITER_HELD` is the plain-ring value and nothing reads it.
@@ -367,8 +362,8 @@ pointer), not a second stored `user_data`.
   counter. A service thread publishes that same tail when
   `cqe_unblocked` would hit zero, and a next leg does not
   publish ahead of it. A
-  rejected enter is `OSError`. Call sites read `ring_policy_*`.
-  `submit()` does not. Under `SQPOLL` the lone-wait count includes a
+  rejected enter is `OSError`. `submit()` does not read the policy.
+  Under `SQPOLL` the lone-wait count includes a
   direct nowait.
 - **Cargo then `user_data`:** `construct_*` / `prepare_*` take SQE cargo
   first and `user_data` last. METH_FASTCALL three-arg send/accept is flags,
@@ -378,9 +373,9 @@ pointer), not a second stored `user_data`.
   Python `prepare_*` (construct + prepare of that handle). `prepare` (one
   Completion or a sequence) does get_sqe_try + the matching `io_uring_prep_*`,
   parks on the per-fd conflict FIFO when that fd is send-all-busy.
-  A free slot is still filled. A full SQ with `make_room` off raises
-  `SubmissionQueueFull` and does not enter. With `make_room` on it
-  enters, and a rejected enter is `OSError`.
+  A free slot is still filled. A full SQ enters, and a rejected enter
+  is `OSError`. A ring that cannot hold the slots raises `RuntimeError`
+  before that enter.
   The return count is accepted items (SQE fills and FIFO parks);
   `Completion.prepared` / `completion_prepared` is true only after an
   SQE fill. The C capsule is `ring_construct_*` + `ring_prepare` + `ring_submit`
@@ -400,9 +395,8 @@ pointer), not a second stored `user_data`.
   flush until a real need appears. `prepare_cancel` of a `send_all` sets an abandon bit before the cancel
   is queued. That leg's CQE holds the ring critical section while it
   reads the bit and, when the bit is clear, arms the next send. There is
-  no parked next leg. A full queue raises `SubmissionQueueFull` from
-  `prepare_cancel` when `make_room` is off, and does not enter. With
-  `make_room` on the cancel enters, and a rejected enter is `OSError`.
+  no parked next leg. A full queue enters from `prepare_cancel`, and a
+  rejected enter is `OSError`.
   A `send_all` still on a queue, with
   no leg submitted, is filled as a NOP when the drain reaches it. That CQE
   is what `wait()` and a callback deliver, and abandon finishes it
@@ -411,15 +405,14 @@ pointer), not a second stored `user_data`.
   still fills an SQE when one is free. Cancel of a FIFO-queued target parks behind it; cancel
   of an already-prepared (SQ / in-kernel) send on that fd fills now.
   The send-all completion is the only FIFO drain. It copies until the
-  next send-all is active or the FIFO is empty. On a lone `wait()` a
-  full SQ enters and `make_room` is not consulted. While workers are
-  running the copy follows `make_room`. `prepare()`, `submit()`, and `wait()`
+  next send-all is active or the FIFO is empty. A full SQ enters.
+  `prepare()`, `submit()`, and `wait()`
   do not walk the FIFO. A failed copy leaves the head queued: `wait()`
   raises, and that worker stops. The library does not complete those
   parked operations or wait for `pending_count` to reach 0. A two-slot
   op that does not fit does not
   take the first slot. A one-slot prepare may take a free slot.
-  `make_room` still enters for a user `prepare` when it is on. A
+  A user `prepare` enters when the SQ is full. A
   conflicting `prepare` parks because the fd is busy (a full SQ must not
   drop a close/send). SQ-full does not spill onto the FIFO. An fd is
   abortive only when a nowait (`skip_all`) `send_all` fails, or when
@@ -432,17 +425,15 @@ pointer), not a second stored `user_data`.
   can set that option and use a normal close. The caller is not queueing
   further work after that close. An idle fd does not park. A conflicting
   send, sendmsg, shutdown, or send_all that leaves an abortive slot is
-  submitted with SQE fd `-1`. The stored fd stays. `make_room` off raises
-  `SubmissionQueueFull` and does not park an idle close. A
-  full SQ with `make_room` on enters, and a rejected enter is `OSError`.
-  A send-all next leg on a lone `wait()` flushes even when `make_room` is off. While workers are running it follows `make_room`. `make_room=False`
-  still raises `SubmissionQueueFull` from a user prepare, and does not enter.
+  submitted with SQE fd `-1`. The stored fd stays. A full SQ enters for
+  an idle close, and a rejected enter is `OSError`. A send-all next leg
+  enters when the queue is full. A user prepare does the same.
 - Nowait helpers (`prepare_close_nowait`, `prepare_shutdown_nowait`,
   `prepare_cancel_nowait`, `prepare_poll_remove_nowait`): post a **tagged**
   nowait SQE when a slot is free and the op need not park. Otherwise
   construct a temporary `Completion` with `skip_all` set and prepare it
   through the same path as a waitable op, then drop the handle. That
-  covers the conflict FIFO, and a full SQ with `make_room` off. An enter
+  covers the conflict FIFO. A full SQ enters. An enter
   the kernel rejects fails instead of parking. The four
   helpers share `nowait_post_or_defer` for that choice. No client delivery. Use
   `construct_*_nowait` (or `construct_close` + `completion.skip_all = True`)
@@ -480,9 +471,8 @@ pointer), not a second stored `user_data`.
 
 ### Queue backpressure
 
-`get_sqe_try` consults the `on_sq_full` policy flag, which follows `Ring.make_room`
-(default true). When on, it flushes if
-the SQ is full, then retries. Room for one slot or for a link-timeout pair is
+`get_sqe_try` enters when the SQ cannot take the slots this fill needs,
+then retries. Room for one slot or for a link-timeout pair is
 `sq_ensure_space(need)`: it does not take a slot. `sq_check_need` rejects
 `need` greater than `sq_entries` with `RuntimeError` before any flush, park,
 or wait. That is not the stuck-poller error. With `IORING_SETUP_SQPOLL`, if
@@ -493,29 +483,17 @@ immediately, so that case sleeps (`URING_API_SQE_WAIT_BACKOFF_US`) instead of
 spinning under the ring critical section. Non-SQPOLL must free the slots after
 one successful flush. If they still cannot be obtained, raise `RuntimeError` —
 a stuck queue / dead poller. That stuck error is the same for `need=1` and
-`need=2` when the ring is large enough. When `make_room` is off, a full SQ raises
-`SubmissionQueueFull` and does not enter; the caller should `submit()` and
-retry. `prepare()` returns the number prepared; a mid-batch
-`SubmissionQueueFull` can leave the prefix prepared. Internal fill (next-leg and the send-all FIFO copy) uses ``get_sqe_try``
-with ``flush_if_full`` on during a lone ``wait()``: 1 + SQE, -1 error.
-While ``serve_completions`` is running that fill uses the flag off and
-follows ``make_room``. A user prepare uses
-``get_sqe_try`` with the flag off: 1 + SQE, 0 this call did not enter
-(no exception), -1 error. Return 0 is ``make_room`` off. That is
-``sq_prepare_room(need=1)`` then ``io_uring_get_sqe``. A link timeout calls
-``reserve_link_timeout_sqes``, which is ``sq_prepare_room(need=2)``. The
-helper does not take a slot. 1 means `need` slots are free, with no thread
-check and no enter. 0 means they are not and this call must not enter.
--1 is a ring that cannot hold `need`, a stuck queue, or a flush ``OSError``,
-including a make-room enter the kernel rejected. Enter is policy
-(``on_sq_full`` / ``make_room``) or always (``submit()``, ``wait()``, and
-a send-all next leg or FIFO copy on a lone ``wait()``, even when
-``make_room`` is off). A service-thread next leg uses policy.
-``flush_if_full`` maps
-to always; otherwise policy. A user prepare that must not enter returns 0
-and raises ``SubmissionQueueFull``. A parked copy that cannot take a slot leaves the head queued and
-raises. The wake NOP uses
-``get_sqe_try`` with ``flush_if_full`` off and ignores a shortfall.
+`need=2` when the ring is large enough. `prepare()` returns the number
+prepared; a mid-batch failure can leave the prefix prepared. A user prepare,
+a send-all next leg, and the FIFO copy all use ``get_sqe_try``: 1 + SQE, -1
+error. That is ``sq_prepare_room(need=1)`` then ``io_uring_get_sqe``. A link
+timeout calls ``reserve_link_timeout_sqes``, which is ``sq_prepare_room(need=2)``.
+The helper does not take a slot. 1 means `need` slots are free, with no thread
+check and no enter. -1 is a ring that cannot hold `need`, a stuck queue, or a
+flush ``OSError``, including an enter the kernel rejected. ``submit()`` and
+``wait()`` publish without a full-SQ flag. A parked copy that cannot take a
+slot leaves the head queued and raises. The wake NOP uses ``get_sqe_try`` and
+ignores a shortfall.
 
 **SQPOLL slot-wait and the ring critical section:** prepare paths take an SQE
 (`get_sqe_try`) under `Py_BEGIN_CRITICAL_SECTION` so the reserved SQE stays exclusive through
@@ -583,15 +561,12 @@ get_sqe_try/re-validate protocol across prepare).
   sleep, including when it is the sole reaper. A worker does not publish
   while the driving thread is outside ``wait_idle``. A callback that
   is still running stays in the count too. A
-  next-leg on a lone ``wait()`` uses ``get_sqe_try`` with
-  ``flush_if_full`` on, so a full SQ publishes even when ``make_room``
-  is off. While workers are running the leg follows ``make_room`` and
-  does not publish the rest of the tail. A failure fails that send-all and propagates:
+  next-leg uses ``get_sqe_try``, so a full SQ enters. It does not
+  publish the rest of the tail. A failure fails that send-all and propagates:
   ``wait()`` raises, and that ``serve_completions`` worker stops.
   ``exception_handler`` stays for a delivery-callback exception, including
   a user ``prepare`` that raises inside the callback. The send-all
-  completion copies its FIFO. On a lone ``wait()`` a full SQ enters.
-  While workers are running the copy follows ``make_room``. A rejected
+  completion copies its FIFO. A full SQ enters. A rejected
   enter is ``OSError`` and stops the worker. A link-timeout allocation
   failure on that copy leaves the head queued and stops the worker the
   same way. A next-leg timer failure aborts that leg. A filled next-leg
@@ -603,7 +578,7 @@ get_sqe_try/re-validate protocol across prepare).
   delivered. `prepare()` stays lazy.
   ``SINGLE_ISSUER`` without ``SQPOLL``: a worker may fill a free SQE.
   The following publish is ``OSError`` (``EEXIST``) and that worker stops.
-  The filled SQE stays unpublished. A full SQ with ``make_room`` on is the same error
+  The filled SQE stays unpublished. A full SQ is the same error
   and does not park. A next leg that cannot take a slot fails the
   send-all. The issuer still flushes before it parks. An unbounded idle
   park can stall a direct nowait that is not parked. Inline ``wait()``

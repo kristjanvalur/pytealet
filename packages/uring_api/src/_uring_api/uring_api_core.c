@@ -351,26 +351,23 @@ int ring_check_open(UringApiRing *self) {
     return 0;
 }
 
-void ring_submission_policy_apply(UringApiRing *self, int make_room) {
+void ring_submission_policy_apply(UringApiRing *self) {
     UringApiSubmissionPolicy *policy = &self->submission_policy;
     int sqpoll = (self->setup_flags & IORING_SETUP_SQPOLL) != 0;
-    /* make_room defaults on. a plain ring blocks inside the submit
-     * syscall. SQPOLL publishes, then waits for the kernel thread to
-     * consume a slot. the caller sees one wait either way.
-     * SINGLE_ISSUER and DEFER_TASKRUN are not consulted. a forbidden
-     * io_uring_enter is OSError. lone wait() always publishes before
-     * it sleeps. under SQPOLL, END_OF_TURN also counts a direct nowait.
-     * service threads do not read callback_submit: they publish when
-     * cqe_unblocked would hit zero. */
-    policy->make_room = make_room != 0;
+    /* a plain ring blocks inside the submit syscall. SQPOLL publishes,
+     * then waits for the kernel thread to consume a slot. the caller
+     * sees one wait either way. SINGLE_ISSUER and DEFER_TASKRUN are not
+     * consulted. a forbidden io_uring_enter is OSError. a full SQ always
+     * enters. lone wait() always publishes before it sleeps. under
+     * SQPOLL, END_OF_TURN also counts a direct nowait. service threads
+     * do not read callback_submit: they publish when cqe_unblocked
+     * would hit zero. */
     if (sqpoll) {
         policy->callback_submit = URING_API_CALLBACK_SUBMIT_END_OF_TURN;
     } else {
         policy->callback_submit = URING_API_CALLBACK_SUBMIT_WHEN_WAITER_HELD;
     }
 }
-
-int ring_policy_on_sq_full(UringApiRing *self) { return self->submission_policy.make_room; }
 
 /* SQEs liburing will copy on the next submit. sqe_head is the last tail it
  * published. caller holds the ring CS. this does not read ktail or khead. */
@@ -472,17 +469,6 @@ void receive_wait_end(UringApiRing *self) {
     Py_END_CRITICAL_SECTION();
 }
 
-int ring_housekeeping_flush_if_full(UringApiRing *self) {
-    /* DELIVERING is serve_completions, including a wait() that joined it.
-     * the next leg is then just another SQE. WAITING is a lone wait(),
-     * or a wait_idle() with no service thread. both still enter on a
-     * full SQ. */
-    if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
-        return 0;
-    }
-    return 1;
-}
-
 bool delivery_is_running_locked(UringApiRing *self) { return self->receive_state == URING_API_RECEIVE_DELIVERING; }
 
 int delivery_check_not_running(UringApiRing *self) {
@@ -519,7 +505,7 @@ static int64_t monotonic_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static void set_sqe_slot_stuck_error(void) {
+void ring_set_sqe_slot_stuck_error(void) {
     PyErr_SetString(PyExc_RuntimeError, "failed to obtain an io_uring SQE slot after flushing "
                                         "(submission queue stuck; with IORING_SETUP_SQPOLL the "
                                         "poller may be dead or hung)");
@@ -611,9 +597,7 @@ int sq_check_need(UringApiRing *self, unsigned int need) {
  * soon as any slot is free, so it is used only when the SQ is completely
  * full. A partly full queue sleeps instead; otherwise need > 1 tight-spins
  * under the ring CS. Non-SQPOLL must free the slots after a successful
- * flush; if not, raise RuntimeError (stuck queue / dead poller — not
- * recoverable backpressure). SubmissionQueueFull is the caller's job, for
- * the case where this call chose not to enter.
+ * flush; if not, raise RuntimeError (stuck queue / dead poller).
  *
  * The SQPOLL wait keeps the ring CS (GIL is released). Submit is
  * serialised on that section.
@@ -650,7 +634,7 @@ int sq_ensure_space(UringApiRing *self, unsigned int need, int *submitted_out) {
         }
         /* non-SQPOLL: submit should have freed a slot. not backpressure. */
         if (!sqpoll) {
-            set_sqe_slot_stuck_error();
+            ring_set_sqe_slot_stuck_error();
             return -1;
         }
         if (flush_rounds < 2) {
@@ -670,7 +654,7 @@ int sq_ensure_space(UringApiRing *self, unsigned int need, int *submitted_out) {
                 return -1;
             }
             if (now_ms >= wait_deadline_ms) {
-                set_sqe_slot_stuck_error();
+                ring_set_sqe_slot_stuck_error();
                 return -1;
             }
         }
@@ -707,10 +691,10 @@ int sq_ensure_space(UringApiRing *self, unsigned int need, int *submitted_out) {
     }
 }
 
-/* Room for need slots. The enter mode is the only policy this function
- * knows: it does not park, and it does not take a slot. A shortfall notes
- * sq_full once, including when this call then enters. */
-int sq_prepare_room(UringApiRing *self, unsigned int need, int enter, int *submitted_out) {
+/* Room for need slots. Does not park, and does not take a slot. A
+ * shortfall notes sq_full once, including when this call then enters.
+ * a forbidden enter is OSError. */
+int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out) {
     if (sq_check_need(self, need) < 0) {
         return -1;
     }
@@ -718,37 +702,26 @@ int sq_prepare_room(UringApiRing *self, unsigned int need, int enter, int *submi
         return 1;
     }
     ring_note_sq_full(self);
-    /* no side queue. make_room off returns without entering. a call that
-     * does enter gets OSError if this thread may not. */
-    if (enter == URING_API_SQ_ENTER_POLICY) {
-        if (!ring_policy_on_sq_full(self)) {
-            return 0;
-        }
-    } else if (enter != URING_API_SQ_ENTER_ALWAYS) {
-        assert(0 && "bad sq_prepare_room enter mode");
-        return 0;
-    }
     if (sq_ensure_space(self, need, submitted_out) < 0) {
         return -1;
     }
     return 1;
 }
 
-int get_sqe_try(UringApiRing *self, int flush_if_full, int *submitted_out, struct io_uring_sqe **sqe_out) {
-    int enter = flush_if_full ? URING_API_SQ_ENTER_ALWAYS : URING_API_SQ_ENTER_POLICY;
-    int room = sq_prepare_room(self, 1, enter, submitted_out);
+int get_sqe_try(UringApiRing *self, int *submitted_out, struct io_uring_sqe **sqe_out) {
+    int room = sq_prepare_room(self, 1, submitted_out);
     struct io_uring_sqe *sqe;
 
     assert(sqe_out != NULL);
     *sqe_out = NULL;
-    if (room <= 0) {
-        return room;
+    if (room < 0) {
+        return -1;
     }
     sqe = io_uring_get_sqe(&self->ring);
     /* room left a free slot and this thread holds the ring CS. */
     assert(sqe != NULL);
     if (sqe == NULL) {
-        set_sqe_slot_stuck_error();
+        ring_set_sqe_slot_stuck_error();
         return -1;
     }
     ring_note_sqe(self);

@@ -154,17 +154,15 @@ thread it is the only participant, so those sleeps publish. A worker
 leaves the tail queued while the host is still outside `wait_idle`. The next
 leg is not a publish of its own. A lone `wait()` publishes the leg when
 this thread's publish count moved. A full
-SQ with `make_room` on enters to take a slot. An enter the kernel rejects
-is `OSError`. With `make_room` off that prepare raises
-`SubmissionQueueFull` and does not enter. `wait()` publishes a caller
+SQ enters to take a slot. An enter the kernel rejects
+is `OSError`. `wait()` publishes a caller
 `prepare` when the queue holds a waitable SQE. A send-all next leg, and a
 copy off a per-fd queue, go out with that publish. A full submission
-queue submits to free a slot when `make_room` is on (the default). That
+queue submits to free a slot. That
 publish copies the whole unpublished tail, so a caller SQE already queued goes
 out with it. The contract is [Auto-submit](docs/AUTO_SUBMIT.md).
 
-`submit()` never raises
-`SubmissionQueueFull`. It publishes SQEs already in the queue. The returned
+`submit()` publishes SQEs already in the queue. The returned
 count is every SQE that enter submitted.
 While a send-all is busy on an fd,
 `prepare` of send/close/shutdown/another send-all on that fd parks on a
@@ -177,11 +175,10 @@ therefore serialises in one batch. `prepare()` returns the number **accepted**
 is true only after an SQE is filled, so a parked close stays `prepared is
 False`. A conflicting `prepare` parks because the fd is busy, so a
 full SQ does not raise for send/close on that fd. The send-all completion
-copies the FIFO until the next send-all is active or it is empty. On a
-lone `wait()` a full queue enters even when `make_room` is off. While
-workers are running the copy and a send-all next leg follow `make_room`.
+copies the FIFO until the next send-all is active or it is empty. A full
+queue enters for that copy and for a send-all next leg.
 `wait()` publishes a caller prepare when the queue is waitable, and
-`make_room` enters when that prepare finds a full SQ. A lone `wait()`
+a full SQ enters from `prepare`. A lone `wait()`
 publishes a send-all next leg, and a copy off a per-fd queue. An application SQE
 already on that tail can go out with them. An enter the kernel rejects is
 `OSError`. That failure is unrecoverable: `wait()` raises or the worker
@@ -190,9 +187,8 @@ stays queued until the ring is cleared. The library does not complete it
 or wait for `pending_count` to reach 0. See
 [Auto-submit](docs/AUTO_SUBMIT.md). Cancel of the active drain still fills an SQE when one is free; cancel of a
 **queued** op stays behind it; cancel of an already-prepared (SQ / in-kernel)
-send on that fd fills an SQE now. `make_room=False` still raises
-`SubmissionQueueFull` from `prepare` — it does not spill onto the conflict
-FIFO, and it does not enter. A free slot is still filled.
+send on that fd fills an SQE now. A full SQ does not spill onto the conflict
+FIFO. A free slot is still filled.
 Once an fd has used send-all, later send/shutdown/close on it should go
 through the ring until that fd is idle (libc `close()` while a drain is live
 stales the table).
@@ -209,15 +205,14 @@ needs two slots, so one free slot stays unused until both fit. `prepare` does
 not take the first slot of a pair. A nowait helper posts when a slot is free
 and the op need not park. Otherwise it allocates a `skip_all` `Completion`
 and that prepare follows the same rule.
-`Completion.prepared` is true only after an SQE fill. `make_room=False`
-still raises `SubmissionQueueFull` when the queue cannot take the op.
-That path does not enter.
+`Completion.prepared` is true only after an SQE fill. A full queue
+enters to take the op.
 
 **Lazy submit:** `prepare_*` / nowait helpers (including cancel and poll_remove)
 only fill SQEs. Work becomes kernel-visible when you call `ring.submit()`,
 when `wait()` flushes (a plain ring when the queue is already waitable;
 `SQPOLL` for any unpublished tail), when
-`make_room` is on and prepare hits a full SQ, or when handling a burst moved
+prepare hits a full SQ, or when handling a burst moved
 this thread's publish count. A cancel sets `sq_waitable`, so the next
 `wait()` submits it, unless that cancel is nowait **and** its target is a
 `recv_multishot` with `no_deliver_multi` set: neither the cancel ack nor the
@@ -241,9 +236,7 @@ The publish does not open `wait_idle`.
 `prepare()` only fills, so several operations from one callback share
 that enter. While the driving thread is outside `wait_idle`, workers
 leave the tail queued for `submit()` or for that later sleep.
-`make_room` stays on unless you pass `make_room=False`, so a full SQ
-still submits from `prepare()`. `Ring(..., make_room=False)` makes
-`prepare()` raise `SubmissionQueueFull` instead of flushing. `wait()`
+A full SQ submits from `prepare()`. `wait()`
 still publishes a waitable queue. A lone `wait()` publishes a send-all
 next leg, and a copy off a per-fd queue, and a caller SQE already queued
 can go out with that publish.
@@ -331,8 +324,9 @@ the matching sidecar; `completion.prepared` is false until an SQE is filled
 (a conflict-FIFO park is accepted by `prepare()` but stays
 `prepared is False`). Arm a reverse link on the constructed object, then
 `ring.prepare(completion)` or `ring.prepare([c1, c2, ...])`. `prepare` returns
-the number accepted (SQE fills and parks). It only fills. `wait()` /
-`submit()` flush as usual (or a full SQ if `make_room` is on). A
+the number accepted (SQE fills and parks). It only fills a free slot. A
+full SQ submits first. `wait()` /
+`submit()` flush as usual. A
 completion callback submits once after it returns, as described above.
 On prepare error, earlier entries in the list may already be accepted.
 
@@ -468,8 +462,9 @@ it when the close is accepted onto the conflict FIFO or an SQE. Set the
 same option yourself and pass a normal close: the kernel resets the same
 way, and the fd is not marked. Constructing the close does not change the
 socket. A prepare that fails
-before that acceptance, including a full SQ with `make_room` off and a
-link timeout that cannot be filled, leaves the option unset. A
+before that acceptance, including a link timeout the ring cannot hold,
+leaves the option unset. A full SQ enters and arms the option when the
+close SQE is taken. A
 `setsockopt` failure is ignored,
 so a file or an `AF_UNIX` fd still closes. A nowait `send_all` that fails,
 and `Ring.abort_queue`, set the same option and keep the fd abortive until
@@ -640,9 +635,6 @@ backpressure. A link timeout asks for two free slots through that same path
 and does not take either slot until both are free. If `sq_entries` is less
 than two, that prepare raises `RuntimeError` immediately: the queue cannot
 hold the pair, so this is not a dead poller and nothing is submitted.
-`SubmissionQueueFull` is only the case where this call was not allowed to
-enter (`make_room` off) and the ring is large
-enough to hold the request.
 
 ## Checking Availability
 
@@ -706,9 +698,8 @@ Some flags also impose application-level contracts. For example,
 from a single owning thread even on kernels that accept the flag. The owner
 is the thread that **created** the ring (same as the kernel). Filling an
 SQE is not that: any thread may `prepare` if the SQ has a free slot. A
-full SQ with `make_room` on enters. An enter the kernel rejects is
-`OSError` with `errno` `EEXIST`. With `make_room` off that prepare raises
-`SubmissionQueueFull` and does not enter. Do not set the flag without
+full SQ enters. An enter the kernel rejects is
+`OSError` with `errno` `EEXIST`. Do not set the flag without
 `SQPOLL` when a worker needs to enter. A send-all next leg that cannot be
 submitted fails that send-all. `submit()` from another task is the same
 `OSError`, unless the ring also has `IORING_SETUP_SQPOLL`: the kernel
@@ -718,8 +709,8 @@ hand it over.
 
 **Caveat:** `SINGLE_ISSUER` without `SQPOLL` plus `serve_completions` workers.
 A worker may fill a free slot. The following publish enters and is
-`OSError` (`EEXIST`), and that worker stops. A full SQ with `make_room`
-on is the same error. A send-all next leg that cannot take a slot fails
+`OSError` (`EEXIST`), and that worker stops. A full SQ is the same
+error. A send-all next leg that cannot take a slot fails
 the send-all. Prefer `flags=0`, or `SQPOLL` (any thread may publish),
 when workers must enter. `IORING_SETUP_DEFER_TASKRUN` pins submit and
 reap to that same owning thread. A blocking `wait()`, `poll()`, or
@@ -1067,12 +1058,9 @@ The capsule currently exposes:
 - `ring_set_nowait_error_handler()` and `ring_submit()` (flush prepared SQEs).
     Tagged nowait is `completion_set_skip_all` then `ring_prepare`; error-only
     delivery is `completion_set_skip_success` then `ring_prepare` (no dedicated C
-    nowait slots). `ring_make_room` reads `Ring.make_room`. `ring_new` leaves
-    it on. Python `Ring(make_room=False)` raises `SubmissionQueueFull` from a
-    full SQ instead of flushing. A lone `wait()` still publishes a waitable
-    queue. A `serve_completions` thread publishes the whole tail when its
-    sleep would leave nobody awake. See `docs/AUTO_SUBMIT.md`.
-    There is no C accessor for that policy.
+    nowait slots). A full SQ always enters. A lone `wait()` still publishes a
+    waitable queue. A `serve_completions` thread publishes the whole tail
+    when its sleep would leave nobody awake. See `docs/AUTO_SUBMIT.md`.
     `ring_stats()` fills `UringApiRingStats` with the same counters as `Ring.stats()`.
 
 Check `URING_API_CAPI_FEATURE_CORE` before calling the function table. The flag

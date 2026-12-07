@@ -245,35 +245,30 @@ struct UringApiFdSlot {
 enum { URING_API_CALLBACK_SUBMIT_WHEN_WAITER_HELD = 1, URING_API_CALLBACK_SUBMIT_END_OF_TURN = 2 };
 
 /* automatic io_uring_enter decisions. ring_submission_policy_apply fills
- * this from make_room and SQPOLL. the same flags apply on every thread.
+ * callback_submit from SQPOLL. the same value applies on every thread.
  * setup flags such as SINGLE_ISSUER and DEFER_TASKRUN are not read here:
  * a thread that must not enter finds out from io_uring_enter, as OSError.
- * a path that does not enter does not raise. on_sq_full follows make_room
- * and defaults on. a lone wait() always publishes before it sleeps: a
- * plain ring does that when the queue holds a waitable SQE, and again
- * after a burst when this thread's publish count moved. SQPOLL publishes
- * an unpublished tail at those points, including a nowait-only queue.
- * service threads ignore make_room for that sleep. they publish when
+ * a path that does not enter does not raise. a full SQ always enters to
+ * take the slot it needs, including a caller prepare, a send-all next
+ * leg, and a copy off a per-fd FIFO. a ring that cannot hold the slots,
+ * and a poller that does not free them, are RuntimeError. a lone wait()
+ * always publishes before it sleeps: a plain ring does that when the
+ * queue holds a waitable SQE, and again after a burst when this thread's
+ * publish count moved. SQPOLL publishes an unpublished tail at those
+ * points, including a nowait-only queue. service threads publish when
  * cqe_unblocked would hit zero, which includes the driving thread until
  * it parks. callback_submit is END_OF_TURN under SQPOLL, so a direct
- * nowait moves the solo publish count.
- * a full SQ with make_room off returns
- * without entering and the caller raises SubmissionQueueFull. liburing
- * copies the tail when its userspace head is behind and skips the enter
- * when that copy published nothing. a plain ring moves the count for a
- * waitable SQE. SQPOLL also moves it for a direct nowait. submit stats
- * in that mode count sqe_tail minus liburing's userspace head, not SQEs
- * the kernel thread has not issued. a next leg, or a copy off a per-fd
- * FIFO, is a waitable fill, so the post-burst publish includes it and
- * any application SQE already queued. on a lone wait() both flush when
- * the SQ is full even if make_room is off. while serve_completions is
- * running they follow make_room, the same as a caller prepare, and go
- * out on the service publish. the send_all completion is the only FIFO
- * drain. a failed copy leaves the head queued and raises. the library
- * does not complete those parked ops. see docs/AUTO_SUBMIT.md. */
+ * nowait moves the solo publish count. liburing copies the tail when
+ * its userspace head is behind and skips the enter when that copy
+ * published nothing. a plain ring moves the count for a waitable SQE.
+ * SQPOLL also moves it for a direct nowait. submit stats in that mode
+ * count sqe_tail minus liburing's userspace head, not SQEs the kernel
+ * thread has not issued. a next leg, or a copy off a per-fd FIFO, is a
+ * waitable fill, so the post-burst publish includes it and any
+ * application SQE already queued. the send_all completion is the only
+ * FIFO drain. a failed copy leaves the head queued and raises. the
+ * library does not complete those parked ops. see docs/AUTO_SUBMIT.md. */
 typedef struct UringApiSubmissionPolicy {
-    /* prepare submits to free a slot. */
-    bool make_room;
     unsigned char callback_submit;
 } UringApiSubmissionPolicy;
 
@@ -387,7 +382,7 @@ struct UringApiRing {
     unsigned long long owner_thread_id;
     bool delivery_stop_requested;
     bool initialized;
-    /* automatic enters. filled from make_room and the setup flags. */
+    /* automatic enters. callback_submit is filled from the setup flags. */
     UringApiSubmissionPolicy submission_policy;
     /* SQ holds an SQE the next wait() should submit. set when a Completion
      * is attached to an SQE, and when a cancel is queued, except a nowait
@@ -529,7 +524,5 @@ static inline int completion_is_accepted(const UringApiCompletion *c) {
 }
 
 #define URING_API_CAPI_FEATURES (URING_API_CAPI_FEATURE_CORE)
-
-extern PyObject *UringApiSubmissionQueueFullError;
 
 #endif

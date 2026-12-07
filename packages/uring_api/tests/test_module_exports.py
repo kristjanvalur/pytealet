@@ -70,11 +70,6 @@ def test_public_capi_header_compiles_without_liburing_headers():
         )
 
 
-def test_submission_queue_full_is_runtime_error():
-    assert issubclass(uring_api.SubmissionQueueFull, RuntimeError)
-    assert uring_api.SubmissionQueueFull is _uring_api.SubmissionQueueFull
-
-
 def test_native_module_exports_c_api_constants():
     assert uring_api.C_API_ABI_VERSION == 1
     assert uring_api.C_API_FEATURE_CORE == 1 << 0

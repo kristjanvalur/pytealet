@@ -2002,7 +2002,7 @@ def test_single_issuer_full_queue_prepare_stops_the_reaper_when_available():
     """A full SQ makes the sole reaper enter. The kernel returns EEXIST.
 
     Nowait closes fill free slots. The following recv has no slot, so
-    make_room enters from the callback on the non-owner thread.
+    the callback enters from the non-owner thread.
     """
 
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)

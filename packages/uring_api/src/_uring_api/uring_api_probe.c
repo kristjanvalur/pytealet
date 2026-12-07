@@ -251,7 +251,6 @@ static const UringApi_CAPI uring_api_capi_table = {
     UringApiCapi_RingPoll,
     UringApiCapi_RingStats,
     UringApiCapi_CompletionArmLinkTimeout,
-    UringApiCapi_RingMakeRoom,
     UringApiCapi_RingAbortQueue,
 };
 

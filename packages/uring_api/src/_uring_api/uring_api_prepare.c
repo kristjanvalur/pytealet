@@ -124,8 +124,8 @@ static int stamp_nowait_sqe(UringApiRing *self, struct io_uring_sqe *sqe, unsign
 
 /* Caller holds the ring CS and has checked the ring is open.
  * 1 posted, 0 caller must build a skip_all Completion, -1 error.
- * a full SQ enters when make_room is on. that enter is OSError when
- * the kernel rejects it, not a park. make_room off returns 0. */
+ * a full SQ enters. that enter is OSError when the kernel rejects it,
+ * not a park. */
 static int nowait_post_or_defer(UringApiRing *self, int must_park, unsigned int kind, int advisory_fd,
                                 void (*prep)(struct io_uring_sqe *sqe, void *arg), void *arg) {
     struct io_uring_sqe *sqe;
@@ -134,7 +134,7 @@ static int nowait_post_or_defer(UringApiRing *self, int must_park, unsigned int 
     if (must_park) {
         return 0;
     }
-    got = get_sqe_try(self, 0, NULL, &sqe);
+    got = get_sqe_try(self, NULL, &sqe);
     if (got == 1) {
         prep(sqe, arg);
         stamp_nowait_sqe(self, sqe, kind, advisory_fd);
@@ -253,7 +253,7 @@ int try_direct_poll_remove_nowait(UringApiRing *self, UringApiCompletion *target
     if (ring_check_open(self) < 0) {
         result = -1;
     } else {
-        /* poll has no conflict fd. a full SQ follows make_room. */
+        /* poll has no conflict fd. a full SQ enters. */
         result = nowait_post_or_defer(self, 0, (unsigned int)URING_API_PENDING_POLL_REMOVE, -1, prep_poll_remove_sqe,
                                       target);
         if (result > 0) {
@@ -351,24 +351,10 @@ int nowait_advisory_fd(UringApiCompletion *completion) {
     return -1;
 }
 
-/* 1: two slots are free, or this call made them free. 0: make_room is
- * off and this call must not enter. -1: error. a quiet full is 0.
- * prepare_sq_short raises or stops the drain. does not take a slot. */
-int reserve_link_timeout_sqes(UringApiRing *self, int flush_if_full, int *submitted_out) {
-    int enter = flush_if_full ? URING_API_SQ_ENTER_ALWAYS : URING_API_SQ_ENTER_POLICY;
-
-    return sq_prepare_room(self, 2, enter, submitted_out);
-}
-
-/* -1. the SQ cannot take this prepare. get_sqe_try / reserve already
- * entered, or returned 0 because make_room is off. a parked copy passes
- * flush_if_full, so this is a real failure and the head stays queued. */
-static int prepare_sq_short(UringApiRing *self, UringApiFdSlot *send_all_slot) {
-    if (send_all_slot) {
-        fd_table_try_free(self, send_all_slot);
-    }
-    PyErr_SetString(UringApiSubmissionQueueFullError, "no submission queue entries available");
-    return -1;
+/* 1: two slots are free, or this call made them free. -1: error.
+ * does not take a slot. a full SQ enters. */
+int reserve_link_timeout_sqes(UringApiRing *self, int *submitted_out) {
+    return sq_prepare_room(self, 2, submitted_out);
 }
 
 /* op SQE already filled; its slot was reserved with the timeout slot.
@@ -397,7 +383,7 @@ int fill_link_timeout(UringApiRing *self, UringApiCompletion *completion, struct
         PyMem_Free(ts);
         self->ring.sq.sqe_tail--;
         assert(timeout_sqe != NULL);
-        PyErr_SetString(UringApiSubmissionQueueFullError, "no submission queue entries available");
+        ring_set_sqe_slot_stuck_error();
         return -1;
     }
     ring_note_sqe(self);
@@ -429,7 +415,7 @@ static void undo_unaccepted_poison(UringApiCompletion *completion, int poisoned_
  * A link timeout reserves two SQ slots together so a shortfall cannot
  * publish a lone IO_LINK. The timeout SQE is not an in-flight ref. Any
  * kind is linked when timeout is set. */
-int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completion, int from_parked, int flush_if_full,
+int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completion, int from_parked,
                                int *submitted_out) {
     UringApiCompletionViewState *view_state;
     UringApiCompletionViewSockaddrState *view_sockaddr_state;
@@ -483,7 +469,7 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
     /* two slots before either is taken, for every kind. a shortfall fails
      * with the queue unchanged, or a conflict drain leaves its head queued. */
     if (completion->has_link_timeout) {
-        int reserved = reserve_link_timeout_sqes(self, flush_if_full, submitted_out);
+        int reserved = reserve_link_timeout_sqes(self, submitted_out);
 
         if (reserved < 0) {
             undo_unaccepted_poison(completion, poisoned_here, from_parked);
@@ -492,14 +478,10 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
             }
             return -1;
         }
-        if (reserved != 1) {
-            undo_unaccepted_poison(completion, poisoned_here, from_parked);
-            return prepare_sq_short(self, send_all_slot);
-        }
     }
 
     {
-        int got = get_sqe_try(self, flush_if_full, submitted_out, &sqe);
+        int got = get_sqe_try(self, submitted_out, &sqe);
 
         if (got < 0) {
             undo_unaccepted_poison(completion, poisoned_here, from_parked);
@@ -507,10 +489,6 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
                 fd_table_try_free(self, send_all_slot);
             }
             return -1;
-        }
-        if (got == 0) {
-            undo_unaccepted_poison(completion, poisoned_here, from_parked);
-            return prepare_sq_short(self, send_all_slot);
         }
     }
     switch (completion->kind) {
@@ -791,7 +769,7 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
 }
 
 int prepare_one_constructed(UringApiRing *self, UringApiCompletion *completion) {
-    return prepare_one_constructed_ex(self, completion, 0, 0, NULL);
+    return prepare_one_constructed_ex(self, completion, 0, NULL);
 }
 
 static int prepare_constructed(UringApiRing *self, PyObject *const *items, Py_ssize_t count) {

@@ -32,6 +32,8 @@
  *   - A C completion callback receives one Completion per call.
  *   - completion_take_user_data returns and clears user_data.
  *     completion_set_user_data(None) clears it without returning the payload.
+ *   - ring_make_room is gone. A full SQ always enters. Removing that slot
+ *     shifts every later pointer. ABI stays 1; rebuild in-repo clients.
  * Clients must check abi_version, struct_size, and null-check pointers they use.
  */
 #define URING_API_CAPI_ABI_VERSION 1u
@@ -182,8 +184,9 @@ typedef struct UringApi_CAPI {
     /*
      * Accept constructed Completions: fill SQEs, or park on a per-fd conflict FIFO
      * when that fd is send-all-busy (send/close/shutdown/further send-all).
-     * A full SQ follows make_room. make_room off raises SubmissionQueueFull.
-     * A free slot is still filled. An enter the kernel rejects is OSError.
+     * A full SQ enters to take the slots. A ring that cannot hold them
+     * raises RuntimeError before any enter. A free slot is still filled.
+     * An enter the kernel rejects is OSError. A stuck poller is RuntimeError.
      * completions is a Completion or a sequence. On success stores the number
      * accepted in *prepared (SQE fills and conflict parks) and returns 0. On error
      * returns -1; the prefix may already be accepted (and may have been flushed).
@@ -278,14 +281,6 @@ typedef struct UringApi_CAPI {
     /* Before ring_prepare, any completion. Copies *timeout onto it.
      * prepare links a timeout SQE. Returns 0, or -1 with an exception. */
     int (*completion_arm_link_timeout)(PyObject *completion, const UringApiTimespec *timeout);
-    /* Read the value fixed at Ring construction. ring_new leaves it on.
-     * When true, prepare submits and waits
-     * until it can take a slot. When false, a full SQ raises
-     * SubmissionQueueFull and does not enter. On a lone wait(), a send-all
-     * next leg and the FIFO copy that completion starts still flush.
-     * While serve_completions is running they follow this flag. An enter
-     * the kernel rejects is OSError. */
-    int (*ring_make_room)(PyObject *ring, int *value);
     /* Mark the pipeline this completion belongs to and set SO_LINGER
      * {1, 0}. Then cancel the in-progress send_all. Stores 1 in
      * *cancelled when that cancel was posted, 0 when the completion was

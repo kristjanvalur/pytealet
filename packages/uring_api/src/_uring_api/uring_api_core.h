@@ -128,18 +128,11 @@ void ring_pending_inc(UringApiRing *self);
 void ring_pending_dec(UringApiRing *self);
 unsigned int ring_pending_count(UringApiRing *self);
 int ring_check_open(UringApiRing *self);
-/* Fill submission_policy from make_room and SQPOLL. Called from init.
- * The same flags apply on every thread. SINGLE_ISSUER and DEFER_TASKRUN
- * are not stored: io_uring_enter reports a forbidden enter as OSError.
- * A lone wait() always publishes before it sleeps. */
-void ring_submission_policy_apply(UringApiRing *self, int make_room);
-/* 1 when that automatic enter is enabled. Same answer on every thread.
- * Quiet: never sets an exception. Explicit submit() does not use this.
- * on_sq_full follows make_room. Service threads do not read it: they
- * publish when cqe_unblocked would hit zero. A next leg or a parked
- * copy on the lone wait() path still enters on a full SQ; that enter
- * is not this flag. On the service path both follow make_room. */
-int ring_policy_on_sq_full(UringApiRing *self);
+/* Fill callback_submit from SQPOLL. Called from init. The same value
+ * applies on every thread. SINGLE_ISSUER and DEFER_TASKRUN are not
+ * stored: io_uring_enter reports a forbidden enter as OSError. A lone
+ * wait() always publishes before it sleeps. A full SQ always enters. */
+void ring_submission_policy_apply(UringApiRing *self);
 /* Flush pending SQEs. Allows zero submitted. Returns 0 or -1 with exception.
  * When submitted_out is non-NULL, adds the batch. A normal ring adds
  * io_uring_submit's return (unsubmitted SQEs). SQPOLL always calls
@@ -159,11 +152,6 @@ int ring_sqpoll_drain_published(UringApiRing *self);
 void ring_read_stats(UringApiRing *self, UringApiRingStats *out);
 int receive_wait_begin(UringApiRing *self);
 void receive_wait_end(UringApiRing *self);
-/* Caller holds the ring CS. 1 when this housekeeping fill may enter on a
- * full SQ even if make_room is off: a lone wait(), or no service running.
- * 0 while serve_completions is running. The fill then follows make_room,
- * and the service publish submits the SQE. */
-int ring_housekeeping_flush_if_full(UringApiRing *self);
 bool delivery_is_running_locked(UringApiRing *self);
 int delivery_check_not_running(UringApiRing *self);
 void delivery_mark_exited(UringApiRing *self);
@@ -175,25 +163,18 @@ int sq_check_need(UringApiRing *self, unsigned int need);
  * decided to enter. Does not take a slot. 1 if
  * io_uring_sq_space_left >= need. -1 with the too-small-ring RuntimeError,
  * the stuck RuntimeError, a flush OSError, or the SQPOLL wait error.
- * SubmissionQueueFull is not raised here: that means the caller chose not
- * to enter. io_uring_sqring_wait runs only when the SQ is completely
- * full. A partly full queue sleeps until need slots are free. */
+ * io_uring_sqring_wait runs only when the SQ is completely full. A partly
+ * full queue sleeps until need slots are free. */
 int sq_ensure_space(UringApiRing *self, unsigned int need, int *submitted_out);
-/* How sq_prepare_room may enter. policy: enter when make_room is on.
- * always: enter even if make_room is off (a send-all next leg or a
- * FIFO copy on the lone wait() path, submit, and the wait flush).
- * A service-thread next leg uses policy. A forbidden enter is OSError
- * from the kernel. */
-enum { URING_API_SQ_ENTER_POLICY = 1, URING_API_SQ_ENTER_ALWAYS = 2 };
+/* The promised slot was missing. Sets the stuck-poller RuntimeError. */
+void ring_set_sqe_slot_stuck_error(void);
 /* Room for need free SQ slots. Does not take one, so a two-slot op cannot
- * be left holding the first. 1: the slots are free. 0: make_room is off
- * and this call must not enter (no exception). -1: error. A full SQ
- * enters unless that 0 case applies. Caller holds the ring CS. */
-int sq_prepare_room(UringApiRing *self, unsigned int need, int enter, int *submitted_out);
-/* Room for one slot, then io_uring_get_sqe. flush_if_full selects always;
- * otherwise policy. Does not raise SubmissionQueueFull.
- * 1: *sqe_out set. 0: make_room is off and this call must not enter.
- * -1: error, including OSError from an enter the kernel rejected. */
-int get_sqe_try(UringApiRing *self, int flush_if_full, int *submitted_out, struct io_uring_sqe **sqe_out);
+ * be left holding the first. 1: the slots are free. -1: error. A full SQ
+ * enters. Caller holds the ring CS. */
+int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out);
+/* Room for one slot, then io_uring_get_sqe. A full SQ enters.
+ * 1: *sqe_out set. -1: error, including OSError from an enter the kernel
+ * rejected, and the stuck RuntimeError. */
+int get_sqe_try(UringApiRing *self, int *submitted_out, struct io_uring_sqe **sqe_out);
 
 #endif

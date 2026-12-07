@@ -377,9 +377,9 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
             if (!from_owner) {
                 saved_kind = ring_submit_kind_push(self, URING_API_SUBMIT_WORKER);
             }
-            /* flush_if_full off: make_room decides whether a full SQ
-             * enters. a shortfall or a submit error skips the NOP. */
-            if (get_sqe_try(self, 0, NULL, &sqe) != 1) {
+            /* a full SQ enters to take the slot. a shortfall or a
+             * submit error skips the NOP. */
+            if (get_sqe_try(self, NULL, &sqe) != 1) {
                 PyErr_Clear();
             } else {
                 io_uring_prep_nop(sqe);
@@ -1878,7 +1878,7 @@ static unsigned char service_submit_kind(UringApiRing *self) {
 /* One publish of the unpublished tail. Does not read the per-thread
  * publish count, publish_threshold, or publish_interval.
  * A plain ring with an empty SQ does not enter. Caller does not hold
- * cqe_mu. make_room is a separate enter at prepare time. */
+ * cqe_mu. a full SQ is a separate enter at prepare time. */
 static int service_publish(UringApiRing *self) {
     unsigned char saved_kind;
     int ret = 0;

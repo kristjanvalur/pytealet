@@ -86,7 +86,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         return NULL;
     }
     self->setup_flags = 0;
-    ring_submission_policy_apply(self, 1);
+    ring_submission_policy_apply(self);
     self->sq_waitable = false;
     self->skip_owner_break_wait = true;
     return (PyObject *)self;
@@ -199,9 +199,8 @@ static int publish_interval_value(PyObject *interval_obj, uint64_t *out) {
 }
 
 int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
-    static char *keywords[] = {
-        "entries",          "flags", "cq_entries", "skip_owner_break_wait", "make_room", "publish_threshold",
-        "publish_interval", NULL};
+    static char *keywords[] = {"entries",          "flags", "cq_entries", "skip_owner_break_wait", "publish_threshold",
+                               "publish_interval", NULL};
     struct io_uring_params params;
     unsigned long entries_value = 8;
     unsigned long flags_value = 0;
@@ -211,7 +210,6 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     unsigned int publish_threshold = URING_API_DEFAULT_PUBLISH_THRESHOLD;
     uint64_t publish_interval_ns = 0;
     int skip_owner_break_wait = 1;
-    int make_room = 1;
     PyObject *flags_obj = NULL;
     PyObject *cq_entries_obj = NULL;
     PyObject *threshold_obj = NULL;
@@ -224,8 +222,8 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
      * given, including 0. the C API passes that integer positionally.
      * publish_threshold and publish_interval are the same shape: omitted
      * reads the environment, and an explicit 0 disables that bound. */
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOOppOO", keywords, &entries_value, &flags_obj, &cq_entries_obj,
-                                     &skip_owner_break_wait, &make_room, &threshold_obj, &interval_obj)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOOpOO", keywords, &entries_value, &flags_obj, &cq_entries_obj,
+                                     &skip_owner_break_wait, &threshold_obj, &interval_obj)) {
         return -1;
     }
     if (publish_threshold_value(threshold_obj, &publish_threshold) < 0) {
@@ -294,7 +292,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->next_buf_group = 1;
         self->setup_flags = flags;
         self->owner_thread_id = 0;
-        ring_submission_policy_apply(self, make_room);
+        ring_submission_policy_apply(self);
         self->sq_waitable = false;
         self->skip_owner_break_wait = skip_owner_break_wait != 0;
         self->cqe_queue.items = NULL;
@@ -514,19 +512,6 @@ static PyObject *UringApiRing_get_publish_interval(UringApiRing *self, void *clo
     ns = self->publish_interval_ns;
     Py_END_CRITICAL_SECTION();
     return PyFloat_FromDouble((double)ns / 1000000000.0);
-}
-
-static PyObject *UringApiRing_get_make_room(UringApiRing *self, void *closure) {
-    int enabled;
-
-    (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
-    enabled = self->submission_policy.make_room;
-    Py_END_CRITICAL_SECTION();
-    if (enabled) {
-        Py_RETURN_TRUE;
-    }
-    Py_RETURN_FALSE;
 }
 
 static PyObject *UringApiRing_get_skip_owner_break_wait(UringApiRing *self, void *closure) {
@@ -862,17 +847,14 @@ static PyMethodDef UringApiRing_methods[] = {
      "publish_threshold or publish_interval, and it does "
      "not open wait_idle. An empty queue does not enter. A lone wait() "
      "publishes after its own burst when this thread's publish count moved. "
-     "prepare() only fills. When make_room is on and "
-     "the SQ is full, prepare also flushes to make room. On a lone wait(), "
-     "a send-all next leg flushes even when make_room is off. While "
-     "serve_completions is running that leg follows make_room, the same as "
-     "a caller prepare. The send-all completion copies its conflict FIFO "
-     "the same way, until the next send-all or until the FIFO is empty. "
-     "A failed copy leaves the head queued and raises. "
-     "The library does not complete those parked operations or wait for "
-     "pending_count to reach 0. submit() "
-     "publishes SQEs already in the queue and never raises "
-     "SubmissionQueueFull."},
+     "prepare() fills a free slot. A full SQ enters to take one. A ring "
+     "that cannot hold the op raises RuntimeError before that enter. A "
+     "stuck poller is the same error. A send-all next leg and the FIFO "
+     "copy that completion starts enter the same way. The copy runs until "
+     "the next send-all or until the FIFO is empty. A failed copy leaves "
+     "the head queued and raises. The library does not complete those "
+     "parked operations or wait for pending_count to reach 0. submit() "
+     "publishes SQEs already in the queue."},
     {"serve_completions", (PyCFunction)UringApiRing_serve_completions, METH_NOARGS,
      "Serve completions until stop_serving is called. A kernel wait that "
      "returns without a completion checks pending signals. On a worker "
@@ -904,8 +886,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "immediately. Otherwise making room uses the same stuck RuntimeError as\n"
      "one slot. An SQPOLL queue that is partly full sleeps until both slots\n"
      "are free; the poller wait runs only when the queue is completely full.\n"
-     "SubmissionQueueFull means this call was not allowed to enter and the\n"
-     "ring can hold the pair."},
+     "A full queue submits to free both slots, then both are filled. A\n"
+     "failed enter does not take either new slot and is OSError."},
     {"construct_recv_buf", _PyCFunction_CAST(UringApiRing_construct_recv_buf), URING_API_METH_KEYWORDS,
      "Construct a one-shot provided-buffer recv Completion without reserving an SQE."},
     {"prepare_recv_buf", _PyCFunction_CAST(UringApiRing_prepare_recv_buf), URING_API_METH_KEYWORDS,
@@ -946,13 +928,13 @@ static PyMethodDef UringApiRing_methods[] = {
      "Accepts any constructed Completion, including cancel and poll_remove.\n"
      "Completion.timeout, when set, links a timeout SQE to the filled op.\n"
      "send_all links that same relative timeout again on each later leg.\n"
-     "Both slots are reserved first; a shortfall leaves the queue unchanged.\n"
-     "Returns the number accepted (SQE fills and parks). Does not submit;\n"
-     "wait()/submit() flush (or a full queue flushes when make_room is on and\n"
-     "the SQ is full). Completion.prepared is true only after an SQE fill.\n"
-     "make_room off and a full SQ raises SubmissionQueueFull.\n"
-     "A free slot is still filled. An enter the kernel rejects is OSError.\n"
-     "On error the prefix of the sequence may already be accepted."},
+     "Both slots are reserved first. A ring that cannot hold two raises\n"
+     "RuntimeError before any flush. A full queue submits to free both,\n"
+     "then both are filled. A failed enter does not take either new slot\n"
+     "and is OSError. A stuck poller is RuntimeError. Returns the number\n"
+     "accepted (SQE fills and parks). A free slot is filled without an\n"
+     "enter. Completion.prepared is true only after an SQE fill. On error\n"
+     "the prefix of the sequence may already be accepted."},
     {"prepare_send", _PyCFunction_CAST(UringApiRing_prepare_send), METH_FASTCALL,
      "Construct and prepare a send operation (convenience for construct_send + prepare)."},
     {"prepare_send_all", _PyCFunction_CAST(UringApiRing_prepare_send_all), METH_FASTCALL,
@@ -1201,16 +1183,6 @@ static PyGetSetDef UringApiRing_getset[] = {
      "wait() do not read it. A worker publishes when its sleep would leave "
      "nobody awake. An omitted argument reads "
      "URING_API_PUBLISH_INTERVAL when that variable is set.",
-     NULL},
-    {"make_room", (getter)UringApiRing_get_make_room, NULL,
-     "Fixed at construction (default true). When "
-     "true, prepare submits and waits until it can take a slot. A plain ring "
-     "blocks inside that submit. SQPOLL publishes, then waits for the kernel "
-     "thread to consume a slot. When false, a full SQ raises "
-     "SubmissionQueueFull and does not enter. On a lone wait(), a send-all "
-     "next leg and the FIFO copy that completion starts still flush. While "
-     "serve_completions is running they follow this flag. "
-     "An enter the kernel rejects is OSError.",
      NULL},
     {"skip_owner_break_wait", (getter)UringApiRing_get_skip_owner_break_wait, NULL,
      "Fixed at construction (default true). When true, break_wait() from the thread that "

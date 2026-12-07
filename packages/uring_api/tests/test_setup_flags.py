@@ -527,7 +527,7 @@ def test_sqpoll_wait_publishes_nowait_before_blocking():
         spare.close()
 
 
-def test_sqpoll_full_sq_publishes_to_make_room():
+def test_sqpoll_full_sq_publishes_to_take_a_slot():
     """A full SQ publishes so prepare can take a slot. The next wait() publishes the new SQE."""
 
     require_setup_flags(uring_api.IORING_SETUP_SQPOLL)

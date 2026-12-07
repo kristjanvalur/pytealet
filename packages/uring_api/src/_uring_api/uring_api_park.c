@@ -229,12 +229,9 @@ void stage_a_discharge_close(UringApiRing *self, UringApiCompletion *completion)
 void clear_parked(UringApiRing *self) { fd_table_clear(self); }
 
 static int fill_queued_completion(UringApiRing *self, UringApiCompletion *completion) {
-    /* the send-all completion is the only caller. a lone wait() enters
-     * on a full SQ even when make_room is off. a service thread follows
-     * make_room. a failure leaves the head queued. nothing retries it. */
-    int flush_if_full = ring_housekeeping_flush_if_full(self);
-
-    return prepare_one_constructed_ex(self, completion, 1, flush_if_full, NULL);
+    /* the send-all completion is the only caller. a full SQ enters.
+     * a failure leaves the head queued. nothing retries it. */
+    return prepare_one_constructed_ex(self, completion, 1, NULL);
 }
 
 int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot) {

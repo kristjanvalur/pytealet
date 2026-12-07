@@ -1,12 +1,12 @@
 # Publishing prepared SQEs
 
-`prepare()` fills the submission queue and does not enter. The kernel sees
-that work when something publishes the unpublished tail. There is no switch
-for that. A lone `wait()` always publishes before it sleeps, and `make_room`
-(on by default) publishes when `prepare()` needs a free slot.
+`prepare()` fills a free submission-queue slot and does not enter. The
+kernel sees that work when something publishes the unpublished tail.
+There is no switch for that. A lone `wait()` always publishes before it
+sleeps. A full queue always enters so the new SQE can be filled.
 
-`Ring.submit()` publishes either way. It does not read `make_room`. An
-enter the kernel rejects is `OSError`.
+`Ring.submit()` publishes the unpublished tail. An enter the kernel
+rejects is `OSError`.
 
 Setup flags are not stored on this policy. `IORING_SETUP_SINGLE_ISSUER`
 and `IORING_SETUP_DEFER_TASKRUN` are the caller's contract with the
@@ -70,28 +70,25 @@ arguments read `URING_API_PUBLISH_THRESHOLD` and
 `URING_API_PUBLISH_INTERVAL` when those variables are set. An explicit
 argument wins, including 0. The unit of the interval is seconds.
 
-## Make-room
+## A full queue
 
-`make_room` is what `prepare()` does when the submission queue has no
-free slot. It is not a signal that the kernel is behind on socket
-buffers. The wait is the issuer catching up: inside `submit()` on a
+A full submission queue is not a signal that the kernel is behind on
+socket buffers. `prepare()` publishes the unpublished tail and waits for
+a slot. The wait is the issuer catching up: inside `submit()` on a
 plain ring, and after the publish under `SQPOLL`, until the kernel
 thread has consumed a slot.
 
-With `make_room` on (the default):
-
-- `prepare()` publishes the unpublished tail and waits for a slot. The
-  SQE that did not fit is queued after that publish. An enter the kernel
-  rejects is `OSError`.
-- A send-all next leg on a lone `wait()` uses a stricter rule. A full
-  queue submits that tail and then takes a slot, even when `make_room`
-  is off. There is no caller to retry the leg. While `serve_completions`
-  is running the leg follows `make_room`.
+- `prepare()` publishes that tail and then queues the SQE that did not
+  fit. An enter the kernel rejects is `OSError`.
+- A send-all next leg and a copy off a conflict FIFO do the same. There
+  is no caller to retry the leg.
 - A free slot is filled with no enter, from any thread.
+- A ring that cannot hold the operation raises `RuntimeError` before
+  any enter. A stuck poller is the same error.
 
-With `make_room` off, a full queue raises `SubmissionQueueFull` and does
-not enter. `wait()` still publishes a waitable queue. A linked operation
-and its timeout still reserve both slots together.
+`wait()` still publishes a waitable queue. A linked operation and its
+timeout still reserve both slots together. A shortfall does not take
+the first slot.
 
 ## Library SQEs
 
@@ -106,7 +103,7 @@ Both are waitable fills, so they move the same publish count as a caller
 application is inside that wait, so it will not call `submit()` for a
 leg the wait itself just armed. While `serve_completions` is running
 those SQEs get no separate publish. They go out when the last awake
-thread is about to sleep. A full queue follows `make_room` on that path.
+thread is about to sleep. A full queue enters on that path too.
 
 `io_uring_submit` publishes the whole unpublished tail. An application
 SQE already queued, ahead of the library SQE or behind it, goes out with
@@ -115,12 +112,11 @@ publish.
 
 ## A failed submit is not recoverable
 
-The only submission-queue condition a caller can handle is a full queue
-on their own `prepare()`, and only when `make_room` is off. That raises
-`SubmissionQueueFull` and does not enter. The caller submits and tries
-again.
+A full queue is not a caller error. `prepare()` enters and takes the
+slot. A ring that cannot hold the operation raises `RuntimeError`
+before that enter.
 
-Any other failure to submit is fatal for the ring. `io_uring_submit`
+Any failure to submit is fatal for the ring. `io_uring_submit`
 returning an error is `OSError`, including `EEXIST` when the setup flags
 do not allow this thread to enter. Under `SQPOLL`, a publish that
 returns success while the slot is still taken is retried for a few
@@ -135,12 +131,12 @@ drops them without delivering a result.
 ## Policy fields
 
 `ring_submission_policy_apply` fills `UringApiSubmissionPolicy` from
-`make_room` and `IORING_SETUP_SQPOLL`. Flags that restrict which thread
-may enter are not stored. The same fields apply on every thread.
+`IORING_SETUP_SQPOLL`. Flags that restrict which thread may enter are
+not stored. The same field applies on every thread. A full queue enters
+either way.
 
 | Field | Follows |
 | --- | --- |
-| `make_room` | The constructor. On by default. `ring_policy_on_sq_full`. |
 | `callback_submit` | `END_OF_TURN` under `SQPOLL`, so the lone `wait()` flush also counts a direct nowait. `WHEN_WAITER_HELD` on a plain ring. Nothing reads that value: the flush uses the publish count. The service loop does not read the field. |
 
 `submit()` does not read the policy. A forbidden enter is `OSError` from

@@ -161,36 +161,6 @@ def test_stats_inline_wait_flush_is_waiter():
         writer.close()
 
 
-def test_stats_sq_full_counts_one_failed_peek():
-    require_uring()
-
-    reader, writer = socket.socketpair()
-    try:
-        reader.setblocking(False)
-        writer.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
-            for _ in range(ring.sq_entries):
-                ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
-            filled = _stats(ring)
-            assert filled["sqe"] == ring.sq_entries
-            assert filled["sq_full"] == 0
-            assert filled["submit_main_events"] == 0
-            with pytest.raises(uring_api.SubmissionQueueFull):
-                ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
-            blocked = _stats(ring)
-            assert blocked["sqe"] == ring.sq_entries
-            assert blocked["sq_full"] == 1
-            assert ring.submit() == ring.sq_entries
-            flushed = _stats(ring)
-            assert flushed["sq_full"] == 1
-            assert flushed["submit_main_events"] == 1
-            assert flushed["submit_main_sqes"] == ring.sq_entries
-            assert flushed["submit_worker_events"] == 0
-    finally:
-        reader.close()
-        writer.close()
-
-
 def test_stats_prepare_flush_of_a_full_sq_is_front():
     require_uring()
 
@@ -341,7 +311,7 @@ def test_stats_next_leg_flushes_when_the_sq_is_full():
         def on_complete(completion: object) -> None:
             delivered.append(completion)
 
-        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             ring.callback = on_complete
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
