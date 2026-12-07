@@ -136,7 +136,6 @@ class Ring:
         self,
         entries: int = 8,
         flags: int = IORING_SETUP_SQPOLL,
-        auto_submit: bool = True,
         cq_entries: int | None = None,
         skip_owner_break_wait: bool = True,
         make_room: bool = True,
@@ -155,8 +154,6 @@ class Ring:
     def closed(self) -> bool: ...
     @property
     def running(self) -> bool: ...
-    @property
-    def auto_submit(self) -> bool: ...
     @property
     def make_room(self) -> bool: ...
     @property

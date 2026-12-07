@@ -86,7 +86,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         return NULL;
     }
     self->setup_flags = 0;
-    ring_submission_policy_apply(self, 1, 1);
+    ring_submission_policy_apply(self, 1);
     self->sq_waitable = false;
     self->skip_owner_break_wait = true;
     return (PyObject *)self;
@@ -199,15 +199,9 @@ static int publish_interval_value(PyObject *interval_obj, uint64_t *out) {
 }
 
 int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
-    static char *keywords[] = {"entries",
-                               "flags",
-                               "auto_submit",
-                               "cq_entries",
-                               "skip_owner_break_wait",
-                               "make_room",
-                               "publish_threshold",
-                               "publish_interval",
-                               NULL};
+    static char *keywords[] = {
+        "entries",          "flags", "cq_entries", "skip_owner_break_wait", "make_room", "publish_threshold",
+        "publish_interval", NULL};
     struct io_uring_params params;
     unsigned long entries_value = 8;
     unsigned long flags_value = 0;
@@ -216,7 +210,6 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     unsigned int flags;
     unsigned int publish_threshold = URING_API_DEFAULT_PUBLISH_THRESHOLD;
     uint64_t publish_interval_ns = 0;
-    int auto_submit = 1;
     int skip_owner_break_wait = 1;
     int make_room = 1;
     PyObject *flags_obj = NULL;
@@ -231,9 +224,8 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
      * given, including 0. the C API passes that integer positionally.
      * publish_threshold and publish_interval are the same shape: omitted
      * reads the environment, and an explicit 0 disables that bound. */
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOpOppOO", keywords, &entries_value, &flags_obj, &auto_submit,
-                                     &cq_entries_obj, &skip_owner_break_wait, &make_room, &threshold_obj,
-                                     &interval_obj)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOOppOO", keywords, &entries_value, &flags_obj, &cq_entries_obj,
+                                     &skip_owner_break_wait, &make_room, &threshold_obj, &interval_obj)) {
         return -1;
     }
     if (publish_threshold_value(threshold_obj, &publish_threshold) < 0) {
@@ -302,7 +294,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->next_buf_group = 1;
         self->setup_flags = flags;
         self->owner_thread_id = 0;
-        ring_submission_policy_apply(self, auto_submit, make_room);
+        ring_submission_policy_apply(self, make_room);
         self->sq_waitable = false;
         self->skip_owner_break_wait = skip_owner_break_wait != 0;
         self->cqe_queue.items = NULL;
@@ -502,19 +494,6 @@ static PyObject *UringApiRing_get_running(UringApiRing *self, void *closure) {
 
 static PyObject *UringApiRing_pending_count(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     return PyLong_FromUnsignedLong(ring_pending_count(self));
-}
-
-static PyObject *UringApiRing_get_auto_submit(UringApiRing *self, void *closure) {
-    int enabled;
-
-    (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
-    enabled = self->submission_policy.auto_submit;
-    Py_END_CRITICAL_SECTION();
-    if (enabled) {
-        Py_RETURN_TRUE;
-    }
-    Py_RETURN_FALSE;
 }
 
 static PyObject *UringApiRing_get_publish_threshold(UringApiRing *self, void *closure) {
@@ -842,8 +821,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "nobody awake: a serve_completions thread, a non-owner wait_idle, and a\n"
      "non-owner break_wait NOP. The whole tail goes out, including a\n"
      "nowait-only queue and a send-all next leg. An empty queue does not\n"
-     "enter. auto_submit, publish_threshold, and publish_interval are not\n"
-     "consulted. submit_sq_full is a make-room flush because the submission\n"
+     "enter. publish_threshold and publish_interval are not consulted.\n"
+     "submit_sq_full is a make-room flush because the submission\n"
      "queue had no free slot, on any thread.\n"
      "sqes/events is the average batch. sqe is not the sum of submit_*_sqes:\n"
      "the difference is SQEs not yet published.\n\n"
@@ -868,10 +847,11 @@ static PyMethodDef UringApiRing_methods[] = {
      "filling a parked "
      "send-all next-leg. prepare_* fills SQEs; call submit() when "
      "you want them to run, or rely on wait() which flushes a caller prepare "
-     "first when auto_submit is true (default). A send-all next leg, and a "
-     "copy off a per-fd FIFO, are published from that wait "
-     "even when auto_submit is false. An application SQE already queued "
-     "can go out with that publish. A setup flag the kernel rejects is OSError. "
+     "before the first reap when the queue holds a waitable SQE, and again "
+     "after a burst when this thread's publish count moved. SQPOLL also "
+     "publishes a nowait-only tail. A send-all next leg, and a copy off a "
+     "per-fd FIFO, go out with that publish. A setup flag the kernel rejects "
+     "is OSError. "
      "A serve_completions thread publishes the whole tail only when its "
      "sleep would leave nobody awake. A blocking wait_idle uses that same "
      "loop and drops the count for each sleep, then puts it back on wake. "
@@ -879,9 +859,9 @@ static PyMethodDef UringApiRing_methods[] = {
      "publish. A zero timeout does not, "
      "and a callback that is still running does not either. That includes a "
      "nowait-only queue and a send-all next leg. It does not read "
-     "auto_submit, publish_threshold, or publish_interval, and it does "
+     "publish_threshold or publish_interval, and it does "
      "not open wait_idle. An empty queue does not enter. A lone wait() "
-     "still consults auto_submit and publishes after its own burst. "
+     "publishes after its own burst when this thread's publish count moved. "
      "prepare() only fills. When make_room is on and "
      "the SQ is full, prepare also flushes to make room. On a lone wait(), "
      "a send-all next leg flushes even when make_room is off. While "
@@ -1171,7 +1151,7 @@ static PyMethodDef UringApiRing_methods[] = {
      "unique-waiter slot as wait(). A peek that does not enter does not fail a setup "
      "flag. An enter the kernel rejects is OSError."},
     {"wait", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,
-     "If auto_submit is on, flush prepared SQEs, then wait for ready completions "
+     "Flush prepared SQEs, then wait for ready completions "
      "with the given timeout. A plain ring flushes before the first reap only "
      "when the queue holds a waitable SQE. A direct nowait stays queued until "
      "submit(), a full SQ, or a later waitable flush. SQPOLL publishes an "
@@ -1188,10 +1168,7 @@ static PyMethodDef UringApiRing_methods[] = {
      "nowait under SQPOLL. A burst that prepared nothing does not enter. A "
      "blocking or timed wait that delivered nothing, and was not a break_wait, "
      "parks again after that flush. "
-     "With auto_submit off that repark still happens when the burst filled "
-     "housekeeping (a send-all next leg, or a parked copy). A caller prepare "
-     "stays unpublished unless make_room or that housekeeping publish copies "
-     "a tail it is already on. wait() does not flush merely because the "
+     "wait() does not flush merely because the "
      "queue is full. A timed "
      "wait keeps its original deadline and parks again with the time still "
      "left. A peek still returns."},
@@ -1212,15 +1189,6 @@ static PyGetSetDef UringApiRing_getset[] = {
      "True after the host has blocked in wait_idle with a timeout other than zero, "
      "or has called note_driver_waiting(True). Stays true. A zero timeout does not set it.",
      NULL},
-    {"auto_submit", (getter)UringApiRing_get_auto_submit, NULL,
-     "Fixed at construction (default true). Independent of make_room. "
-     "When true, a lone wait() publishes a caller prepare before the "
-     "first reap and after its own burst. When false, that prepare stays "
-     "unpublished until submit(), unless make_room or a housekeeping "
-     "publish on that lone wait copies a tail it is already on. "
-     "Housekeeping is a send-all next leg, or a copy off a per-fd FIFO. "
-     "A serve_completions thread does not read this flag.",
-     NULL},
     {"publish_threshold", (getter)UringApiRing_get_publish_threshold, NULL,
      "Fixed at construction (default 0). Stored only: the service loop "
      "and a lone wait() do not read it. A worker publishes when its sleep "
@@ -1235,7 +1203,7 @@ static PyGetSetDef UringApiRing_getset[] = {
      "URING_API_PUBLISH_INTERVAL when that variable is set.",
      NULL},
     {"make_room", (getter)UringApiRing_get_make_room, NULL,
-     "Fixed at construction (default true). Independent of auto_submit. When "
+     "Fixed at construction (default true). When "
      "true, prepare submits and waits until it can take a slot. A plain ring "
      "blocks inside that submit. SQPOLL publishes, then waits for the kernel "
      "thread to consume a slot. When false, a full SQ raises "

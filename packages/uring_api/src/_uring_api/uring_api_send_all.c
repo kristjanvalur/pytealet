@@ -60,11 +60,9 @@ int send_all_fill_sqe(UringApiRing *self, UringApiCompletion *completion, struct
 }
 
 void send_all_commit_leg(UringApiRing *self, UringApiCompletion *completion, int later_leg) {
-    /* the caller did not prepare this SQE. note it as housekeeping so
-     * the flush publishes when this thread's flag is set. a later leg
-     * is a real send, including one filled after abandon. */
+    /* a later leg is a real send, including one filled after abandon.
+     * sqe_set_completion already moved the publish count. */
     if (later_leg) {
-        ring_note_housekeeping_sqe();
         ring_note_next_leg(self);
     }
 }

@@ -749,8 +749,8 @@ static int apply_ready_cqe(UringApiRing *self, const UringApiStagedCQE *staged, 
 }
 
 static int wait_flush_pending_sqes(UringApiRing *self, unsigned char kind);
-static int driver_flush_if_prepared(UringApiRing *self, uint64_t prepared_at, uint64_t internal_at);
-static int wait_flush_keeping_error(UringApiRing *self, uint64_t prepared_at, uint64_t internal_at);
+static int driver_flush_if_prepared(UringApiRing *self, uint64_t prepared_at);
+static int wait_flush_keeping_error(UringApiRing *self, uint64_t prepared_at);
 
 /* The kernel timeout is relative and is not written back. Remember the
  * caller's deadline and, before parking again, store only the time left. */
@@ -802,7 +802,6 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
     struct timespec deadline;
     int have_deadline = 0;
     uint64_t prepared_at = 0;
-    uint64_t internal_at = 0;
 
     /* every Ring.wait() that reaches the reap, including an empty return.
      * an internal retry is the same call: it does not count again. */
@@ -838,10 +837,8 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
 
         /* this burst's handling: callbacks, a send-all leg, a parked fill.
          * solo wait submits when the publish count moves. a service thread
-         * does not read it. internal_at is housekeeping this burst filled:
-         * a next leg, or a parked copy. */
+         * does not read it. */
         prepared_at = ring_thread_publish_sqes();
-        internal_at = ring_thread_housekeeping_sqes();
 
         for (;;) {
             UringApiStagedCQE staged;
@@ -871,7 +868,7 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
                     /* packaging can queue a copy and then fail. that copy
                      * still belongs to this burst's flush. */
                     ring_note_wait_burst(&self->stats.wait_front_events, &self->stats.wait_front_cqes, harvested);
-                    (void)wait_flush_keeping_error(self, prepared_at, internal_at);
+                    (void)wait_flush_keeping_error(self, prepared_at);
                     Py_XDECREF(exc_type);
                     Py_XDECREF(exc_value);
                     Py_XDECREF(exc_tb);
@@ -888,7 +885,7 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
             /* same flush as the success path. the callback error stays
              * the one wait() raises. */
             PyErr_Restore(exc_type, exc_value, exc_tb);
-            (void)wait_flush_keeping_error(self, prepared_at, internal_at);
+            (void)wait_flush_keeping_error(self, prepared_at);
             return NULL;
         }
         /* submit what this burst filled. the send-all completion already
@@ -896,18 +893,15 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
          * waitable SQE, SQPOLL also for a direct nowait. a burst that
          * prepared nothing does not enter. peek returns after this, so a
          * leg filled here is not left for the next wait(). */
-        if (driver_flush_if_prepared(self, prepared_at, internal_at) < 0) {
+        if (driver_flush_if_prepared(self, prepared_at) < 0) {
             return NULL;
         }
         /* nothing user-visible, and not a break_wait (wake NOP, or the
          * sticky latch when the reaper was not yet inside io_uring_enter).
          * park again. the post-burst flush already published this thread's
          * SQEs. a timed wait keeps the original deadline and parks with the
-         * time still left; if that has run out it returns. auto_submit off
-         * still reparks when this burst filled housekeeping: the caller is
-         * inside this wait and will not submit() for that leg. */
-        if (timeout_kind != URING_API_WAIT_PEEK && delivered == 0 && !saw_wake && !from_sticky &&
-            (ring_policy_before_reap(self) || ring_thread_housekeeping_sqes() != internal_at)) {
+         * time still left; if that has run out it returns. */
+        if (timeout_kind != URING_API_WAIT_PEEK && delivered == 0 && !saw_wake && !from_sticky) {
             if (have_deadline && !wait_timeout_remaining(timeout, &deadline)) {
                 Py_RETURN_NONE;
             }
@@ -931,8 +925,7 @@ static int wait_flush_should_publish(UringApiRing *self) {
 
 /*
  * Flush prepared SQEs so lazy-queued ops can complete.
- * Skipped unless this thread's before_reap policy flag is set.
- * A normal ring also skips when sq_waitable is clear. A direct close,
+ * A normal ring skips when sq_waitable is clear. A direct close,
  * shutdown, or poll_remove does not set it, and neither does a nowait
  * cancel of a recv_multishot with no_deliver_multi. Any other cancel
  * does. A nowait op copied out of a conflict FIFO
@@ -943,11 +936,6 @@ static int wait_flush_should_publish(UringApiRing *self) {
 static int wait_flush_pending_sqes(UringApiRing *self, unsigned char kind) {
     unsigned char saved_kind;
     int ret = 0;
-
-    if (!ring_policy_before_reap(self)) {
-        /* policy off: leave pending SQEs for submit() */
-        return 0;
-    }
 
     Py_BEGIN_CRITICAL_SECTION(self);
     /* main: before the first reap. worker: serve_completions harvest
@@ -967,29 +955,14 @@ static int wait_flush_pending_sqes(UringApiRing *self, unsigned char kind) {
 /* Driver handled a burst. prepared_at is the publish count from before that
  * handling. The send-all completion already copied its FIFO. Submit when
  * the publish count moved. A plain ring moves it for a waitable SQE.
- * SQPOLL also moves it for a direct nowait. Housekeeping filled in the
- * burst still publishes when auto_submit is off. An empty burst does not
- * enter. Does not use the service-waiter role or the host-asleep latch.
- * 0 if nothing was required, -1 on error. */
-static int driver_flush_if_prepared(UringApiRing *self, uint64_t prepared_at, uint64_t internal_at) {
+ * SQPOLL also moves it for a direct nowait. A next leg and a parked copy
+ * are waitable fills, so they move the count and this publish copies the
+ * whole unpublished tail. An empty burst does not enter. Does not use the
+ * service-waiter role or the host-asleep latch. 0 if nothing was required,
+ * -1 on error. */
+static int driver_flush_if_prepared(UringApiRing *self, uint64_t prepared_at) {
     unsigned char saved_kind;
     int ret = 0;
-    int end_of_turn = self->submission_policy.callback_submit == URING_API_CALLBACK_SUBMIT_END_OF_TURN;
-
-    /* before_reap is the non-SQPOLL post-burst flush. END_OF_TURN is the
-     * SQPOLL one, and it also runs when before_reap is on. auto_submit
-     * off skips both. housekeeping still publishes the whole tail,
-     * including an application SQE already queued. */
-    if (!ring_policy_before_reap(self) && !end_of_turn) {
-        Py_BEGIN_CRITICAL_SECTION(self);
-        if (ring_check_open(self) < 0) {
-            ret = -1;
-        } else {
-            ret = ring_flush_internal_since(self, internal_at);
-        }
-        Py_END_CRITICAL_SECTION();
-        return ret;
-    }
 
     Py_BEGIN_CRITICAL_SECTION(self);
     saved_kind = ring_submit_kind_push(self, URING_API_SUBMIT_MAIN);
@@ -1006,7 +979,7 @@ static int driver_flush_if_prepared(UringApiRing *self, uint64_t prepared_at, ui
 /* Burst flush while wait() is already failing. A flush error is
  * unraisable so the callback or packaging error stays the result.
  * -1 when an error is set on return. */
-static int wait_flush_keeping_error(UringApiRing *self, uint64_t prepared_at, uint64_t internal_at) {
+static int wait_flush_keeping_error(UringApiRing *self, uint64_t prepared_at) {
     PyObject *err_type = NULL;
     PyObject *err_value = NULL;
     PyObject *err_tb = NULL;
@@ -1016,7 +989,7 @@ static int wait_flush_keeping_error(UringApiRing *self, uint64_t prepared_at, ui
     if (had) {
         PyErr_Fetch(&err_type, &err_value, &err_tb);
     }
-    if (driver_flush_if_prepared(self, prepared_at, internal_at) < 0) {
+    if (driver_flush_if_prepared(self, prepared_at) < 0) {
         if (had) {
             PyErr_WriteUnraisable((PyObject *)self);
         } else {
@@ -1032,17 +1005,16 @@ static int wait_flush_keeping_error(UringApiRing *self, uint64_t prepared_at, ui
 
 /*
  * Wait order (lazy submit):
- *  1. If auto_submit is on and sq_waitable is set, flush prepared SQEs
+ *  1. Flush prepared SQEs when sq_waitable is set
  *     (no-op if the SQ is empty or nothing waitable is queued). A setup
  *     flag that forbids that enter is OSError. SQPOLL calls
  *     io_uring_submit here, including for a direct nowait, before the
  *     wait blocks. Liburing copies the tail when its head is behind. A
  *     cancel is waitable unless it is nowait and the target is a
  *     recv_multishot with no_deliver_multi. Callers need not
- *     ring.submit() first for that work. If auto_submit is off, caller
- *     prepares stay unpublished unless housekeeping publishes a tail
- *     they are already on. A send-all next leg, or a copy off a per-fd
- *     FIFO, is still published.
+ *     ring.submit() first for that work. A send-all next leg, or a
+ *     copy off a per-fd FIFO, is a waitable fill and goes out with
+ *     the same publish.
  *  2. Drain with the caller's timeout (blocking / timed / peek). liburing's
  *     wait_cqe peeks the CQ before entering the kernel when CQEs are ready.
  *  3. After handling a burst, submit if this thread's publish count moved
@@ -1903,8 +1875,8 @@ static unsigned char service_submit_kind(UringApiRing *self) {
     return URING_API_SUBMIT_WORKER;
 }
 
-/* One publish of the unpublished tail. Does not read auto_submit, the
- * per-thread publish count, publish_threshold, or publish_interval.
+/* One publish of the unpublished tail. Does not read the per-thread
+ * publish count, publish_threshold, or publish_interval.
  * A plain ring with an empty SQ does not enter. Caller does not hold
  * cqe_mu. make_room is a separate enter at prepare time. */
 static int service_publish(UringApiRing *self) {

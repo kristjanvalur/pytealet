@@ -35,28 +35,6 @@ def test_ring_submit_flushes_prepared_ops():
         writer.close()
 
 
-def test_wait_does_not_flush_when_auto_submit_off():
-    require_uring()
-
-    reader, writer = socket.socketpair()
-    try:
-        reader.setblocking(False)
-        writer.setblocking(False)
-        with uring_api.Ring(auto_submit=False) as ring:
-            buf = bytearray(3)
-            pending = ring.prepare_recv(reader.fileno(), buf, 0, object())
-            writer.send(b"xyz")
-            assert wait_batch(ring, 0.05) == []
-            assert pending.prepared is True
-            assert ring.submit() >= 1
-            batch = wait_batch(ring, 1.0)
-            assert pending in batch
-            assert bytes(buf) == b"xyz"
-    finally:
-        reader.close()
-        writer.close()
-
-
 def test_wait_submits_a_lone_cancel_of_an_ordinary_recv():
     """A nowait cancel of an ordinary recv is waitable. The next wait submits it."""
 
@@ -230,23 +208,14 @@ def test_cancel_is_lazy_like_other_submits():
         writer.close()
 
 
-def test_auto_submit_is_fixed_at_construction():
+def test_make_room_is_fixed_at_construction():
     require_uring()
 
     with uring_api.Ring() as ring:
-        assert ring.auto_submit is True
         assert ring.make_room is True
-        with pytest.raises(AttributeError):
-            ring.auto_submit = False
         with pytest.raises(AttributeError):
             ring.make_room = False
-    with uring_api.Ring(auto_submit=False) as ring:
-        assert ring.auto_submit is False
-        assert ring.make_room is True
-        with pytest.raises(AttributeError):
-            ring.auto_submit = True
     with uring_api.Ring(make_room=False) as ring:
-        assert ring.auto_submit is True
         assert ring.make_room is False
         with pytest.raises(AttributeError):
             ring.make_room = True
@@ -266,7 +235,7 @@ def test_make_room_off_raises_submission_queue_full():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
             pending = _fill_sq_with_recv(ring, reader)
             assert len(pending) == ring.sq_entries
             with pytest.raises(uring_api.SubmissionQueueFull, match="no submission queue entries available"):
@@ -290,7 +259,7 @@ def test_prepare_batch_stops_at_sq_full_when_make_room_off():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
             ops = [ring.construct_recv(reader.fileno(), bytearray(1), 0, i) for i in range(ring.sq_entries + 2)]
             with pytest.raises(uring_api.SubmissionQueueFull):
                 ring.prepare(ops)
@@ -309,11 +278,10 @@ def test_prepare_batch_stops_at_sq_full_when_make_room_off():
         pytest.param(None, id="sqpoll-default"),
     ],
 )
-def test_make_room_submits_a_full_sq_when_auto_submit_is_off(ring_flags: int | None):
-    """A full SQ submits to free a slot. The new SQE stays until submit().
+def test_make_room_leaves_the_new_sqe_for_wait(ring_flags: int | None):
+    """A full SQ submits to free a slot. wait() publishes the SQE that then fits.
 
-    auto_submit is off, so wait() does not publish that leftover. Plain and
-    SQPOLL both block inside prepare until a slot exists.
+    Plain and SQPOLL both block inside prepare until a slot exists.
     """
 
     require_uring()
@@ -322,7 +290,7 @@ def test_make_room_submits_a_full_sq_when_auto_submit_is_off(ring_flags: int | N
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        kwargs: dict[str, object] = {"entries": 2, "auto_submit": False}
+        kwargs: dict[str, object] = {"entries": 2}
         if ring_flags is not None:
             kwargs["flags"] = ring_flags
         with uring_api.Ring(**kwargs) as ring:
@@ -335,15 +303,15 @@ def test_make_room_submits_a_full_sq_when_auto_submit_is_off(ring_flags: int | N
             assert made["submit_sq_full_sqes"] == ring.sq_entries
             assert made["submit_main_sqes"] == 0
             assert wait_batch(ring, 0) == []
-            assert ring.stats()["submit_main_sqes"] == 0
-            assert ring.submit() == 1
+            assert ring.stats()["submit_main_sqes"] == 1
+            assert ring.submit() == 0
     finally:
         reader.close()
         writer.close()
 
 
-def test_auto_submit_on_still_raises_when_make_room_is_off():
-    """Strategic publish stays on. A full SQ still raises until the caller submits."""
+def test_make_room_off_raises_until_the_caller_submits():
+    """A full SQ raises. wait() still publishes the queued SQEs."""
 
     require_uring()
 
@@ -352,7 +320,6 @@ def test_auto_submit_on_still_raises_when_make_room_is_off():
         reader.setblocking(False)
         writer.setblocking(False)
         with uring_api.Ring(entries=2, flags=0, make_room=False) as ring:
-            assert ring.auto_submit is True
             pending = _fill_sq_with_recv(ring, reader)
             with pytest.raises(uring_api.SubmissionQueueFull, match="no submission queue entries available"):
                 ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
@@ -366,7 +333,7 @@ def test_auto_submit_on_still_raises_when_make_room_is_off():
         writer.close()
 
 
-def test_auto_submit_on_flushes_when_sq_full():
+def test_full_sq_flushes_to_make_room():
     require_uring()
 
     reader, writer = socket.socketpair()
@@ -374,7 +341,6 @@ def test_auto_submit_on_flushes_when_sq_full():
         reader.setblocking(False)
         writer.setblocking(False)
         with uring_api.Ring(entries=2) as ring:
-            assert ring.auto_submit is True
             _fill_sq_with_recv(ring, reader)
             extra = ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
             assert extra.prepared is True

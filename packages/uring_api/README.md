@@ -152,16 +152,14 @@ the tail when its sleep would leave nobody awake. A blocking `wait_idle`
 uses that same loop and drops the count for each sleep. With no service
 thread it is the only participant, so those sleeps publish. A worker
 leaves the tail queued while the host is still outside `wait_idle`. The next
-leg is not a publish of its own. A lone `wait()` still publishes the leg from this thread's
-publish count, and it still publishes housekeeping when `auto_submit`
-is off. A full
+leg is not a publish of its own. A lone `wait()` publishes the leg when
+this thread's publish count moved. A full
 SQ with `make_room` on enters to take a slot. An enter the kernel rejects
 is `OSError`. With `make_room` off that prepare raises
-`SubmissionQueueFull` and does not enter. With `auto_submit` off, `wait()` does not
-publish a caller `prepare` on its own. It does publish housekeeping from
-every thread: a send-all next leg, and a copy off a per-fd
-queue. A full submission queue submits to free a slot when `make_room`
-is on (the default), including when `auto_submit` is off. That
+`SubmissionQueueFull` and does not enter. `wait()` publishes a caller
+`prepare` when the queue holds a waitable SQE. A send-all next leg, and a
+copy off a per-fd queue, go out with that publish. A full submission
+queue submits to free a slot when `make_room` is on (the default). That
 publish copies the whole unpublished tail, so a caller SQE already queued goes
 out with it. The contract is [Auto-submit](docs/AUTO_SUBMIT.md).
 
@@ -182,10 +180,9 @@ full SQ does not raise for send/close on that fd. The send-all completion
 copies the FIFO until the next send-all is active or it is empty. On a
 lone `wait()` a full queue enters even when `make_room` is off. While
 workers are running the copy and a send-all next leg follow `make_room`.
-`io_uring_enter` follows
-`auto_submit` for a caller prepare. A lone `wait()` still publishes a
-send-all next leg, and a copy off a per-fd queue, even if `auto_submit`
-is off. An application SQE
+`wait()` publishes a caller prepare when the queue is waitable, and
+`make_room` enters when that prepare finds a full SQ. A lone `wait()`
+publishes a send-all next leg, and a copy off a per-fd queue. An application SQE
 already on that tail can go out with them. An enter the kernel rejects is
 `OSError`. That failure is unrecoverable: `wait()` raises or the worker
 stops, and the application exits. A conflict-FIFO head that did not fit
@@ -218,8 +215,8 @@ That path does not enter.
 
 **Lazy submit:** `prepare_*` / nowait helpers (including cancel and poll_remove)
 only fill SQEs. Work becomes kernel-visible when you call `ring.submit()`,
-when **`auto_submit` is on (the default) and `wait()` flushes** (a plain ring
-when the queue is already waitable; `SQPOLL` for any unpublished tail), when
+when `wait()` flushes (a plain ring when the queue is already waitable;
+`SQPOLL` for any unpublished tail), when
 `make_room` is on and prepare hits a full SQ, or when handling a burst moved
 this thread's publish count. A cancel sets `sq_waitable`, so the next
 `wait()` submits it, unless that cancel is nowait **and** its target is a
@@ -240,27 +237,22 @@ publish. A zero timeout does not. A thread inside a
 callback counts too. That covers a direct close, shutdown, or
 poll_remove, a next send, and a send-all leg. One enter submits the
 tail that has built up. An empty queue does not enter on a plain ring.
-`auto_submit` is not consulted. The publish does not open `wait_idle`.
+The publish does not open `wait_idle`.
 `prepare()` only fills, so several operations from one callback share
 that enter. While the driving thread is outside `wait_idle`, workers
 leave the tail queued for `submit()` or for that later sleep.
-`auto_submit=False` means a lone `wait()` does not publish a caller
-`prepare()` on its own. A service thread still publishes when it is
-the last thread awake.
-`make_room`
-is independent and stays on unless you pass `make_room=False`, so a full
-SQ still submits from `prepare()`. Set
-`Ring(..., auto_submit=False, make_room=False)` so `prepare()`
-raises `SubmissionQueueFull` instead of flushing, and so `wait()`
-leaves caller-prepared SQEs unsubmitted until you call `submit()`. A lone
-`wait()` still publishes a send-all next leg, and a copy off a per-fd
-queue, and a caller SQE already queued can go out with that publish.
+`make_room` stays on unless you pass `make_room=False`, so a full SQ
+still submits from `prepare()`. `Ring(..., make_room=False)` makes
+`prepare()` raise `SubmissionQueueFull` instead of flushing. `wait()`
+still publishes a waitable queue. A lone `wait()` publishes a send-all
+next leg, and a copy off a per-fd queue, and a caller SQE already queued
+can go out with that publish.
 While workers are running those SQEs wait for the same publish as the
 rest of the tail. An enter the kernel rejects is `OSError`.
 A free slot is still filled. `Ring.prepare(...)` returns
-the number of entries successfully prepared (SQE fills and parks). With
-`auto_submit` on, do not call `submit()` before every `wait()` — wait does
-that. With completion workers parked only on `wait_idle`, the issuer still
+the number of entries successfully prepared (SQE fills and parks). Do not
+call `submit()` before every `wait()` — wait does that. With completion
+workers parked only on `wait_idle`, the issuer still
 flushes before that park (workers never call `wait()`).
 
 After a lone `wait()` handles a burst it submits when this thread's publish count
@@ -450,7 +442,7 @@ the fd is still delivered. An `AF_UNIX` listener rejects the option.
 Multishot first-leg numbering is `completion.sequence`. Python
 `construct_*_multishot` / `prepare_*_multishot` take an optional last
 positional `base_sequence=0` after `user_data` so the index is set before
-the SQE is filled (needed when auto_submit or SQPOLL can complete before
+the SQE is filled (needed when SQPOLL or another thread can complete before
 the caller runs another statement). `prepare_recv_multishot` is
 `fd, buf_group, flags=0, user_data=None, base_sequence=0`. Setting
 `completion.sequence` after construct still works; do not set it after
@@ -649,7 +641,7 @@ and does not take either slot until both are free. If `sq_entries` is less
 than two, that prepare raises `RuntimeError` immediately: the queue cannot
 hold the pair, so this is not a dead poller and nothing is submitted.
 `SubmissionQueueFull` is only the case where this call was not allowed to
-enter (`auto_submit` off, or not the submit thread) and the ring is large
+enter (`make_room` off) and the ring is large
 enough to hold the request.
 
 ## Checking Availability
@@ -966,7 +958,7 @@ fits). A service thread publishes the unpublished tail only when its
 condvar wait or its kernel reap would leave nobody awake. `wait_idle`
 uses those same sleeps. With no service thread it is the only
 participant, so each blocking sleep publishes. A callback that is still
-running stays in the count too. `auto_submit` is not consulted.
+running stays in the count too.
 An empty queue does not enter on a plain ring. A host `prepare` while
 the reaper is already in `wait_cqe` still needs `submit()`, or the next
 last-awake publish, to become kernel-visible. A send-all next leg filled
@@ -1075,14 +1067,11 @@ The capsule currently exposes:
 - `ring_set_nowait_error_handler()` and `ring_submit()` (flush prepared SQEs).
     Tagged nowait is `completion_set_skip_all` then `ring_prepare`; error-only
     delivery is `completion_set_skip_success` then `ring_prepare` (no dedicated C
-    nowait slots). `ring_auto_submit` reads `Ring.auto_submit`.
-    `ring_make_room` reads `Ring.make_room`. `ring_new` leaves both on.
-    The flags are independent. Python `Ring(make_room=False)` raises
-    `SubmissionQueueFull` from a full SQ instead of flushing.
-    `Ring(auto_submit=False)` still makes room. A lone `wait()` does not publish
-    a caller prepare on its own. A `serve_completions` thread still publishes
-    the whole tail when its sleep would leave nobody awake, including when
-    `auto_submit` is off. See `docs/AUTO_SUBMIT.md`.
+    nowait slots). `ring_make_room` reads `Ring.make_room`. `ring_new` leaves
+    it on. Python `Ring(make_room=False)` raises `SubmissionQueueFull` from a
+    full SQ instead of flushing. A lone `wait()` still publishes a waitable
+    queue. A `serve_completions` thread publishes the whole tail when its
+    sleep would leave nobody awake. See `docs/AUTO_SUBMIT.md`.
     There is no C accessor for that policy.
     `ring_stats()` fills `UringApiRingStats` with the same counters as `Ring.stats()`.
 

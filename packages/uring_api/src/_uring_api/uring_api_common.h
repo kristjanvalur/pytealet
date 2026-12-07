@@ -233,7 +233,7 @@ struct UringApiFdSlot {
     struct UringApiFdSlot *hash_next;
 };
 
-/* solo wait() publish rule. auto_submit must also be on.
+/* solo wait() publish rule.
  * service threads do not read this. they publish only when the
  * unblocked count would hit zero, and an empty publish does not
  * enter on a plain ring.
@@ -242,46 +242,37 @@ struct UringApiFdSlot {
  * END_OF_TURN: SQPOLL. the solo flush publishes when the count moved,
  * including a direct nowait. publishing that tail is not an
  * io_uring_enter from this thread. */
-enum {
-    URING_API_CALLBACK_SUBMIT_OFF = 0,
-    URING_API_CALLBACK_SUBMIT_WHEN_WAITER_HELD = 1,
-    URING_API_CALLBACK_SUBMIT_END_OF_TURN = 2
-};
+enum { URING_API_CALLBACK_SUBMIT_WHEN_WAITER_HELD = 1, URING_API_CALLBACK_SUBMIT_END_OF_TURN = 2 };
 
 /* automatic io_uring_enter decisions. ring_submission_policy_apply fills
- * this from auto_submit, make_room, and SQPOLL. the same flags apply on
- * every thread. setup flags such as SINGLE_ISSUER and DEFER_TASKRUN are
- * not read here: a thread that must not enter finds out from
- * io_uring_enter, as OSError. a path that does not enter does not raise.
- * before_reap follows auto_submit and is the lone wait() flush. on_sq_full
- * follows make_room. the two are independent and both default on.
- * service threads ignore both. they publish when cqe_unblocked would
- * hit zero, which includes the driving thread until it parks.
- * SQPOLL uses the same lone-wait points. io_uring_submit copies the tail
- * and the kernel thread issues. callback_submit is END_OF_TURN in that
- * mode, so a direct nowait moves the solo publish count.
+ * this from make_room and SQPOLL. the same flags apply on every thread.
+ * setup flags such as SINGLE_ISSUER and DEFER_TASKRUN are not read here:
+ * a thread that must not enter finds out from io_uring_enter, as OSError.
+ * a path that does not enter does not raise. on_sq_full follows make_room
+ * and defaults on. a lone wait() always publishes before it sleeps: a
+ * plain ring does that when the queue holds a waitable SQE, and again
+ * after a burst when this thread's publish count moved. SQPOLL publishes
+ * an unpublished tail at those points, including a nowait-only queue.
+ * service threads ignore make_room for that sleep. they publish when
+ * cqe_unblocked would hit zero, which includes the driving thread until
+ * it parks. callback_submit is END_OF_TURN under SQPOLL, so a direct
+ * nowait moves the solo publish count.
  * a full SQ with make_room off returns
- * without entering and the caller raises SubmissionQueueFull. a lone
- * wait() publishes before the first reap, and again after a burst when
- * this thread's publish count moved. under SQPOLL that before-reap
- * publish includes a nowait-only queue. liburing copies the
- * tail when its userspace head is behind and skips the enter when that
- * copy published nothing. a plain ring moves the count for a waitable
- * SQE. SQPOLL also moves it for a direct nowait. submit stats
+ * without entering and the caller raises SubmissionQueueFull. liburing
+ * copies the tail when its userspace head is behind and skips the enter
+ * when that copy published nothing. a plain ring moves the count for a
+ * waitable SQE. SQPOLL also moves it for a direct nowait. submit stats
  * in that mode count sqe_tail minus liburing's userspace head, not SQEs
- * the kernel thread has not issued. housekeeping is a next leg, or a
- * copy off a per-fd FIFO. on a lone wait() both flush when the SQ is
- * full even if make_room is off, and the post-burst publish ignores
- * auto_submit. that publish copies the whole unpublished tail, so an
- * application SQE already queued can ride along. while
- * serve_completions is running they follow make_room, the same as a
- * caller prepare, and go out on the service publish. the send_all
- * completion is the only FIFO drain. a failed copy leaves the head
- * queued and raises. the library does not complete those parked ops.
- * see docs/AUTO_SUBMIT.md. */
+ * the kernel thread has not issued. a next leg, or a copy off a per-fd
+ * FIFO, is a waitable fill, so the post-burst publish includes it and
+ * any application SQE already queued. on a lone wait() both flush when
+ * the SQ is full even if make_room is off. while serve_completions is
+ * running they follow make_room, the same as a caller prepare, and go
+ * out on the service publish. the send_all completion is the only FIFO
+ * drain. a failed copy leaves the head queued and raises. the library
+ * does not complete those parked ops. see docs/AUTO_SUBMIT.md. */
 typedef struct UringApiSubmissionPolicy {
-    bool auto_submit;
-    /* prepare submits to free a slot. independent of auto_submit. */
+    /* prepare submits to free a slot. */
     bool make_room;
     unsigned char callback_submit;
 } UringApiSubmissionPolicy;
@@ -396,7 +387,7 @@ struct UringApiRing {
     unsigned long long owner_thread_id;
     bool delivery_stop_requested;
     bool initialized;
-    /* automatic enters. filled from auto_submit, make_room, and the setup flags. */
+    /* automatic enters. filled from make_room and the setup flags. */
     UringApiSubmissionPolicy submission_policy;
     /* SQ holds an SQE the next wait() should submit. set when a Completion
      * is attached to an SQE, and when a cancel is queued, except a nowait

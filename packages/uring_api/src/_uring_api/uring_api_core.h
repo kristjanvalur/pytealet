@@ -117,16 +117,6 @@ void sqe_set_completion(UringApiRing *self, struct io_uring_sqe *sqe, PyObject *
  * Monotonic for the life of the thread. Shared by every ring the thread
  * touches. */
 void ring_note_publish_sqe(UringApiRing *self, int waitable);
-/* One housekeeping SQE this thread filled: a send-all next leg, or a
- * copy off a per-fd FIFO (the leg notes itself). A direct
- * prepare() does not move this count. The lone wait() post-burst
- * flush reads it and publishes the whole unpublished tail, so an
- * application SQE already queued can ride along. A service thread
- * does not: that SQE waits for the idle, threshold, or interval
- * publish. Monotonic for the life of the thread. Shared by every
- * ring the thread touches. */
-void ring_note_housekeeping_sqe(void);
-uint64_t ring_thread_housekeeping_sqes(void);
 uint64_t ring_thread_publish_sqes(void);
 UringApiCompletion *cqe_get_completion(UringApiRing *self, struct io_uring_cqe *cqe);
 unsigned int ring_sq_entries(UringApiRing *self);
@@ -138,21 +128,18 @@ void ring_pending_inc(UringApiRing *self);
 void ring_pending_dec(UringApiRing *self);
 unsigned int ring_pending_count(UringApiRing *self);
 int ring_check_open(UringApiRing *self);
-/* Fill submission_policy from auto_submit, make_room, and SQPOLL.
- * Called from init. The same flags apply on every thread. auto_submit
- * and make_room are independent. SINGLE_ISSUER and DEFER_TASKRUN are
- * not stored: io_uring_enter reports a forbidden enter as OSError. */
-void ring_submission_policy_apply(UringApiRing *self, int auto_submit, int make_room);
+/* Fill submission_policy from make_room and SQPOLL. Called from init.
+ * The same flags apply on every thread. SINGLE_ISSUER and DEFER_TASKRUN
+ * are not stored: io_uring_enter reports a forbidden enter as OSError.
+ * A lone wait() always publishes before it sleeps. */
+void ring_submission_policy_apply(UringApiRing *self, int make_room);
 /* 1 when that automatic enter is enabled. Same answer on every thread.
- * Quiet: never sets an exception. Explicit submit() does not use these.
- * on_sq_full follows make_room. before_reap follows auto_submit and is
- * the lone wait() flush. Service threads do not read it: they publish
- * when cqe_unblocked would hit zero. A next leg or
- * a parked copy on the lone wait() path is always published; that
- * enter is not one of these flags. On the service path both follow
- * make_room. */
+ * Quiet: never sets an exception. Explicit submit() does not use this.
+ * on_sq_full follows make_room. Service threads do not read it: they
+ * publish when cqe_unblocked would hit zero. A next leg or a parked
+ * copy on the lone wait() path still enters on a full SQ; that enter
+ * is not this flag. On the service path both follow make_room. */
 int ring_policy_on_sq_full(UringApiRing *self);
-int ring_policy_before_reap(UringApiRing *self);
 /* Flush pending SQEs. Allows zero submitted. Returns 0 or -1 with exception.
  * When submitted_out is non-NULL, adds the batch. A normal ring adds
  * io_uring_submit's return (unsubmitted SQEs). SQPOLL always calls
@@ -172,14 +159,6 @@ int ring_sqpoll_drain_published(UringApiRing *self);
 void ring_read_stats(UringApiRing *self, UringApiRingStats *out);
 int receive_wait_begin(UringApiRing *self);
 void receive_wait_end(UringApiRing *self);
-/* Caller holds the ring CS. Publish when this handler filled a housekeeping
- * SQE (ring_note_housekeeping_sqe since internal_at). The lone wait()
- * drain calls this. A service thread does not. Ignores auto_submit and
- * the waiter gates. The publish copies the whole unpublished tail,
- * including an application SQE already queued. A direct prepare does not
- * move the count. 0 if nothing was required, -1 on submit error
- * (including a setup flag the kernel rejects). */
-int ring_flush_internal_since(UringApiRing *self, uint64_t internal_at);
 /* Caller holds the ring CS. 1 when this housekeeping fill may enter on a
  * full SQ even if make_room is off: a lone wait(), or no service running.
  * 0 while serve_completions is running. The fill then follows make_room,

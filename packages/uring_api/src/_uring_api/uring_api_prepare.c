@@ -747,12 +747,10 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
         /* direct nowait cancel sets this in try_direct_cancel_nowait. a
          * cancel that had to park is filled here, still without a Completion*
          * on the SQE, so sqe_set_completion does not see it.
-         * a parked close, shutdown, or poll_remove is housekeeping. the
-         * copy notes the internal count, and auto_submit off publishes
-         * that tail. sq_waitable is what makes auto_submit on publish it
-         * from wait(). a direct nowait of those ops does not set
-         * sq_waitable: nothing is waiting on the ack. the cared count
-         * still moves for that direct nowait when the ring is SQPOLL. */
+         * a parked close, shutdown, or poll_remove sets sq_waitable, so
+         * the wait that copies it publishes the tail. a direct nowait of
+         * those ops does not: nothing is waiting on the ack. the cared
+         * count still moves for that direct nowait when the ring is SQPOLL. */
         {
             int waitable = 0;
 

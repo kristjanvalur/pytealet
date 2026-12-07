@@ -28,7 +28,7 @@ lazy batching.**
 
 `prepare()` fills a kernel SQE immediately when it can. `submit()` calls
 `io_uring_submit`. That kernel queue is the lazy batch. A full queue follows
-`make_room`, which is independent of `auto_submit` and on by default. When
+`make_room`, which is on by default. When
 it is on, `prepare()` flushes and then takes a slot. An enter the kernel
 rejects is `OSError`. When it is off, `prepare()` raises
 `SubmissionQueueFull` and does not enter.
@@ -77,7 +77,7 @@ serialisation, not SQ backpressure.
 
 Same fd=5 except the recv, which is full-duplex and does not conflict.
 `prepare()` fills SQEs as it goes. `make_room` decides whether a full SQ
-flushes or raises. `auto_submit` does not.
+flushes or raises.
 
 **1. `prepare(send_all A)` (1 MiB)**
 
@@ -97,7 +97,7 @@ busy[5]:     A
 
 Close is parked (fd busy). Recv is not a conflict, so it joins A in the SQ.
 
-**3. `submit()`** (or wait with `auto_submit` on)
+**3. `submit()`** (or `wait()`)
 
 Kernel sees the send-all first leg and the recv. **Close is not published.**
 
@@ -200,7 +200,7 @@ No, not for the existing lazy path, and not enough of a win for the new
 conflict FIFO.
 
 The kernel SQ **already is** the cyclic array of pending SQEs. `prepare()`
-fills one in place (and `auto_submit` flushes if it is full); `submit()`
+fills one in place (and `make_room` flushes if it is full); `submit()`
 publishes. Do not add a second userspace SQE array or a ring-wide Completion
 list in front of it.
 
@@ -342,8 +342,8 @@ Nowait cancel `-ENOENT` / `-EALREADY` stay silent.
 
 ### When the conflict FIFO drains
 
-`prepare()` of a **non-busy** fd still fills an SQE immediately (`auto_submit`
-/ SQ-full unchanged).
+`prepare()` of a **non-busy** fd still fills an SQE immediately (SQ-full
+behaviour unchanged).
 
 The send-all completion drains that fd’s conflict FIFO. It copies until
 the next send-all is active or the FIFO is empty, and a full queue
@@ -435,9 +435,9 @@ no service thread it is the only participant, so the sleep publishes.
 It does not enter just because the leg was filled. A full SQ on that
 sole `wait_idle` still enters, the same as a lone `wait()`. Inline `wait()` submits
 a continuation this thread filled during the burst before it returns.
-With `auto_submit` off those automatic points stay off for a caller
-prepare. A lone `wait()` still publishes a next leg, and a copy off a
-per-fd queue. That publish can take an application SQE already on the
+A lone `wait()` publishes a caller prepare when the queue is waitable,
+and it publishes a next leg and a copy off a per-fd queue with that
+same enter. That publish can take an application SQE already on the
 tail with it. `wait()` then keeps
 reaping if that publish armed a leg and the burst delivered nothing. An
 enter the kernel rejects is `OSError`.
@@ -647,7 +647,7 @@ ring critical section already serialises who writes an SQE.
    batch limit.
 3. **Conflict check at `prepare()`.** If the fd is send-all-busy and the op
    conflicts, park on that fd’s FIFO; otherwise `get_sqe_try` and prep
-   (`auto_submit` unchanged).
+   (`make_room` unchanged).
 4. **Conflict FIFO holds Completions**, published later by the same
    `prepare_one_constructed` path.
 5. **Per-fd FIFO** + continuation slot. Next-leg is not a second FIFO entry.

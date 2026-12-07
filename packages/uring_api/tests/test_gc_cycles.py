@@ -422,7 +422,7 @@ def test_parked_conflict_completion_is_collected_with_the_ring():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        ring = uring_api.Ring(entries=8, flags=0, auto_submit=False)
+        ring = uring_api.Ring(entries=8, flags=0)
         marker = Marker()
         marker_ref = weakref.ref(marker)
         # unpublished send_all makes the fd busy. the second send stays on the fifo.
@@ -452,7 +452,7 @@ def test_parked_nowait_close_is_collected_with_the_ring():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        ring = uring_api.Ring(entries=8, flags=0, auto_submit=False)
+        ring = uring_api.Ring(entries=8, flags=0)
         ring.prepare_send_all(writer.fileno(), b"hello")
         marker = Marker()
         marker_ref = weakref.ref(marker)
@@ -481,7 +481,7 @@ def test_conflict_park_ref_drops_when_the_send_completes():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        ring = uring_api.Ring(entries=8, flags=0, auto_submit=False)
+        ring = uring_api.Ring(entries=8, flags=0)
         first_marker = Marker()
         parked_marker = Marker()
         first_ref = weakref.ref(first_marker)

@@ -2121,8 +2121,8 @@ def test_single_issuer_worker_leaves_the_tail_while_the_host_is_awake():
         right.close()
 
 
-def test_single_issuer_auto_submit_off_wait_idle_publish_is_eexist():
-    """A sole wait_idle publishes when it sleeps, even with auto_submit off.
+def test_single_issuer_wait_idle_publish_is_eexist():
+    """A sole wait_idle on another thread publishes when it sleeps.
 
     ``SINGLE_ISSUER`` rejects that non-owner enter. The SQE stays unpublished.
     """
@@ -2143,7 +2143,7 @@ def test_single_issuer_auto_submit_off_wait_idle_publish_is_eexist():
             except BaseException as exc:
                 errors.append(exc)
 
-        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, auto_submit=False)
+        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER)
         ring.callback = lambda _completion: None
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
         waiter = threading.Thread(target=run)

@@ -139,23 +139,6 @@ def test_sticky_silent_burst_does_not_retry():
         send_writer.close()
 
 
-def test_infinite_wait_does_not_retry_when_submit_is_not_allowed():
-    require_uring()
-
-    send_reader, send_writer = socket.socketpair()
-    try:
-        send_writer.setblocking(False)
-        with uring_api.Ring(auto_submit=False) as ring:
-            _prepare_silent_send(ring, send_writer.fileno())
-            ring.submit()
-            started = time.monotonic()
-            assert _wait_on_thread(ring, 1.0) == []
-            assert time.monotonic() - started < 1.0
-    finally:
-        send_reader.close()
-        send_writer.close()
-
-
 def test_timed_wait_retries_a_silent_cqe_until_delivery():
     require_uring()
 

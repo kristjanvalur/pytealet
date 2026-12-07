@@ -250,11 +250,8 @@ int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot) {
             if (fill_ret != 0) {
                 return -1;
             }
-            /* a copy off this FIFO is housekeeping on a lone wait().
-             * a service thread does not publish it for that note.
-             * a next leg notes itself in send_all_commit_leg and is
-             * not queued here. */
-            ring_note_housekeeping_sqe();
+            /* a next leg notes itself in send_all_commit_leg and is
+             * not queued here. the fill moved the publish count. */
         }
         completion = fd_table_fifo_pop(slot);
         completion_clear_bit(completion, URING_API_C_CONFLICT_QUEUED);

@@ -207,12 +207,12 @@ typedef struct UringApi_CAPI {
      * additional CQEs are drained with zero wait before return/delivery.
      * timeout < 0 blocks indefinitely, timeout == 0 performs a non-blocking peek,
      * and timeout > 0 waits for at most that many seconds.
-     * When auto_submit is on, flushes prepared SQEs first. When off, caller
-     * prepares stay unpublished unless a housekeeping publish copies a
-     * tail they are already on. On a lone wait(), a send-all next leg, or
-     * a copy off a per-fd FIFO, is still published. A service thread
-     * publishes that SQE with the rest of the tail. An enter the kernel
-     * rejects is OSError.
+     * Flushes prepared SQEs first. A plain ring does that when the queue
+     * holds a waitable SQE. SQPOLL publishes an unpublished tail, including
+     * a nowait-only queue. On a lone wait(), a send-all next leg, or a
+     * copy off a per-fd FIFO, goes out with that publish. A service thread
+     * publishes the tail when its sleep would leave nobody awake. An enter
+     * the kernel rejects is OSError.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);
 
@@ -242,14 +242,6 @@ typedef struct UringApi_CAPI {
      * stores the number submitted in *submitted (may be 0) and returns 0.
      */
     int (*ring_submit)(PyObject *ring, int *submitted);
-
-    /* Read the value fixed at Ring construction. ring_new leaves it on.
-     * Independent of make_room. When false, a lone wait() does not publish a
-     * caller prepare on its own. That wait still publishes a send-all next
-     * leg, and a copy off a per-fd FIFO. An application SQE already queued
-     * can go out with that publish, and with a make_room flush. A service
-     * thread publishes the tail at its own bounds either way. */
-    int (*ring_auto_submit)(PyObject *ring, int *value);
 
     /* Waitable Completions still in flight, plus one per link-timeout CQE
      * not yet consumed (same as Ring.pending_count()). Includes waitable
@@ -287,7 +279,7 @@ typedef struct UringApi_CAPI {
      * prepare links a timeout SQE. Returns 0, or -1 with an exception. */
     int (*completion_arm_link_timeout)(PyObject *completion, const UringApiTimespec *timeout);
     /* Read the value fixed at Ring construction. ring_new leaves it on.
-     * Independent of auto_submit. When true, prepare submits and waits
+     * When true, prepare submits and waits
      * until it can take a slot. When false, a full SQ raises
      * SubmissionQueueFull and does not enter. On a lone wait(), a send-all
      * next leg and the FIFO copy that completion starts still flush.

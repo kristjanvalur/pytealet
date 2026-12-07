@@ -172,14 +172,8 @@ void sqe_set_completion(UringApiRing *self, struct io_uring_sqe *sqe, PyObject *
  * outer count. Resetting to 0 at each callback would do that. Shared by
  * every ring this thread touches; the snapshot delta is still this handler.
  * publish: a plain ring moves it for a waitable SQE. SQPOLL also moves it
- * for a direct nowait. housekeeping: a send-all next leg, or a copy off
- * a per-fd FIFO. A direct prepare does not move that one. */
+ * for a direct nowait. */
 static _Thread_local uint64_t thread_publish_sqes;
-static _Thread_local uint64_t thread_housekeeping_sqes;
-
-void ring_note_housekeeping_sqe(void) { thread_housekeeping_sqes++; }
-
-uint64_t ring_thread_housekeeping_sqes(void) { return thread_housekeeping_sqes; }
 
 void ring_note_publish_sqe(UringApiRing *self, int waitable) {
     if (!waitable && (self->setup_flags & IORING_SETUP_SQPOLL) == 0) {
@@ -357,26 +351,19 @@ int ring_check_open(UringApiRing *self) {
     return 0;
 }
 
-void ring_submission_policy_apply(UringApiRing *self, int auto_submit, int make_room) {
+void ring_submission_policy_apply(UringApiRing *self, int make_room) {
     UringApiSubmissionPolicy *policy = &self->submission_policy;
-    int enabled = auto_submit != 0;
     int sqpoll = (self->setup_flags & IORING_SETUP_SQPOLL) != 0;
-    /* make_room is independent of auto_submit. both default on.
-     * a plain ring blocks inside the submit syscall. SQPOLL publishes,
-     * then waits for the kernel thread to consume a slot. the caller
-     * sees one wait either way. SINGLE_ISSUER and DEFER_TASKRUN are
-     * not consulted. a forbidden io_uring_enter is OSError. */
-    int room = make_room != 0;
-    /* lone wait() uses the publish count. under SQPOLL, END_OF_TURN
-     * also counts a direct nowait. service threads do not read
-     * callback_submit: they publish when cqe_unblocked would hit zero. */
-    int end_of_turn = enabled && sqpoll;
-
-    policy->auto_submit = enabled;
-    policy->make_room = room;
-    if (!enabled) {
-        policy->callback_submit = URING_API_CALLBACK_SUBMIT_OFF;
-    } else if (end_of_turn) {
+    /* make_room defaults on. a plain ring blocks inside the submit
+     * syscall. SQPOLL publishes, then waits for the kernel thread to
+     * consume a slot. the caller sees one wait either way.
+     * SINGLE_ISSUER and DEFER_TASKRUN are not consulted. a forbidden
+     * io_uring_enter is OSError. lone wait() always publishes before
+     * it sleeps. under SQPOLL, END_OF_TURN also counts a direct nowait.
+     * service threads do not read callback_submit: they publish when
+     * cqe_unblocked would hit zero. */
+    policy->make_room = make_room != 0;
+    if (sqpoll) {
         policy->callback_submit = URING_API_CALLBACK_SUBMIT_END_OF_TURN;
     } else {
         policy->callback_submit = URING_API_CALLBACK_SUBMIT_WHEN_WAITER_HELD;
@@ -384,8 +371,6 @@ void ring_submission_policy_apply(UringApiRing *self, int auto_submit, int make_
 }
 
 int ring_policy_on_sq_full(UringApiRing *self) { return self->submission_policy.make_room; }
-
-int ring_policy_before_reap(UringApiRing *self) { return self->submission_policy.auto_submit; }
 
 /* SQEs liburing will copy on the next submit. sqe_head is the last tail it
  * published. caller holds the ring CS. this does not read ktail or khead. */
@@ -496,28 +481,6 @@ int ring_housekeeping_flush_if_full(UringApiRing *self) {
         return 0;
     }
     return 1;
-}
-
-int ring_flush_internal_since(UringApiRing *self, uint64_t internal_at) {
-    unsigned char saved_kind;
-    unsigned char kind;
-    int flush_ret;
-
-    if (ring_thread_housekeeping_sqes() == internal_at) {
-        return 0;
-    }
-    /* lone wait() only. a service thread does not call this.
-     * auto_submit does not cover these. a setup flag the kernel
-     * rejects comes back as OSError. */
-    if (self->owner_thread_id != 0 && self->owner_thread_id == (unsigned long long)PyThread_get_thread_ident()) {
-        kind = URING_API_SUBMIT_MAIN;
-    } else {
-        kind = URING_API_SUBMIT_WORKER;
-    }
-    saved_kind = ring_submit_kind_push(self, kind);
-    flush_ret = ring_flush_pending(self, NULL);
-    ring_submit_kind_pop(self, saved_kind);
-    return flush_ret;
 }
 
 bool delivery_is_running_locked(UringApiRing *self) { return self->receive_state == URING_API_RECEIVE_DELIVERING; }

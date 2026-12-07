@@ -12,7 +12,7 @@ and `break_wait_from_other_thread` live in `helpers.py`.
 - `test_setup_flags.py`: `IORING_SETUP_SINGLE_ISSUER` and `IORING_SETUP_DEFER_TASKRUN`. A forbidden `io_uring_enter` is `OSError` (`EEXIST`). A path that does not enter does not raise.
 - `test_ring_lifecycle.py`: ring create/close, `pending_count`, and invalid-parameter handling
 - `test_ring_stats.py`: `Ring.stats()` SQ/CQ and submit-path counters
-- `test_lazy_submit.py`: `submit()`, `auto_submit`, and `SubmissionQueueFull`
+- `test_lazy_submit.py`: `submit()`, `make_room`, and `SubmissionQueueFull`
 - `test_ring_socket.py`: socket/datagram send/recv, accept, connect, cancel, shutdown, close
 - `test_ring_poll.py`: poll, multishot poll, and poll remove
 - `test_ring_cq_ready.py`: `Ring.poll()` CQ-ready wait (does not harvest)

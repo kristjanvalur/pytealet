@@ -694,7 +694,7 @@ def test_abortive_nowait_close_leaves_linger_unset_when_the_sq_is_full():
     fd = sock.detach()
     try:
         reader.setblocking(False)
-        with uring_api.Ring(entries=8, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=8, flags=0, make_room=False) as ring:
             for _ in range(ring.sq_entries):
                 ring.prepare_recv(reader.fileno(), bytearray(1))
             with pytest.raises(uring_api.SubmissionQueueFull):
@@ -712,7 +712,7 @@ def test_abortive_close_link_timeout_sets_linger_only_after_prepare():
     reader, writer = connected_tcp_pair()
     fd = writer.detach()
     try:
-        with uring_api.Ring(entries=1, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=1, flags=0, make_room=False) as ring:
             pending = ring.construct_close(fd, abortive=True)
             pending.timeout = 1.0
             with pytest.raises(RuntimeError, match="sq_entries is 1"):

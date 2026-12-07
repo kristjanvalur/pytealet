@@ -577,7 +577,7 @@ There are two different queue-pressure failure modes:
 - the completion queue is too small and completions can overflow.
 
 The current native prepare path (`get_sqe_try`) handles the first case according
-to `Ring.make_room` (default true, independent of `auto_submit`): flush
+to `Ring.make_room` (default true): flush
 already-prepared SQEs when the SQ is full, then retry. With
 `IORING_SETUP_SQPOLL`, if a slot is still unavailable it waits for the
 poller (with a timeout). If a slot still cannot be obtained after that, it
