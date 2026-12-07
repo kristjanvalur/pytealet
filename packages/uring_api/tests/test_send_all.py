@@ -1749,7 +1749,7 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
             close = ring.construct_close(writer.fileno())
             assert ring.prepare(close) == 1
             assert close.prepared is False
-            parked_result: list[bool] = []
+            parked_result: list[object] = []
             parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
             parked.start()
             park_deadline = time.monotonic() + 1.0
@@ -2028,7 +2028,7 @@ def test_auto_submit_off_worker_publishes_fd_queue_copy(ring_flags: int | None):
             worker = threading.Thread(target=ring.serve_completions)
             worker.start()
             wait_until_running(ring)
-            parked_result: list[bool] = []
+            parked_result: list[object] = []
             parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
             parked.start()
             park_deadline = time.monotonic() + 1.0
@@ -2089,7 +2089,7 @@ def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | No
             worker = threading.Thread(target=ring.serve_completions)
             worker.start()
             wait_until_running(ring)
-            parked_result: list[bool] = []
+            parked_result: list[object] = []
             parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
             parked.start()
             park_deadline = time.monotonic() + 1.0
@@ -2197,7 +2197,7 @@ def test_worker_next_leg_flushes_when_sq_full():
                 ring.prepare_recv(idle_r.fileno(), bytearray(1))
             # sole reaper: this sleep publishes the full SQ. the next
             # leg then fits, and the same thread reaps it.
-            parked_result: list[bool] = []
+            parked_result: list[object] = []
             parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
             threads: list[threading.Thread] = []
             parked.start()

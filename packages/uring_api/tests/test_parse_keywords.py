@@ -34,7 +34,7 @@ def test_ring_wait_idle_accepts_timeout_keyword():
 
     with uring_api.Ring() as ring:
         ring.callback = lambda _completion: None
-        assert ring.wait_idle(timeout=0) is False
+        ring.wait_idle(timeout=0)
 
 
 def test_ring_poll_accepts_timeout_keyword():

@@ -934,8 +934,8 @@ A service thread publishes a direct nowait when it goes idle. A lone
 `serve_completions()`. While workers are running the caller competes
 for the harvest and runs callbacks. With no service thread it is the
 sole reaper, and the receive slot stays held so a service thread
-cannot start until the call returns. It returns on `break_wait` or
-the timeout. Blocking sleeps are 100ms slices, so `SIGINT` raises
+cannot start until the call returns. It returns `None` on `break_wait`
+or the timeout. Blocking sleeps are 100ms slices, so `SIGINT` raises
 `KeyboardInterrupt` without one long kernel wait, including when
 `timeout` is `None`. A handler that returns does not end the call.
 Many threads may call `break_wait()`, but only one host may be in
@@ -1071,7 +1071,7 @@ The capsule currently exposes:
     `completion_set_sequence()`, `completion_result()`, and
     `completion_kind()` for native completion inspection. Kind values match
     `URING_API_COMPLETION_KIND_*` in `uring_api_completion_kinds.h` and
-    `CompletionKind` in Python; `ring_wait_idle()` reaps with the service threads when they are running, and is the sole reaper until `break_wait` or the timeout when they are not;
+    `CompletionKind` in Python; `ring_wait_idle()` reaps with the service threads when they are running, and is the sole reaper until `break_wait` or the timeout when they are not. It returns 0 either way;
 - `ring_set_nowait_error_handler()` and `ring_submit()` (flush prepared SQEs).
     Tagged nowait is `completion_set_skip_all` then `ring_prepare`; error-only
     delivery is `completion_set_skip_success` then `ring_prepare` (no dedicated C

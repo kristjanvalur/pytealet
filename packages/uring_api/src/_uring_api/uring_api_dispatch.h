@@ -27,8 +27,8 @@ PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS);
  * timeout, -1 on error. */
 int UringApiRing_host_park(UringApiRing *self, const double *timeout_ptr);
 /* wait_idle entry. Same reap loop with or without service threads.
- * With none, this thread is the sole reaper. Returns 1 if break_wait
- * signalled, 0 on timeout, -1 on error. */
+ * With none, this thread is the sole reaper. Returns 0, or -1 on error.
+ * break_wait and the timeout both return 0. */
 int UringApiRing_wait_idle_impl(UringApiRing *self, const double *timeout_ptr);
 PyObject *UringApiRing_note_driver_waiting(UringApiRing *self, PyObject *arg);
 PyObject *UringApiRing_get_driver_waiting(UringApiRing *self, void *closure);

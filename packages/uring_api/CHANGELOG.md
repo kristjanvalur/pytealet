@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ``wait_idle()`` competes with ``serve_completions()`` for the harvest
   and runs callbacks. With no service thread it is the sole reaper, and
   ``serve_completions()`` cannot start until the call returns. It
-  returns on ``break_wait`` or the timeout. A ``break_wait()`` from the
+  returns ``None`` on ``break_wait`` or the timeout. A ``break_wait()`` from the
   creating thread sets that leave flag when the thread is already inside
   ``wait_idle()``. Before the call, and while another thread is the
   waiter, it still does nothing. A call from any other thread sets the
@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- ``wait_idle()`` returns ``None``. ``break_wait`` and the timeout are the
+  same return. A signal handler that raises still propagates. The C
+  slot ``ring_wait_idle`` no longer writes a signalled flag. The capsule
+  ABI stays 1.
 - ``wait_idle()`` is the service reap loop even when no worker is
   running. The caller is then the sole reaper and holds the receive
   slot until it returns. Sleeps are capped at 100ms so a signal can

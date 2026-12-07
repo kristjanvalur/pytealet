@@ -420,7 +420,7 @@ def test_unique_waiter_flushes_prepared_ops(ring_flags: int | None):
             buf = bytearray(2)
             pending = ring.prepare_recv(reader.fileno(), buf, 0, object())
             writer.send(b"ok")
-            assert ring.wait_idle(2.0) is True
+            ring.wait_idle(2.0)
             assert pending in delivered
             assert bytes(buf) == b"ok"
     finally:

@@ -1153,7 +1153,7 @@ static PyMethodDef UringApiRing_methods[] = {
      "It leaves on break_wait or when timeout elapses. Blocking sleeps "
      "are sliced to 100ms so a signal can be checked between them. SIGINT raises "
      "KeyboardInterrupt. A handler that returns does not end the call. "
-     "Returns True if break_wait signalled, False on timeout. "
+     "Returns None. break_wait and the timeout are the same return. "
      "Requires a delivery callback. "
      "At most one of wait() and wait_idle() can be in the loop. "
      "A timeout of None or greater than zero latches driver_blocks. A zero timeout "

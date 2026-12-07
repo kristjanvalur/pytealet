@@ -297,7 +297,7 @@ def test_stats_parked_waiter_submits_send_all_next_leg():
 
                 drainer = threading.Thread(target=drain)
                 drainer.start()
-                assert ring.wait_idle(2.0) is True
+                ring.wait_idle(2.0)
                 drainer.join(1.0)
             finally:
                 ring.note_driver_waiting(False)
@@ -349,7 +349,7 @@ def test_stats_next_leg_flushes_when_the_sq_is_full():
                 ring.prepare_recv(idle_r.fileno(), bytearray(1))
             # sole reaper: the sleep publishes the full SQ, then this
             # thread reaps. the next leg then fits.
-            parked_result: list[bool] = []
+            parked_result: list[object] = []
             parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
             parked.start()
             park_deadline = time.monotonic() + 1.0

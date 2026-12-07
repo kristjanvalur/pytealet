@@ -172,15 +172,11 @@ int UringApiCapi_RingPoll(PyObject *ring, double timeout, int *ready) {
                                   timeout_kind == URING_API_WAIT_TIMEOUT ? &timeout_value : NULL, ready);
 }
 
-int UringApiCapi_RingWaitIdle(PyObject *ring, double timeout, int *signaled) {
+int UringApiCapi_RingWaitIdle(PyObject *ring, double timeout) {
     UringApiRing *self;
     const double *timeout_ptr;
 
     if (!ring_type_check(ring)) {
-        return -1;
-    }
-    if (!signaled) {
-        PyErr_SetString(PyExc_ValueError, "signaled must not be NULL");
         return -1;
     }
     self = (UringApiRing *)ring;
@@ -193,12 +189,9 @@ int UringApiCapi_RingWaitIdle(PyObject *ring, double timeout, int *signaled) {
     } else {
         timeout_ptr = &timeout;
     }
-    int waited = UringApiRing_wait_idle_impl(self, timeout_ptr);
-
-    if (waited < 0) {
+    if (UringApiRing_wait_idle_impl(self, timeout_ptr) < 0) {
         return -1;
     }
-    *signaled = waited;
     return 0;
 }
 

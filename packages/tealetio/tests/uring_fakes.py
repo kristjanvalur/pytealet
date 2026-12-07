@@ -475,22 +475,18 @@ class _FakeUringRing:
     def driver_blocks(self) -> bool:
         return self._driver_blocks
 
-    def wait_idle(self, timeout: float | None = None) -> bool:
-        """Park until ``break_wait`` (matches ``uring_api.Ring.wait_idle``)."""
+    def wait_idle(self, timeout: float | None = None) -> None:
+        """Park until ``break_wait``. Returns None, as ``Ring.wait_idle`` does."""
 
         if self.closed:
             raise RuntimeError("ring is closed")
         if timeout != 0:
             self._driver_blocks = True
         if timeout == 0:
-            if self._idle_event.is_set():
-                self._idle_event.clear()
-                return True
-            return False
-        woke = self._idle_event.wait(timeout=timeout)
-        if woke:
             self._idle_event.clear()
-        return woke
+            return
+        if self._idle_event.wait(timeout=timeout):
+            self._idle_event.clear()
 
     def submit(self) -> int:
         """Flush prepared SQEs (no-op for fakes that arm work at prepare_*)."""

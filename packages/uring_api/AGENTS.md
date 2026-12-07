@@ -559,7 +559,7 @@ get_sqe_try/re-validate protocol across prepare).
   waiter role. `poll()` does not enter the loop. While workers are running,
   `wait()` joins as another participant (a deadline and a leave flag, not a
   service worker). `wait_idle()` joins the same way: it competes for the
-  harvest, runs callbacks, and leaves on `break_wait` or its timeout.
+  harvest, runs callbacks, and returns `None` on `break_wait` or its timeout.
   Its condvar and kernel sleeps are 100ms slices so `SIGINT` can raise
   between them. `pthread_cond_wait` does not return `EINTR`;
   `io_uring_wait_cqe` does, and a service thread checks signals on that
