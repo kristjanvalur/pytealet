@@ -42,27 +42,37 @@ the bit. The same op copied out of a conflict FIFO does.
 
 ## The awake count
 
-A `serve_completions` thread publishes the unpublished tail only when its
-sleep would leave nobody awake. The count, `cqe_unblocked`, lives under
+A `serve_completions` thread publishes the unpublished tail when its
+sleep lands on the publish floor. The count, `cqe_unblocked`, lives under
 the same mutex as the completion condvar. It starts at 1 for the driving
 thread. Each service thread adds one on entry and drops it on the way
 out. A thread drops it while blocked in that condvar or in the kernel
 reap, and puts it back when it wakes.
 
+The floor, `min_sleeping`, starts at 1. The driving thread is counted,
+and it is not a sleeper yet, so the last worker publishes. The first
+`wait_idle` with a timeout other than zero drops the floor to 0 before
+that call sleeps, and leaves it there. After that, a sleep publishes
+only when it would leave nobody awake. A zero timeout does not drop the
+floor. `poll()` does not either, and `poll()` does not submit.
+`note_driver_waiting` does not move the floor.
+
 While workers are running, a blocking `wait_idle` is one of those
 threads, with or without service threads. With no service thread that
-call is the only participant, so the drop publishes. A zero timeout is a
-poll and does not. A thread inside a callback is still awake.
+call is the only participant, so the drop publishes. A thread inside a
+callback is still awake.
 
 One enter covers that tail, including a nowait-only queue and a send-all
-next leg. An empty publish does not enter on a plain ring. While the
-driving thread is outside `wait_idle`, the count stays at least 1, so a
-worker leaves the tail queued. The host's `submit()`, or the sleep that
-would leave nobody awake, publishes it.
+next leg. An empty publish does not enter on a plain ring. After the
+floor has dropped, a worker leaves the tail queued while the driving
+thread is awake. The host's `submit()`, or the sleep that lands on the
+floor, publishes it.
 
-A driving thread that only polls never drops its count, so workers never
-publish. That is the Qt case, where the host calls `poll` and never
-`wait_idle`. A later switch can take that thread out of the count.
+A driving thread that only polls, and has no workers, never sleeps, so
+nothing is published. That driver calls `submit()`. With workers, and
+before any blocking `wait_idle`, the last worker publishes. SQEs the
+host prepares after those workers are already asleep still wait for
+`submit()`, or for a later sleep.
 
 ## A full queue
 

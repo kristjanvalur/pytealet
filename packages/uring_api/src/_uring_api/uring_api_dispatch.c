@@ -1476,18 +1476,18 @@ static int claim_is_ready(UringApiRing *self, const struct cqe_claim_view *view)
 }
 
 /* Mutex is held. Drop this thread out of cqe_unblocked and, when that
- * hits zero, publish before the cond_wait. 0: caller waits, count stays
- * down. 1: caller loops, count restored, predicate changed during the
- * publish. -1: publish failed, count restored, mutex still held, an
- * exception is set. The GIL is not held on entry. */
+ * lands on min_sleeping, publish before the cond_wait. 0: caller waits,
+ * count stays down. 1: caller loops, count restored, predicate changed
+ * during the publish. -1: publish failed, count restored, mutex still
+ * held, an exception is set. The GIL is not held on entry. */
 static int claim_prepare_sleep(UringApiRing *self, const struct cqe_claim_view *view) {
     int publish;
     PyGILState_STATE gstate;
     int rc;
 
-    assert(self->cqe_unblocked > 0);
+    assert(self->cqe_unblocked > self->min_sleeping);
     self->cqe_unblocked--;
-    publish = self->cqe_unblocked == 0;
+    publish = self->cqe_unblocked == self->min_sleeping;
     if (!publish) {
         return 0;
     }
@@ -1530,7 +1530,7 @@ static int deliver_staged_one(UringApiRing *self, const UringApiStagedCQE *stage
 
 /* One copied CQE: package, then the callback. The send_all completion
  * copies its FIFO inside package. Publishing waits until a later sleep
- * would leave nobody awake. */
+ * lands on min_sleeping. */
 static int process_staged_cqe(UringApiRing *self, const UringApiStagedCQE *staged,
                               UringApiCompletionCallback c_callback, void *c_callback_user_data,
                               PyObject *py_callback) {
@@ -1876,9 +1876,8 @@ static unsigned char service_submit_kind(UringApiRing *self) {
 }
 
 /* One publish of the unpublished tail. Does not read the per-thread
- * publish count.
- * A plain ring with an empty SQ does not enter. Caller does not hold
- * cqe_mu. a full SQ is a separate enter at prepare time. */
+ * publish count. A plain ring with an empty SQ does not enter. Caller
+ * does not hold cqe_mu. a full SQ is a separate enter at prepare time. */
 static int service_publish(UringApiRing *self) {
     unsigned char saved_kind;
     int ret = 0;
@@ -1895,16 +1894,16 @@ static int service_publish(UringApiRing *self) {
     return ret;
 }
 
-/* Drop this thread out of cqe_unblocked. When that hits zero, publish
- * before the caller blocks. -1 restores the count and sets an exception.
- * Caller holds the GIL and does not hold cqe_mu. */
+/* Drop this thread out of cqe_unblocked. When that lands on
+ * min_sleeping, publish before the caller blocks. -1 restores the count
+ * and sets an exception. Caller holds the GIL and does not hold cqe_mu. */
 static int begin_service_sleep(UringApiRing *self) {
     int publish;
 
     pthread_mutex_lock(&self->cqe_mu);
-    assert(self->cqe_unblocked > 0);
+    assert(self->cqe_unblocked > self->min_sleeping);
     self->cqe_unblocked--;
-    publish = self->cqe_unblocked == 0;
+    publish = self->cqe_unblocked == self->min_sleeping;
     pthread_mutex_unlock(&self->cqe_mu);
     if (!publish) {
         return 0;
@@ -1960,16 +1959,16 @@ static int service_publish_keeping_error(UringApiRing *self, int *publish_failed
 }
 
 /* Drop a serve_completions thread out of cqe_unblocked. Publish when
- * that leaves nobody awake. A joined wait() is the driving thread and
+ * that lands on min_sleeping. A joined wait() is the driving thread and
  * does not call this. */
 static int service_depart(UringApiRing *self) {
     int publish;
     int publish_failed = 0;
 
     pthread_mutex_lock(&self->cqe_mu);
-    assert(self->cqe_unblocked > 0);
+    assert(self->cqe_unblocked > self->min_sleeping);
     self->cqe_unblocked--;
-    publish = self->cqe_unblocked == 0;
+    publish = self->cqe_unblocked == self->min_sleeping;
     pthread_mutex_unlock(&self->cqe_mu);
     if (!publish) {
         return 0;
@@ -2063,9 +2062,11 @@ static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int ke
  * in io_uring_wait_cqe; that call returns EINTR, and the same signal
  * check runs for both. With no other participant the claim always takes
  * the reaper and completions run inline. With more than one, the unique
- * reaper pushes a copy. A thread publishes only when its cond_wait or
- * its kernel reap would drop cqe_unblocked to zero, so a callback still
- * running or a driving thread outside this loop keeps the tail queued.
+ * reaper pushes a copy. A thread publishes when its cond_wait or its
+ * kernel reap lands on min_sleeping. Before the first blocking
+ * wait_idle that floor is 1, so the last worker publishes. After it
+ * drops to 0, a callback still running or a driving thread outside
+ * this loop keeps the tail queued.
  * Returns 0, or -1 with an exception set. */
 static int participant_service_loop(UringApiRing *self, int as_wait, int timeout_kind,
                                     struct __kernel_timespec *timeout, UringApiCompletionCallback c_callback,
@@ -2124,7 +2125,7 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
 
             /* stop and leave before the sleep, so those breaks do not
              * drop cqe_unblocked. a peek does not block. publish only
-             * when this kernel wait would leave nobody awake. */
+             * when this kernel wait would land on min_sleeping. */
             if (reaper_prepare_wait(self, as_wait, peek, deadline, &reap_kind, &reap_ts, &reap_ptr, &sliced, &armed)) {
                 leave_reaper = as_wait;
                 break;
@@ -2211,9 +2212,10 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
  * With no service thread the receive slot becomes WAITING, so this
  * call is the only participant and serve_completions cannot start.
  * The driving-thread slot is the initial cqe_unblocked and is not
- * added again. Sleeps inside the loop publish when they would leave
- * nobody awake. Returns 0, or -1 with an exception. break_wait and
- * the timeout are the same return. */
+ * added again. A blocking call drops min_sleeping to 0 before the
+ * first sleep. A zero timeout does not. Sleeps inside the loop
+ * publish when they land on that floor. Returns 0, or -1 with an
+ * exception. break_wait and the timeout are the same return. */
 static int wait_idle_join(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     UringApiCompletionCallback c_callback = NULL;
     void *c_callback_user_data = NULL;
@@ -2253,6 +2255,12 @@ static int wait_idle_join(UringApiRing *self, int timeout_kind, struct __kernel_
         assert(0);
     }
     if (blocking) {
+        /* before this call's first sleep. a worker that sleeps in the
+         * same window then lands on 0 and leaves the publish to us, or
+         * it already published while the floor was still 1. */
+        pthread_mutex_lock(&self->cqe_mu);
+        self->min_sleeping = 0;
+        pthread_mutex_unlock(&self->cqe_mu);
         UringApiIdlePark_latch_blocks(&self->idle);
     }
     loop_ret = participant_service_loop(self, 1, timeout_kind, timeout, c_callback, c_callback_user_data, py_callback);
@@ -2328,7 +2336,7 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
 
     /* this worker can still publish. the driving thread's slot is the
      * initial 1 and is not added again. a joined wait() does not enter
-     * here. */
+     * here. min_sleeping stays 1 until a blocking wait_idle. */
     pthread_mutex_lock(&self->cqe_mu);
     self->cqe_unblocked++;
     pthread_mutex_unlock(&self->cqe_mu);

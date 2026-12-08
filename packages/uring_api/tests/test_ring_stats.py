@@ -253,7 +253,7 @@ def test_stats_parked_waiter_submits_send_all_next_leg():
             thread.start()
             wait_until_running(ring)
             # the host joins the reap loop. either thread publishes a next
-            # leg when its sleep would leave nobody awake.
+            # leg when its sleep lands on the publish floor.
             ring.note_driver_waiting(True)
             try:
                 pending = ring.prepare_send_all(writer.fileno(), payload)

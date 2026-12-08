@@ -246,8 +246,8 @@ On a partial send CQE (`res > 0`, bytes remain):
    rejects fails the send-all.
    Prep the next `IORING_OP_SEND` (same Completion pointer, `POLL_FIRST`
    on later legs). The leg waits with the other SQEs from this completion.
-   A service thread publishes that tail when its sleep would leave nobody
-   awake. Inline `wait()` submits a continuation this thread filled during
+   A service thread publishes that tail when its sleep lands on the
+   publish floor. Inline `wait()` submits a continuation this thread filled during
    the burst, on that same call, when this thread's waitable count moved.
    The harvest flush and host `submit()` publish a leg this thread did
    not prepare, or one an earlier publish left queued.
@@ -271,7 +271,7 @@ A new prepare may take a free slot. A two-slot op that does not fit
 does not take the first slot.
 
 The issuer submits from `submit()` and from inline `wait()`. A service
-thread submits when its sleep would leave nobody awake.
+thread submits when its sleep lands on the publish floor.
 
 ### A second send-all queues
 

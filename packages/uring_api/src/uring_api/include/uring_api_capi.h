@@ -214,7 +214,7 @@ typedef struct UringApi_CAPI {
      * holds a waitable SQE. SQPOLL publishes an unpublished tail, including
      * a nowait-only queue. On a lone wait(), a send-all next leg, or a
      * copy off a per-fd FIFO, goes out with that publish. A service thread
-     * publishes the tail when its sleep would leave nobody awake. An enter
+     * publishes the tail when its sleep lands on the publish floor. An enter
      * the kernel rejects is OSError.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);

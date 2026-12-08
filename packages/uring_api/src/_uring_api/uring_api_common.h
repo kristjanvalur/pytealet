@@ -286,11 +286,15 @@ struct UringApiRing {
      * thread. each serve_completions thread adds one on entry and drops
      * it on the way out. a thread drops it while blocked in cond_wait or
      * in the kernel reap. wait_idle uses those same sleeps, including
-     * when it is the sole reaper. the thread that would hit zero
-     * publishes first. a host that only polls never drops its count:
-     * workers then never publish, and a later switch can take that
-     * thread out of the count. protected by cqe_mu. */
+     * when it is the sole reaper. publish when the decrement lands on
+     * min_sleeping. that floor starts at 1: the owner is counted and is
+     * not yet a sleeper, so the last worker publishes. the first blocking
+     * wait_idle drops the floor to 0 and leaves it there. a zero timeout
+     * does not. poll() and note_driver_waiting do not. after the drop, a
+     * sleep publishes only when it would leave nobody awake. both fields
+     * are protected by cqe_mu. */
     int cqe_unblocked;
+    int min_sleeping;
     /* poll(), and the latch a wait() consumes before it parks. break_wait
      * sets cqe_wake_sticky; the next blocking poll/wait consumes it.
      * cqe_waiter_in_enter is poll() inside io_uring_enter. break_wait posts

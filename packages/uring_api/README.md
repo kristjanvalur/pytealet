@@ -148,10 +148,14 @@ that call fails before a cancel SQE exists, a bit it just set is cleared, so
 a later CQE is not swallowed. `no_deliver_multi=False` does not clear a flag
 you set yourself, and a failed call does not clear that either.
 A service thread that fills a next leg publishes it with the rest of
-the tail when its sleep would leave nobody awake. A blocking `wait_idle`
+the tail when its sleep lands on the publish floor. That floor starts
+at 1, so the last worker publishes until the host calls a blocking
+`wait_idle`. That call drops the floor to 0, and later sleeps publish
+only when they would leave nobody awake. A blocking `wait_idle`
 uses that same loop and drops the count for each sleep. With no service
-thread it is the only participant, so those sleeps publish. A worker
-leaves the tail queued while the host is still outside `wait_idle`. The next
+thread it is the only participant, so those sleeps publish. A zero
+timeout does not drop the floor. `poll()` does not submit. A driver
+that only polls, and has no workers, calls `submit()`. The next
 leg is not a publish of its own. A lone `wait()` publishes the leg when
 this thread's publish count moved. A full
 SQ enters to take a slot. An enter the kernel rejects
@@ -224,18 +228,23 @@ only direct non-waitable SQEs. Call `submit()`, or prepare a waitable SQE
 and let the next flush take both: the queue is ordered, so a non-waitable
 SQE already ahead of that waitable one rides the same enter. `SQPOLL`
 publishes an unpublished tail before that reap, including a nowait-only
-queue. A `serve_completions` thread publishes the whole tail only when its
-sleep would leave nobody awake. A blocking `wait_idle` uses that same
+queue. A `serve_completions` thread publishes the whole tail when its
+sleep lands on the publish floor. The floor starts at 1. The last
+worker publishes until the host calls a blocking `wait_idle`, which
+drops the floor to 0. After that, a sleep publishes only when it would
+leave nobody awake. A blocking `wait_idle` uses that same
 loop and drops the count for each sleep, then puts it back on wake.
 With no service thread it is the only participant, so those sleeps
-publish. A zero timeout does not. A thread inside a
+publish. A zero timeout does not drop the floor. A thread inside a
 callback counts too. That covers a direct close, shutdown, or
 poll_remove, a next send, and a send-all leg. One enter submits the
 tail that has built up. An empty queue does not enter on a plain ring.
 The publish does not open `wait_idle`.
 `prepare()` only fills, so several operations from one callback share
-that enter. While the driving thread is outside `wait_idle`, workers
-leave the tail queued for `submit()` or for that later sleep.
+that enter. After the floor has dropped, workers leave the tail queued
+while the host is awake. Before that first blocking call, the last
+worker publishes. SQEs prepared after those workers are already asleep
+still wait for `submit()` or for a later sleep.
 A full SQ submits from `prepare()`. `wait()`
 still publishes a waitable queue. A lone `wait()` publishes a send-all
 next leg, and a copy off a per-fd queue, and a caller SQE already queued
@@ -251,7 +260,7 @@ flushes before that park (workers never call `wait()`).
 After a lone `wait()` handles a burst it submits when this thread's publish count
 moved during that handling. A plain ring moves the count for a waitable SQE.
 `SQPOLL` also moves it for a direct nowait. A service thread does not read
-that count: it publishes when its sleep would leave nobody awake. A burst that
+that count: it publishes when its sleep lands on the publish floor. A burst that
 prepared nothing does not enter.
 A blocking or timed `wait()` that reaped only silent CQEs (nothing delivered,
 and not a `break_wait`) then parks again, without another submit. A timed
@@ -292,8 +301,8 @@ flushes them. The dict is monotonic — subtract two calls; there is no reset.
 | `cqe` | CQEs consumed, including NOPs, nowait, link-timeout timers, multishot legs, and zero-copy notifications |
 | `sq_full` | A fill attempt's first peek found no free slot |
 | `next_leg` | Send-all continuation sends filled, including one filled after abandon. A continuation that cannot be submitted fails that send-all. It is not a counter. |
-| `submit_main_events` / `submit_main_sqes` | Owning thread: `submit()`, the `wait()` flush, the `submit()` before `wait_idle`, and a blocking `wait_idle` sleep that publishes because nobody else is awake |
-| `submit_worker_events` / `submit_worker_sqes` | A non-owner publish when that sleep would leave nobody awake, including a non-owner `wait_idle` and a non-owner `break_wait` NOP. The whole tail is one enter, including a send-all continuation filled while handling the completion |
+| `submit_main_events` / `submit_main_sqes` | Owning thread: `submit()`, the `wait()` flush, the `submit()` before `wait_idle`, and a blocking `wait_idle` sleep that lands on the publish floor |
+| `submit_worker_events` / `submit_worker_sqes` | A non-owner publish when that sleep lands on the publish floor, including a non-owner `wait_idle` and a non-owner `break_wait` NOP. The floor starts at 1 and drops to 0 on the first blocking `wait_idle`. The whole tail is one enter, including a send-all continuation filled while handling the completion |
 | `submit_sq_full_events` / `submit_sq_full_sqes` | A make-room flush because the submission queue had no free slot |
 | `wait_calls` | Every `Ring.wait()` that reached the reap, and every `wait_idle()`, including an empty return |
 | `wait_front_events` / `wait_front_cqes` | Harvests by that `wait()` or `wait_idle()` that got a completion |
@@ -945,8 +954,9 @@ exit. One thread is the unique kernel waiter: it waits, consumes each ready CQE,
 and either packs it or pushes a copy onto a work FIFO so other threads never
 enter the completion queue. Each packer takes **one** CQE, drops the mutex, and
 runs it to completion (package, `Ring.callback`, and any follow-up SQE that
-fits). A service thread publishes the unpublished tail only when its
-condvar wait or its kernel reap would leave nobody awake. `wait_idle`
+fits). A service thread publishes the unpublished tail when its
+condvar wait or its kernel reap lands on the publish floor. The floor
+starts at 1 and drops to 0 on the first blocking `wait_idle`. `wait_idle`
 uses those same sleeps. With no service thread it is the only
 participant, so each blocking sleep publishes. A callback that is still
 running stays in the count too.
@@ -1060,7 +1070,7 @@ The capsule currently exposes:
     delivery is `completion_set_skip_success` then `ring_prepare` (no dedicated C
     nowait slots). A full SQ always enters. A lone `wait()` still publishes a
     waitable queue. A `serve_completions` thread publishes the whole tail
-    when its sleep would leave nobody awake. See `docs/AUTO_SUBMIT.md`.
+    when its sleep lands on the publish floor. See `docs/AUTO_SUBMIT.md`.
     `ring_stats()` fills `UringApiRingStats` with the same counters as `Ring.stats()`.
 
 Check `URING_API_CAPI_FEATURE_CORE` before calling the function table. The flag

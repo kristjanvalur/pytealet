@@ -53,6 +53,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     }
     self->cqe_waiting = 0;
     self->cqe_unblocked = 1;
+    self->min_sleeping = 1;
 #ifdef URING_API_USE_PYTHREAD_MUTEX
     self->refcount_mutex = PyThread_allocate_lock();
     if (!self->refcount_mutex) {
@@ -176,6 +177,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->cqe_queue.cap = 0;
         self->cqe_waiting = 0;
         self->cqe_unblocked = 1;
+        self->min_sleeping = 1;
         self->cqe_wake_sticky = 0;
         self->cqe_waiter_in_enter = 0;
         self->wait_in_loop = 0;
@@ -649,11 +651,13 @@ static PyMethodDef UringApiRing_methods[] = {
      "how many the kernel thread has still not issued.\n"
      "main is the owning thread: submit(), the flush ring.wait() does\n"
      "before harvest and after its own burst, the submit() a host does\n"
-     "before wait_idle, and a blocking wait_idle that publishes because it\n"
-     "would leave nobody awake. A zero timeout does not enter. poll() does\n"
-     "not submit. worker is a non-owner publish when that sleep would leave\n"
-     "nobody awake: a serve_completions thread, a non-owner wait_idle, and a\n"
-     "non-owner break_wait NOP. The whole tail goes out, including a\n"
+     "before wait_idle, and a blocking wait_idle that publishes because its\n"
+     "sleep lands on the publish floor. A zero timeout does not enter. poll()\n"
+     "does not submit. worker is a non-owner publish when that sleep lands\n"
+     "on the same floor: a serve_completions thread, a non-owner wait_idle,\n"
+     "and a non-owner break_wait NOP. The floor starts at 1, so the last\n"
+     "worker publishes until a blocking wait_idle drops it to 0. The whole\n"
+     "tail goes out, including a\n"
      "nowait-only queue and a send-all next leg. An empty queue does not\n"
      "enter. submit_sq_full is a make-room flush because the submission\n"
      "queue had no free slot, on any thread.\n"
@@ -685,12 +689,15 @@ static PyMethodDef UringApiRing_methods[] = {
      "publishes a nowait-only tail. A send-all next leg, and a copy off a "
      "per-fd FIFO, go out with that publish. A setup flag the kernel rejects "
      "is OSError. "
-     "A serve_completions thread publishes the whole tail only when its "
-     "sleep would leave nobody awake. A blocking wait_idle uses that same "
+     "A serve_completions thread publishes the whole tail when its "
+     "sleep lands on the publish floor. That floor starts at 1, so the "
+     "last worker publishes until a blocking wait_idle drops it to 0. "
+     "A blocking wait_idle uses that same "
      "loop and drops the count for each sleep, then puts it back on wake. "
      "With no service thread it is the only participant, so those sleeps "
-     "publish. A zero timeout does not, "
-     "and a callback that is still running does not either. That includes a "
+     "publish. A zero timeout does not drop the floor. "
+     "A callback that is still running stays awake, so that sleep does not "
+     "publish either. That includes a "
      "nowait-only queue and a send-all next leg. It does "
      "not open wait_idle. An empty queue does not enter. A lone wait() "
      "publishes after its own burst when this thread's publish count moved. "
@@ -965,18 +972,22 @@ static PyMethodDef UringApiRing_methods[] = {
      "Returns None. break_wait and the timeout are the same return. "
      "Requires a delivery callback. "
      "At most one of wait() and wait_idle() can be in the loop. "
-     "A timeout of None or greater than zero latches driver_blocks. A zero timeout "
-     "does not, and does not count as sleep."},
+     "A timeout of None or greater than zero latches driver_blocks and drops "
+     "the publish floor to 0. That drop sticks. A zero timeout "
+     "does neither, and does not count as sleep."},
     {"note_driver_waiting", (PyCFunction)UringApiRing_note_driver_waiting, METH_O,
      "True or False. The host calls True before the submit that precedes a blocking "
      "wait_idle, and False after that wait returns. Nested with the mark wait_idle "
      "itself takes around the call. True also latches driver_blocks. This does not "
-     "change the awake count: a worker still leaves the tail until the host "
-     "reaches a sleep inside wait_idle. False without a matching True raises "
+     "change the awake count or the publish floor. Before a blocking wait_idle, "
+     "the last worker publishes. After that call drops the floor, a worker leaves "
+     "the tail while the host is awake. False without a matching True raises "
      "ValueError. False does not clear the latch."},
     {"poll", _PyCFunction_CAST(UringApiRing_poll), URING_API_METH_KEYWORDS,
      "Same park as wait() but does not harvest and does not submit. Prepared SQEs stay "
-     "queued until submit() or wait(). timeout None blocks, 0 peeks, >0 is seconds. Same "
+     "queued until submit(), wait(), or a worker sleep that lands on the publish floor. "
+     "A driver that only polls, and has no workers, calls submit(). "
+     "timeout None blocks, 0 peeks, >0 is seconds. Same "
      "unique-waiter slot as wait(). A peek that does not enter does not fail a setup "
      "flag. An enter the kernel rejects is OSError."},
     {"wait", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,

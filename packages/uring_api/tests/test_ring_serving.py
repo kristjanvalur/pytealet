@@ -1870,11 +1870,12 @@ def test_single_issuer_full_queue_prepare_stops_the_reaper_when_available():
                 pass
 
 
-def test_single_issuer_worker_leaves_the_tail_while_the_host_is_awake():
-    """The callback runs. The worker does not enter while the host is awake.
+def test_single_issuer_worker_publishes_until_the_host_blocks():
+    """Before a blocking wait_idle, the last worker publishes.
 
-    ``SINGLE_ISSUER`` would reject that enter. The SQE stays queued for the
-    host, and a zero-timeout ``wait_idle`` does not publish it either.
+    ``SINGLE_ISSUER`` rejects that enter. A zero timeout does not drop the
+    floor and does not publish. After one blocking ``wait_idle`` the floor
+    stays at 0, so a later worker leaves the tail while the host is awake.
     """
 
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
@@ -1888,11 +1889,11 @@ def test_single_issuer_worker_leaves_the_tail_while_the_host_is_awake():
         prepared = threading.Event()
         errors: list[BaseException] = []
 
-        def callback(completion: uring_api.Completion) -> None:
-            if completion.user_data != 1:
+        def callback(_completion: uring_api.Completion) -> None:
+            if prepared.is_set():
                 return
             assert ring is not None
-            ring.prepare_recv(left.fileno(), bytearray(4), 0, 2)
+            ring.prepare_recv(left.fileno(), bytearray(4), 0, "follow")
             prepared.set()
 
         def run_worker() -> None:
@@ -1907,15 +1908,43 @@ def test_single_issuer_worker_leaves_the_tail_while_the_host_is_awake():
         worker = threading.Thread(target=run_worker)
         worker.start()
         wait_until_running(ring)
+        ring.wait_idle(0)
+        assert ring.driver_blocks is False
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
         assert ring.submit() >= 1
         assert right.send(b"ping") == 4
         assert prepared.wait(1.0)
+        worker.join(2.0)
+        assert worker.is_alive() is False
+        assert len(errors) == 1
+        assert isinstance(errors[0], OSError)
+        assert errors[0].errno == errno.EEXIST
+        held = _unpublished(ring)
+        assert held >= 1
+        ring.wait_idle(0)
+        assert ring.driver_blocks is False
+        assert _unpublished(ring) == held
+
+        ring.wait_idle(0.05)
+        assert ring.driver_blocks is True
+        assert _unpublished(ring) == 0
+
+        errors.clear()
+        prepared.clear()
+        worker = threading.Thread(target=run_worker)
+        worker.start()
+        wait_until_running(ring)
+        ring.prepare_recv(left.fileno(), bytearray(4), 0, 3)
+        assert ring.submit() >= 1
+        assert right.send(b"pong") == 4
+        assert prepared.wait(1.0)
         time.sleep(0.05)
         assert worker.is_alive() is True
         assert errors == []
+        queued = _unpublished(ring)
+        assert queued >= 1
         ring.wait_idle(0)
-        assert _unpublished(ring) >= 1
+        assert _unpublished(ring) == queued
         ring.stop_serving()
         worker.join(2.0)
         assert worker.is_alive() is False

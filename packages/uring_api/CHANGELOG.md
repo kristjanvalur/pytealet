@@ -12,8 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ``Ring.wait()`` always returns ``None``. Completions are delivered through
   the callback, including a lone ``wait()`` with no service workers. A
   ``wait()`` with no callback raises ``RuntimeError``.
-- A completion worker publishes the unpublished tail only when its
-  sleep would leave nobody awake. ``wait_idle`` uses that same reap
+- A completion worker publishes the unpublished tail when its sleep
+  lands on the publish floor. The floor starts at 1 and drops to 0
+  on the first blocking ``wait_idle``. After that, a sleep publishes
+  only when it would leave nobody awake. ``wait_idle`` uses that same reap
   and drops the awake count for each sleep. With no service thread it
   is the only participant, so those sleeps publish. A zero timeout
   does not count, and a callback that is still running does not
@@ -39,6 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The publish floor starts at 1. A worker publishes when its sleep
+  lands on that floor, so the last worker publishes until the host
+  calls a blocking ``wait_idle``. That call drops the floor to 0 and
+  leaves it there. A zero timeout does not. ``poll()`` does not
+  submit. A driver that only polls, and has no workers, calls
+  ``submit()``.
 - ``publish_threshold`` and ``publish_interval`` are gone, including
   ``URING_API_PUBLISH_THRESHOLD`` and ``URING_API_PUBLISH_INTERVAL``.
   They were stored and never read.
