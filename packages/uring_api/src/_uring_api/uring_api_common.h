@@ -332,16 +332,6 @@ struct UringApiRing {
     unsigned long long owner_thread_id;
     bool delivery_stop_requested;
     bool initialized;
-    /* SQ holds an SQE the next wait() should submit. set when a Completion
-     * is attached to an SQE, and when a cancel is queued, except a nowait
-     * cancel of a recv_multishot with no_deliver_multi (nothing to wait for).
-     * a direct close, shutdown, or poll_remove does not set it. one that was
-     * parked on a conflict FIFO does, so the wait that releases
-     * the tail also submits it. cleared once a submit publishes the SQ.
-     * under SQPOLL that is the tail copy, not the kernel thread consuming
-     * the SQE. a non-waitable SQE already ahead of a waitable one still
-     * rides that submit: the SQ is ordered. */
-    bool sq_waitable;
     /* fixed at init (default true). break_wait from the creating thread
      * does nothing, so that thread does not latch an empty wait. false
      * when another thread waits: the owner's break_wait must stick even

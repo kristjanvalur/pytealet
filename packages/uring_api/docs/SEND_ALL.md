@@ -550,14 +550,14 @@ The extension does not pre-check either flag. A forbidden enter is
 - Do not set `SINGLE_ISSUER` without `SQPOLL` when a worker needs to
   enter. `SQPOLL` with that flag still lets any thread publish. Do not
   set `DEFER_TASKRUN` for a worker that enters.
-- `submit()`, and the `wait()` / `serve_completions` flush, enter from
+- `submit()`, and the `wait()` / `serve_completions` publish, enter from
   the thread that called them. `submit()` from a task the kernel rejects
   is `OSError`. There is nothing to queue: the submission queue already
   holds the work.
 - A send-all next-leg fills from any thread that finds a slot, including a
   completion worker. A full queue enters. The leg waits for the
-  last-awake publish, or for the lone `wait()` flush when this thread's
-  publish count moved. A leg that cannot be submitted fails the
+  last-awake publish: `submit()`, or a sleep that lands on the floor.
+  A leg that cannot be submitted fails the
   send-all. A filled leg whose later publish is rejected stops that
   worker with `OSError`.
 - The send-all completion is the only conflict-FIFO drain. It copies

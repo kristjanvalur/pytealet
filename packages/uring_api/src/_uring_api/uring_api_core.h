@@ -109,15 +109,6 @@ int module_add_recvsend_flag_constants(PyObject *module);
 int module_add_completion_kind_constants(PyObject *module);
 int module_add_statx_constants(PyObject *module);
 void sqe_set_completion(UringApiRing *self, struct io_uring_sqe *sqe, PyObject *completion);
-/* One SQE this thread prepared that the publish rule cares about.
- * waitable is a Completion* fill, a cancel that sets sq_waitable, or a
- * parked close, shutdown, or poll_remove. A plain ring ignores a direct
- * nowait. SQPOLL counts it too: publishing that tail is cheap. Not a
- * link-timeout SQE, not a wake NOP, and not a slot that was rolled back.
- * Monotonic for the life of the thread. Shared by every ring the thread
- * touches. */
-void ring_note_publish_sqe(UringApiRing *self, int waitable);
-uint64_t ring_thread_publish_sqes(void);
 UringApiCompletion *cqe_get_completion(UringApiRing *self, struct io_uring_cqe *cqe);
 unsigned int ring_sq_entries(UringApiRing *self);
 unsigned int ring_cq_entries(UringApiRing *self);

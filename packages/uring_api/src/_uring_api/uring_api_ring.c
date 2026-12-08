@@ -101,7 +101,6 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         return NULL;
     }
     self->setup_flags = 0;
-    self->sq_waitable = false;
     self->skip_owner_break_wait = true;
     return (PyObject *)self;
 }
@@ -187,7 +186,6 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->next_buf_group = 1;
         self->setup_flags = flags;
         self->owner_thread_id = 0;
-        self->sq_waitable = false;
         self->skip_owner_break_wait = skip_owner_break_wait != 0;
         self->cqe_queue.items = NULL;
         self->cqe_queue.head = 0;
@@ -667,10 +665,9 @@ static PyMethodDef UringApiRing_methods[] = {
      "is how many SQEs liburing had not yet copied (sqe_tail minus its\n"
      "userspace head). A copy of nothing adds nothing, and the count is not\n"
      "how many the kernel thread has still not issued.\n"
-     "main is the owning thread: submit(), the flush ring.wait() does\n"
-     "before harvest and after its own burst, the submit() a host does\n"
-     "before wait_idle, and a blocking wait_idle that publishes because its\n"
-     "sleep lands on the publish floor. A zero timeout does not enter. poll()\n"
+     "main is the owning thread: submit(), and a blocking wait() or\n"
+     "wait_idle sleep that publishes because it lands on the publish floor.\n"
+     "They are the same call. A zero timeout does not enter. poll()\n"
      "does not submit. worker is a non-owner publish when that sleep lands\n"
      "on the same floor: a serve_completions thread, a non-owner wait_idle,\n"
      "and a non-owner break_wait NOP. The floor starts at 1, so the last\n"
@@ -681,10 +678,10 @@ static PyMethodDef UringApiRing_methods[] = {
      "queue had no free slot, on any thread.\n"
      "sqes/events is the average batch. sqe is not the sum of submit_*_sqes:\n"
      "the difference is SQEs not yet published.\n\n"
-     "wait_calls is every Ring.wait() that reached the reap, and every\n"
-     "wait_idle(). Empty calls count.\n"
+     "wait_calls is every wait() and wait_idle() that reached the reap.\n"
+     "They are the same call. Empty calls count.\n"
      "poll() and serve_completions are not included. wait_front_* is a\n"
-     "reap by that wait() or wait_idle() that got a CQE.\n"
+     "reap by that wait when it was the reaper and got a CQE.\n"
      "wait_back_* is the serve_completions reaper. One event is a reap that\n"
      "returned a CQE, and *_cqes is how many that drain consumed (following\n"
      "peeks are not extra events). An empty wait is not an event. cqe equals\n"
@@ -701,24 +698,15 @@ static PyMethodDef UringApiRing_methods[] = {
      "kernel thread has not consumed. A copy of nothing returns 0. The count includes those flushed to make room while "
      "filling a parked "
      "send-all next-leg. prepare_* fills SQEs; call submit() when "
-     "you want them to run, or rely on wait() which flushes a caller prepare "
-     "before the first reap when the queue holds a waitable SQE, and again "
-     "after a burst when this thread's publish count moved. SQPOLL also "
-     "publishes a nowait-only tail. A send-all next leg, and a copy off a "
-     "per-fd FIFO, go out with that publish. A setup flag the kernel rejects "
-     "is OSError. "
-     "A serve_completions thread publishes the whole tail when its "
-     "sleep lands on the publish floor. That floor starts at 1, so the "
-     "last worker publishes until a blocking wait_idle drops it to 0. "
-     "A blocking wait_idle uses that same "
-     "loop and drops the count for each sleep, then puts it back on wake. "
-     "With no service thread it is the only participant, so those sleeps "
-     "publish. A zero timeout does not drop the floor. "
-     "A callback that is still running stays awake, so that sleep does not "
-     "publish either. That includes a "
-     "nowait-only queue and a send-all next leg. It does "
-     "not open wait_idle. An empty queue does not enter. A lone wait() "
-     "publishes after its own burst when this thread's publish count moved. "
+     "you want them to run. wait() is wait_idle: it publishes the whole "
+     "tail when a sleep lands on the publish floor. A zero timeout does "
+     "not. A serve_completions thread publishes the same way. The floor "
+     "starts at 1, so the last worker publishes until a blocking wait "
+     "drops it to 0. With no service thread that wait is the only "
+     "participant, so those sleeps publish. A callback that is still "
+     "running stays awake. The tail includes a nowait-only queue and a "
+     "send-all next leg. An empty queue does not enter on a plain ring. "
+     "A setup flag the kernel rejects is OSError. "
      "prepare() fills a free slot. A full SQ enters to take one. A ring "
      "that cannot hold the op raises RuntimeError before that enter. A "
      "stuck poller is the same error. A send-all next leg and the FIFO "
@@ -988,8 +976,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "are sliced to 100ms so a signal can be checked between them. SIGINT raises "
      "KeyboardInterrupt. A handler that returns does not end the call. "
      "Returns None. break_wait and the timeout are the same return. "
-     "Requires a delivery callback. "
-     "At most one of wait() and wait_idle() can be in the loop. "
+     "Requires a delivery callback. wait() is this function. "
+     "At most one host wait can be in the loop. "
      "A timeout of None or greater than zero latches driver_blocks and drops "
      "the publish floor to 0. That drop sticks. A zero timeout "
      "does neither, and does not count as sleep."},
@@ -1002,36 +990,13 @@ static PyMethodDef UringApiRing_methods[] = {
      "the tail while the host is awake. False without a matching True raises "
      "ValueError. False does not clear the latch."},
     {"poll", _PyCFunction_CAST(UringApiRing_poll), URING_API_METH_KEYWORDS,
-     "Same park as wait() but does not harvest and does not submit. Prepared SQEs stay "
-     "queued until submit(), wait(), or a worker sleep that lands on the publish floor. "
-     "A driver that only polls, and has no workers, calls submit(). "
-     "timeout None blocks, 0 peeks, >0 is seconds. Same "
-     "unique-waiter slot as wait(). A peek that does not enter does not fail a setup "
-     "flag. An enter the kernel rejects is OSError."},
-    {"wait_sync", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,
-     "Previous drain path, formerly wait(). Flush prepared SQEs, then wait for ready completions "
-     "with the given timeout. A plain ring flushes before the first reap only "
-     "when the queue holds a waitable SQE. A direct nowait stays queued until "
-     "submit(), a full SQ, or a later waitable flush. SQPOLL publishes an "
-     "unpublished tail before that reap, including a nowait-only queue. "
-     "Requires a delivery callback. Invokes it once per user-visible CQE and "
-     "returns None. Empty drains skip the callback. With no callback this "
-     "raises RuntimeError. While serve_completions() is running, this thread "
-     "joins that reap loop as another participant and returns None on "
-     "break_wait or the deadline, not after one delivery. It is not a "
-     "service worker. The reaper pushes a CQE copy when more than one participant "
-     "is in the loop. "
-     "After the burst, submit when this thread's "
-     "publish count moved: a waitable SQE on a plain ring, and also a direct "
-     "nowait under SQPOLL. A burst that prepared nothing does not enter. A "
-     "blocking or timed wait that delivered nothing, and was not a break_wait, "
-     "parks again after that flush. "
-     "wait() does not flush merely because the "
-     "queue is full. A timed "
-     "wait keeps its original deadline and parks again with the time still "
-     "left. A peek still returns."},
-    {"wait", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS,
-     "Alias of wait_idle(). The previous drain is wait_sync()."},
+     "Park until the CQ has an entry. Does not harvest and does not submit. "
+     "Prepared SQEs stay queued until submit() or a sleep that lands on the "
+     "publish floor. A driver that only polls, and has no workers, calls submit(). "
+     "timeout None blocks, 0 peeks, >0 is seconds. Uses the same receive slot "
+     "as a sole wait(), so the two cannot run together. A peek that does not "
+     "enter does not fail a setup flag. An enter the kernel rejects is OSError."},
+    {"wait", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS, "Same as wait_idle()."},
     {"__enter__", (PyCFunction)UringApiRing_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)UringApiRing_exit, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}};

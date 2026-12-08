@@ -248,7 +248,7 @@ int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot) {
                 return -1;
             }
             /* a next leg notes itself in send_all_commit_leg and is
-             * not queued here. the fill moved the publish count. */
+             * not queued here. */
         }
         completion = fd_table_fifo_pop(slot);
         completion_clear_bit(completion, URING_API_C_CONFLICT_QUEUED);

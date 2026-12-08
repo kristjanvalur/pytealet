@@ -202,20 +202,13 @@ typedef struct UringApi_CAPI {
 
     int (*ring_break_wait)(PyObject *ring);
     /*
-     * Wait for ready completions. Requires a Python or C delivery callback
-     * and returns None. Invokes that callback once per user-visible CQE.
-     * Empty drains skip the callback. With no callback this raises
-     * RuntimeError.
-     * The first wait uses the requested timeout; once one completion is ready,
-     * additional CQEs are drained with zero wait before return/delivery.
-     * timeout < 0 blocks indefinitely, timeout == 0 performs a non-blocking peek,
-     * and timeout > 0 waits for at most that many seconds.
-     * Flushes prepared SQEs first. A plain ring does that when the queue
-     * holds a waitable SQE. SQPOLL publishes an unpublished tail, including
-     * a nowait-only queue. On a lone wait(), a send-all next leg, or a
-     * copy off a per-fd FIFO, goes out with that publish. A service thread
-     * publishes the tail when its sleep lands on the publish floor. An enter
-     * the kernel rejects is OSError.
+     * Same wait as ring_wait_idle. Requires a Python or C delivery callback
+     * and returns None. Invokes that callback for each user-visible CQE.
+     * With no callback this raises RuntimeError. timeout < 0 blocks,
+     * timeout == 0 peeks, and timeout > 0 waits for at most that many
+     * seconds. A blocking call publishes when its sleep lands on the
+     * publish floor. A peek does not submit. break_wait and the timeout
+     * both return None. Returns NULL with an exception set on error.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);
 
@@ -254,9 +247,9 @@ typedef struct UringApi_CAPI {
 
     /* Seed completion.sequence (first multishot leg). Same as Completion.sequence = n. */
     int (*completion_set_sequence)(PyObject *completion, unsigned long long value);
-    /* Park until break_wait or the timeout. timeout < 0 blocks, 0 polls,
-     * > 0 is seconds. Returns 0 either way, or -1 when a Python signal
-     * handler raises. */
+    /* Same wait as ring_wait. timeout < 0 blocks, 0 peeks, > 0 is seconds.
+     * Returns 0, including on break_wait and the timeout, or -1 when a
+     * Python signal handler raises or another error is set. */
     int (*ring_wait_idle)(PyObject *ring, double timeout);
     /* Synthetic drain: kernel sees IORING_OP_SEND legs. Later prepare of
      * send/close/shutdown/send_all on the same fd parks on the conflict FIFO. */
@@ -268,11 +261,13 @@ typedef struct UringApi_CAPI {
     int (*completion_skip_all)(PyObject *completion, int *value);
     int (*completion_set_skip_all)(PyObject *completion, int value);
     /*
-     * Same park as ring_wait without harvest (same timeouts: <0 block, 0 peek,
-     * >0 seconds). Does not cqe_seen. Stores 1 if the CQ has an entry, 0 on
-     * timeout/empty. Same unique-waiter slot as ring_wait. A peek that
-     * does not enter does not fail a setup flag. An enter the kernel
-     * rejects is an OSError.
+     * Park until the CQ has an entry (same timeouts as ring_wait: <0 block,
+     * 0 peek, >0 seconds). Does not harvest, does not cqe_seen, and does
+     * not submit. Stores 1 if the CQ has an entry, 0 on timeout/empty.
+     * Uses the same receive slot as a sole ring_wait, so the two cannot
+     * run together. Does not join the reap loop. A peek that does not
+     * enter does not fail a setup flag. An enter the kernel rejects is
+     * an OSError.
      */
     int (*ring_poll)(PyObject *ring, double timeout, int *ready);
     /* Same counters as Ring.stats(). Monotonic; no reset. cqe may be one

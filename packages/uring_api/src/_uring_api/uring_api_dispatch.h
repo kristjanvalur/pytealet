@@ -31,12 +31,10 @@ PyObject *UringApiRing_get_driver_blocks(UringApiRing *self, void *closure);
 int UringApiRing_stop_delivery(UringApiRing *self);
 PyObject *UringApiRing_stop_serving(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_reset_serving(UringApiRing *self, PyObject *ignored);
-PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
 void cqe_fifo_clear(UringApiCqeFifo *fifo);
 PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *ignored);
 int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallback callback, void *user_data);
-PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS);
-/* Same park as wait() without harvest (no cqe_seen). 0 success (*ready is 1 if
+/* Park until the CQ has an entry, without harvest (no cqe_seen). 0 success (*ready is 1 if
  * the CQ has an entry, 0 on timeout/empty), -1 exception. */
 int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout, int *ready);
 PyObject *UringApiRing_poll(UringApiRing *self, URING_API_PARSE_ARGS);

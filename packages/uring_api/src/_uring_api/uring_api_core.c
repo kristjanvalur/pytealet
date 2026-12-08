@@ -162,27 +162,7 @@ void sqe_set_completion(UringApiRing *self, struct io_uring_sqe *sqe, PyObject *
     assert((ptr & (uintptr_t)URING_API_UD_TAG_MASK) == 0);
     io_uring_sqe_set_data64(sqe, (unsigned long long)ptr);
     completion_set_bit((UringApiCompletion *)completion, URING_API_C_PREPARED);
-    /* caller holds the ring CS. nowait SQEs use a tagged user_data instead.
-     * a Completion* fill is waitable, so the thread count moves with the bit. */
-    self->sq_waitable = true;
-    ring_note_publish_sqe(self, 1);
 }
-
-/* Ever-increasing so a nested handler can snapshot without clearing the
- * outer count. Resetting to 0 at each callback would do that. Shared by
- * every ring this thread touches; the snapshot delta is still this handler.
- * publish: a plain ring moves it for a waitable SQE. SQPOLL also moves it
- * for a direct nowait. */
-static _Thread_local uint64_t thread_publish_sqes;
-
-void ring_note_publish_sqe(UringApiRing *self, int waitable) {
-    if (!waitable && (self->setup_flags & IORING_SETUP_SQPOLL) == 0) {
-        return;
-    }
-    thread_publish_sqes++;
-}
-
-uint64_t ring_thread_publish_sqes(void) { return thread_publish_sqes; }
 
 UringApiCompletion *cqe_get_completion(UringApiRing *self, struct io_uring_cqe *cqe) {
     unsigned long long user_data = io_uring_cqe_get_data64(cqe);
@@ -373,8 +353,6 @@ int ring_flush_pending(UringApiRing *self, int *submitted_out) {
     if (sqpoll) {
         to_publish = ring_sq_to_publish(self);
     } else if (io_uring_sq_ready(&self->ring) == 0) {
-        /* an empty SQ cannot still be waitable. */
-        self->sq_waitable = false;
         return 0;
     }
 
@@ -392,12 +370,6 @@ int ring_flush_pending(UringApiRing *self, int *submitted_out) {
     }
     if (submitted_out) {
         *submitted_out += ret;
-    }
-    /* a partial submit can leave a later waitable SQE, so keep the bit.
-     * SQPOLL copies the whole tail or leaves it. a zero batch is not a
-     * publish worth counting. */
-    if (sqpoll || io_uring_sq_ready(&self->ring) == 0) {
-        self->sq_waitable = false;
     }
     ring_note_submit(self, ret);
     return 0;

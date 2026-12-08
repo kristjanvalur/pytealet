@@ -60,8 +60,7 @@ int send_all_fill_sqe(UringApiRing *self, UringApiCompletion *completion, struct
 }
 
 void send_all_commit_leg(UringApiRing *self, UringApiCompletion *completion, int later_leg) {
-    /* a later leg is a real send, including one filled after abandon.
-     * sqe_set_completion already moved the publish count. */
+    /* a later leg is a real send, including one filled after abandon. */
     if (later_leg) {
         ring_note_next_leg(self);
     }

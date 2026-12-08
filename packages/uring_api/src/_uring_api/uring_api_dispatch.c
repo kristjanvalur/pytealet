@@ -61,20 +61,16 @@ static int reap_one_cqe(UringApiRing *self, int timeout_kind, struct __kernel_ti
     return -EINVAL;
 }
 
-/* Host ring.wait/poll only. serve_completions must not consume the latch:
- * its waiter is woken by the copy queue, and a sticky skip would spin.
- * from_sticky, when non-NULL, is 1 if this reap honoured a break_wait latch
- * instead of parking. An empty sticky peek still returns -EAGAIN.
- * track_wait is the solo wait() thread: that enter is wait_in_enter, so
- * break_wait can NOP it. poll() passes 0 and does not join the reap loop. */
+/* poll() only. Does not join the reap loop and does not harvest.
+ * A sticky break_wait is consumed here and returns -EAGAIN when the
+ * CQ is empty. The enter flag is cqe_waiter_in_enter, so break_wait
+ * can NOP a poll that is inside io_uring_enter. serve_completions must
+ * not call this: its waiter is woken by the copy queue. */
 static int reap_host_cqe(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout,
-                         struct io_uring_cqe **cqe_out, int *from_sticky, int track_wait) {
+                         struct io_uring_cqe **cqe_out) {
     int skip;
     int ret;
 
-    if (from_sticky != NULL) {
-        *from_sticky = 0;
-    }
     if (timeout_kind == URING_API_WAIT_PEEK) {
         return reap_one_cqe(self, timeout_kind, timeout, cqe_out);
     }
@@ -84,19 +80,12 @@ static int reap_host_cqe(UringApiRing *self, int timeout_kind, struct __kernel_t
         self->cqe_wake_sticky = 0;
         skip = 1;
     } else {
-        if (track_wait) {
-            self->wait_in_enter = 1;
-        } else {
-            self->cqe_waiter_in_enter = 1;
-        }
+        self->cqe_waiter_in_enter = 1;
         skip = 0;
     }
     pthread_mutex_unlock(&self->cqe_mu);
 
     if (skip) {
-        if (from_sticky != NULL) {
-            *from_sticky = 1;
-        }
         ret = io_uring_peek_cqe(&self->ring, cqe_out);
         if (ret == 0 && cqe_out != NULL && *cqe_out != NULL) {
             return 0;
@@ -110,11 +99,7 @@ static int reap_host_cqe(UringApiRing *self, int timeout_kind, struct __kernel_t
     ret = reap_one_cqe(self, timeout_kind, timeout, cqe_out);
 
     pthread_mutex_lock(&self->cqe_mu);
-    if (track_wait) {
-        self->wait_in_enter = 0;
-    } else {
-        self->cqe_waiter_in_enter = 0;
-    }
+    self->cqe_waiter_in_enter = 0;
     pthread_mutex_unlock(&self->cqe_mu);
     return ret;
 }
@@ -333,8 +318,7 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
      * must still latch if no waiter is inside yet: a later wait on
      * another thread has to see it. while the owner is already inside
      * wait_idle(), the same call sets the leave flag: that thread is
-     * the waiter, and the flag is what ends this call. a joined wait()
-     * does not take that exception. */
+     * the waiter, and the flag is what ends this call. */
     if (!force_nop && skip_owner && break_wait_from_owner_thread(self)) {
         int inside_idle = 0;
 
@@ -703,14 +687,16 @@ static PyObject *build_completion_result(UringApiRing *ring, UringApiCompletion 
     return Py_NewRef((PyObject *)completion);
 }
 
-static int handle_reap_ret(int reap_ret, int eintr_ok) {
+/* 0: a CQE or a clean return. 1: idle (timeout, empty, or EINTR) so
+ * the caller can check signals and park again. -1: OSError set. */
+static int handle_reap_ret(int reap_ret) {
     int errnum;
 
     if (reap_ret >= 0) {
         return 0;
     }
     errnum = normalize_ret_errno(reap_ret);
-    if (errnum == EAGAIN || errnum == ETIME || errnum == ETIMEDOUT || (eintr_ok && errnum == EINTR)) {
+    if (errnum == EAGAIN || errnum == ETIME || errnum == ETIMEDOUT || errnum == EINTR) {
         return 1;
     }
     errno = errnum;
@@ -719,8 +705,9 @@ static int handle_reap_ret(int reap_ret, int eintr_ok) {
 }
 
 /* 1 = the callback ran. 0 = nothing user-visible. -1 = error.
- * A callback error is stashed so the burst can flush, then the caller
- * reraises it. */
+ * A callback error is stashed and the caller reraises it. Publishing
+ * is a later sleep that lands on min_sleeping. This function does not
+ * enter. */
 static int apply_ready_cqe(UringApiRing *self, const UringApiStagedCQE *staged, UringApiCompletionCallback c_callback,
                            void *c_callback_user_data, PyObject *py_callback, int *callback_failed, PyObject **exc_type,
                            PyObject **exc_value, PyObject **exc_tb) {
@@ -743,15 +730,8 @@ static int apply_ready_cqe(UringApiRing *self, const UringApiStagedCQE *staged, 
         }
         Py_DECREF(result);
     }
-    /* solo wait() flushes after the burst, from the publish count.
-     * a service thread with one participant inlines here and publishes
-     * before the next sleep. neither path enters from this function. */
     return saw;
 }
-
-static int wait_flush_pending_sqes(UringApiRing *self, unsigned char kind);
-static int driver_flush_if_prepared(UringApiRing *self, uint64_t prepared_at);
-static int wait_flush_keeping_error(UringApiRing *self, uint64_t prepared_at);
 
 /* The kernel timeout is relative and is not written back. Remember the
  * caller's deadline and, before parking again, store only the time left. */
@@ -788,263 +768,22 @@ static int wait_timeout_remaining(struct __kernel_timespec *timeout, const struc
     return 1;
 }
 
-static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout,
-                                         UringApiCompletionCallback c_callback, void *c_callback_user_data,
-                                         PyObject *py_callback) {
-    struct io_uring_cqe *cqe = NULL;
-    int reap_ret = 0;
-    int first = 1;
-    int delivered = 0;
-    int callback_failed = 0;
-    uint64_t harvested = 0;
-    PyObject *exc_type = NULL;
-    PyObject *exc_value = NULL;
-    PyObject *exc_tb = NULL;
-    struct timespec deadline;
-    int have_deadline = 0;
-    uint64_t prepared_at = 0;
-
-    /* every Ring.wait() that reaches the reap, including an empty return.
-     * an internal retry is the same call: it does not count again. */
-    ring_note_relaxed(&self->stats.wait_calls, 1);
-    if (timeout_kind == URING_API_WAIT_TIMEOUT && timeout != NULL) {
-        wait_deadline_from_timeout(&deadline, timeout);
-        have_deadline = 1;
-    }
-
-    for (;;) {
-        int saw_wake = 0;
-        int from_sticky = 0;
-
-        delivered = 0;
-        callback_failed = 0;
-        harvested = 0;
-        first = 1;
-        cqe = NULL;
-        reap_ret = 0;
-
-        Py_BEGIN_ALLOW_THREADS;
-        reap_ret = reap_host_cqe(self, timeout_kind, timeout, &cqe, &from_sticky, 1);
-        Py_END_ALLOW_THREADS;
-
-        if (handle_reap_ret(reap_ret, 0) < 0) {
-            return NULL;
-        }
-        if (reap_ret != 0 || !cqe) {
-            /* idle, timeout, or a sticky break_wait with nothing queued.
-             * not a silent burst: return. retrying would swallow the wake. */
-            Py_RETURN_NONE;
-        }
-
-        /* this burst's handling: callbacks, a send-all leg, a parked fill.
-         * solo wait submits when the publish count moves. a service thread
-         * does not read it. */
-        prepared_at = ring_thread_publish_sqes();
-
-        for (;;) {
-            UringApiStagedCQE staged;
-            int take;
-
-            if (!first) {
-                int peek_ret = io_uring_peek_cqe(&self->ring, &cqe);
-                if (peek_ret != 0 || !cqe) {
-                    break;
-                }
-            }
-            take = consume_cqe(self, cqe, &staged);
-            harvested++;
-            first = 0;
-            if (take == CQE_TAKE_WAKE) {
-                saw_wake = 1;
-                continue;
-            }
-            if (take == CQE_TAKE_SKIP) {
-                continue;
-            }
-            {
-                int saw = apply_ready_cqe(self, &staged, c_callback, c_callback_user_data, py_callback,
-                                          &callback_failed, &exc_type, &exc_value, &exc_tb);
-
-                if (saw < 0) {
-                    /* packaging can queue a copy and then fail. that copy
-                     * still belongs to this burst's flush. */
-                    ring_note_wait_burst(&self->stats.wait_front_events, &self->stats.wait_front_cqes, harvested);
-                    (void)wait_flush_keeping_error(self, prepared_at);
-                    Py_XDECREF(exc_type);
-                    Py_XDECREF(exc_value);
-                    Py_XDECREF(exc_tb);
-                    return NULL;
-                }
-                if (saw > 0) {
-                    delivered++;
-                }
-            }
-        }
-        ring_note_wait_burst(&self->stats.wait_front_events, &self->stats.wait_front_cqes, harvested);
-
-        if (callback_failed) {
-            /* same flush as the success path. the callback error stays
-             * the one wait() raises. */
-            PyErr_Restore(exc_type, exc_value, exc_tb);
-            (void)wait_flush_keeping_error(self, prepared_at);
-            return NULL;
-        }
-        /* submit what this burst filled. the send-all completion already
-         * copied its FIFO. the publish count is the gate: a plain ring moves it for a
-         * waitable SQE, SQPOLL also for a direct nowait. a burst that
-         * prepared nothing does not enter. peek returns after this, so a
-         * leg filled here is not left for the next wait(). */
-        if (driver_flush_if_prepared(self, prepared_at) < 0) {
-            return NULL;
-        }
-        /* nothing user-visible, and not a break_wait (wake NOP, or the
-         * sticky latch when the reaper was not yet inside io_uring_enter).
-         * park again. the post-burst flush already published this thread's
-         * SQEs. a timed wait keeps the original deadline and parks with the
-         * time still left; if that has run out it returns. */
-        if (timeout_kind != URING_API_WAIT_PEEK && delivered == 0 && !saw_wake && !from_sticky) {
-            if (have_deadline && !wait_timeout_remaining(timeout, &deadline)) {
-                Py_RETURN_NONE;
-            }
-            continue;
-        }
-        break;
-    }
-    Py_RETURN_NONE;
-}
-
-/* 1 when this before-wait flush should call io_uring_submit. a normal
- * ring does that for a waitable queue. SQPOLL always does. liburing's
- * submit copies the tail when its userspace head is behind, and an
- * empty publish does not enter. */
-static int wait_flush_should_publish(UringApiRing *self) {
-    if ((self->setup_flags & IORING_SETUP_SQPOLL) != 0) {
-        return 1;
-    }
-    return self->sq_waitable;
-}
-
-/*
- * Flush prepared SQEs so lazy-queued ops can complete.
- * A normal ring skips when sq_waitable is clear. A direct close,
- * shutdown, or poll_remove does not set it, and neither does a nowait
- * cancel of a recv_multishot with no_deliver_multi. Any other cancel
- * does. A nowait op copied out of a conflict FIFO
- * does too. Those non-waitable SQEs stay queued until submit() or a
- * later waitable SQE. SQPOLL publishes them here, before the wait blocks.
- * ring_flush_pending skips io_uring_enter when the SQ is empty.
- */
-static int wait_flush_pending_sqes(UringApiRing *self, unsigned char kind) {
-    unsigned char saved_kind;
-    int ret = 0;
-
-    Py_BEGIN_CRITICAL_SECTION(self);
-    /* main: before the first reap. worker: serve_completions harvest
-     * only. poll() does not call this. the post-burst count flush is
-     * driver_flush_if_prepared. */
-    saved_kind = ring_submit_kind_push(self, kind);
-    if (ring_check_open(self) < 0) {
-        ret = -1;
-    } else if (wait_flush_should_publish(self) && ring_flush_pending(self, NULL) < 0) {
-        ret = -1;
-    }
-    ring_submit_kind_pop(self, saved_kind);
-    Py_END_CRITICAL_SECTION();
-    return ret;
-}
-
-/* Driver handled a burst. prepared_at is the publish count from before that
- * handling. The send-all completion already copied its FIFO. Submit when
- * the publish count moved. A plain ring moves it for a waitable SQE.
- * SQPOLL also moves it for a direct nowait. A next leg and a parked copy
- * are waitable fills, so they move the count and this publish copies the
- * whole unpublished tail. An empty burst does not enter. Does not use the
- * service-waiter role or the host-asleep latch. 0 if nothing was required,
- * -1 on error. */
-static int driver_flush_if_prepared(UringApiRing *self, uint64_t prepared_at) {
-    unsigned char saved_kind;
-    int ret = 0;
-
-    Py_BEGIN_CRITICAL_SECTION(self);
-    saved_kind = ring_submit_kind_push(self, URING_API_SUBMIT_MAIN);
-    if (ring_check_open(self) < 0) {
-        ret = -1;
-    } else if (ring_thread_publish_sqes() != prepared_at) {
-        ret = ring_flush_pending(self, NULL);
-    }
-    ring_submit_kind_pop(self, saved_kind);
-    Py_END_CRITICAL_SECTION();
-    return ret;
-}
-
-/* Burst flush while wait() is already failing. A flush error is
- * unraisable so the callback or packaging error stays the result.
- * -1 when an error is set on return. */
-static int wait_flush_keeping_error(UringApiRing *self, uint64_t prepared_at) {
-    PyObject *err_type = NULL;
-    PyObject *err_value = NULL;
-    PyObject *err_tb = NULL;
-    int had;
-
-    had = PyErr_Occurred() != NULL;
-    if (had) {
-        PyErr_Fetch(&err_type, &err_value, &err_tb);
-    }
-    if (driver_flush_if_prepared(self, prepared_at) < 0) {
-        if (had) {
-            PyErr_WriteUnraisable((PyObject *)self);
-        } else {
-            return -1;
-        }
-    }
-    if (had) {
-        PyErr_Restore(err_type, err_value, err_tb);
-        return -1;
-    }
-    return 0;
-}
-
-/*
- * Wait order (lazy submit):
- *  1. Flush prepared SQEs when sq_waitable is set
- *     (no-op if the SQ is empty or nothing waitable is queued). A setup
- *     flag that forbids that enter is OSError. SQPOLL calls
- *     io_uring_submit here, including for a direct nowait, before the
- *     wait blocks. Liburing copies the tail when its head is behind. A
- *     cancel is waitable unless it is nowait and the target is a
- *     recv_multishot with no_deliver_multi. Callers need not
- *     ring.submit() first for that work. A send-all next leg, or a
- *     copy off a per-fd FIFO, is a waitable fill and goes out with
- *     the same publish.
- *  2. Drain with the caller's timeout (blocking / timed / peek). liburing's
- *     wait_cqe peeks the CQ before entering the kernel when CQEs are ready.
- *  3. After handling a burst, submit if this thread's publish count moved
- *     since the snapshot taken before that handling. Drain parks first.
- *     A plain ring moves the count for a waitable SQE. SQPOLL also moves
- *     it for a direct nowait. A burst that prepared nothing does not enter.
- *     A blocking or timed wait that delivered nothing, and was not a
- *     break_wait, parks again with the time still left. A peek returns
- *     after step 3's flush. There is no further flush on the way out.
- */
-/* Caller holds the ring critical section. from_wait_idle marks the
- * creating thread so its break_wait sets the leave flag. a joined
- * wait() passes 0. */
-static void wait_loop_mark(UringApiRing *self, int from_wait_idle) {
+/* Caller holds the ring critical section. Marks this thread as the
+ * host participant. The creating thread is marked so its break_wait
+ * sets the leave flag. */
+static void wait_loop_mark(UringApiRing *self) {
     self->wait_in_loop = 1;
-    if (from_wait_idle && break_wait_from_owner_thread(self)) {
+    if (break_wait_from_owner_thread(self)) {
         self->owner_in_wait_idle = 1;
     }
 }
 
-/* Drop the sticky leave from this wait(). joining also clears wait_in_loop
- * and, when no service worker remains, the receive slot. */
-static void wait_participant_end(UringApiRing *self, int joining) {
+/* Drop the sticky leave from this wait(). Also clears wait_in_loop and,
+ * when no service worker remains, the receive slot. */
+static void wait_participant_end(UringApiRing *self) {
     pthread_mutex_lock(&self->cqe_mu);
     self->wait_leave = 0;
     pthread_mutex_unlock(&self->cqe_mu);
-    if (!joining) {
-        return;
-    }
     Py_BEGIN_CRITICAL_SECTION(self);
     self->wait_in_loop = 0;
     self->owner_in_wait_idle = 0;
@@ -1052,89 +791,6 @@ static void wait_participant_end(UringApiRing *self, int joining) {
         self->receive_state = URING_API_RECEIVE_IDLE;
     }
     Py_END_CRITICAL_SECTION();
-}
-
-PyObject *UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
-    UringApiCompletionCallback c_callback = NULL;
-    void *c_callback_user_data = NULL;
-    PyObject *py_callback = NULL;
-    PyObject *ready;
-    int joining = 0;
-    int failed = 0;
-
-    if (ring_check_open(self) < 0) {
-        return NULL;
-    }
-
-    Py_BEGIN_CRITICAL_SECTION(self);
-    if (!self->initialized) {
-        PyErr_SetString(PyExc_RuntimeError, "ring is closed");
-        failed = 1;
-    } else if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
-        /* same loop as the workers. this thread is not a service worker,
-         * but it counts as a participant so the reaper pushes copies. */
-        if (!self->delivery_callback && !self->c_delivery_callback) {
-            PyErr_SetString(PyExc_RuntimeError, "completion service is active");
-            failed = 1;
-        } else if (self->wait_in_loop) {
-            PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
-            failed = 1;
-        } else {
-            wait_loop_mark(self, 0);
-            joining = 1;
-        }
-    } else if (self->receive_state != URING_API_RECEIVE_IDLE) {
-        PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
-        failed = 1;
-    } else if (!self->delivery_callback && !self->c_delivery_callback) {
-        PyErr_SetString(PyExc_RuntimeError, "delivery callback is not set");
-        failed = 1;
-    } else {
-        self->receive_state = URING_API_RECEIVE_WAITING;
-    }
-    Py_END_CRITICAL_SECTION();
-    if (failed) {
-        return NULL;
-    }
-
-    /* one sample for this wait: kernel wait can drop the GIL, and Ring.callback
-     * may change while receive_state is WAITING. */
-    (void)delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
-
-    if (joining) {
-        unsigned char kind = break_wait_from_owner_thread(self) ? URING_API_SUBMIT_MAIN : URING_API_SUBMIT_WORKER;
-        int loop_ret;
-
-        if (wait_flush_pending_sqes(self, kind) < 0) {
-            wait_participant_end(self, 1);
-            Py_XDECREF(py_callback);
-            return NULL;
-        }
-        loop_ret =
-            participant_service_loop(self, 1, timeout_kind, timeout, c_callback, c_callback_user_data, py_callback);
-        Py_XDECREF(py_callback);
-        wait_participant_end(self, 1);
-        if (loop_ret < 0) {
-            return NULL;
-        }
-        /* callbacks are the only delivery on the shared loop. */
-        Py_RETURN_NONE;
-    }
-
-    /* one participant. do not take the service waiter role: the burst flush
-     * submits what this thread filled. poll() does not enter this path. */
-    if (wait_flush_pending_sqes(self, URING_API_SUBMIT_MAIN) < 0) {
-        receive_wait_end(self);
-        wait_participant_end(self, 0);
-        Py_XDECREF(py_callback);
-        return NULL;
-    }
-
-    ready = drain_ready_completions(self, timeout_kind, timeout, c_callback, c_callback_user_data, py_callback);
-    Py_XDECREF(py_callback);
-    receive_wait_end(self);
-    wait_participant_end(self, 0);
-    return ready;
 }
 
 static bool delivery_should_stop(UringApiRing *self) {
@@ -1813,9 +1469,9 @@ static unsigned char service_submit_kind(UringApiRing *self) {
     return URING_API_SUBMIT_WORKER;
 }
 
-/* One publish of the unpublished tail. Does not read the per-thread
- * publish count. A plain ring with an empty SQ does not enter. Caller
- * does not hold cqe_mu. a full SQ is a separate enter at prepare time. */
+/* One publish of the unpublished tail. A plain ring with an empty
+ * SQ does not enter. Caller does not hold cqe_mu. A full SQ is a
+ * separate enter at prepare time. */
 static int service_publish(UringApiRing *self) {
     unsigned char saved_kind;
     int ret = 0;
@@ -1897,8 +1553,8 @@ static int service_publish_keeping_error(UringApiRing *self, int *publish_failed
 }
 
 /* Drop a serve_completions thread out of cqe_unblocked. Publish when
- * that lands on min_sleeping. A joined wait() is the driving thread and
- * does not call this. */
+ * that lands on min_sleeping. wait() is not a service thread and does
+ * not call this. */
 static int service_depart(UringApiRing *self) {
     int publish;
     int publish_failed = 0;
@@ -1992,21 +1648,21 @@ static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int ke
     return !delivery_should_stop(self);
 }
 
-/* Shared reap loop for serve_completions() and for a host that joins it
- * (wait() or wait_idle()). A lone wait() does not enter. as_wait is the
- * host participant. It leaves on its deadline or on the sticky leave flag.
- * Its condvar wait is one sleep. Signal checks slice that sleep to
- * 100ms and the awake count stays down across the slices. Its kernel
- * sleeps are 100ms too, so a handler runs even when the enter does not
- * return EINTR. A worker blocks in io_uring_wait_cqe; that call
- * returns EINTR, and the same signal
- * check runs for both. With no other participant the claim always takes
- * the reaper and completions run inline. With more than one, the unique
+/* Shared reap loop for serve_completions() and for wait(), which is
+ * the same host entry as wait_idle(). as_wait is that host participant.
+ * It leaves on its deadline or on the sticky leave flag. With no service
+ * thread it is the only participant. Its condvar wait is one sleep.
+ * Signal checks slice that sleep to 100ms and the awake count stays down
+ * across the slices. Its kernel sleeps are 100ms too, so a handler runs
+ * even when the enter does not return EINTR. A worker blocks in
+ * io_uring_wait_cqe; that call returns EINTR, and the same signal check
+ * runs for both. With no other participant the claim always takes the
+ * reaper and completions run inline. With more than one, the unique
  * reaper pushes a copy. A thread publishes when its cond_wait or its
- * kernel reap lands on min_sleeping. Before the first blocking
- * wait_idle that floor is 1, so the last worker publishes. After it
- * drops to 0, a callback still running or a driving thread outside
- * this loop keeps the tail queued.
+ * kernel reap lands on min_sleeping. Before the first blocking wait()
+ * that floor is 1, so the last worker publishes. After it drops to 0, a
+ * callback still running or a driving thread outside this loop keeps
+ * the tail queued.
  * Returns 0, or -1 with an exception set. */
 static int participant_service_loop(UringApiRing *self, int as_wait, int timeout_kind,
                                     struct __kernel_timespec *timeout, UringApiCompletionCallback c_callback,
@@ -2094,7 +1750,7 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
              * and both the host and a worker check signals here. On a
              * worker that does nothing. On the main thread it raises
              * KeyboardInterrupt instead of OSError. */
-            reap_idle = handle_reap_ret(reap_ret, 1);
+            reap_idle = handle_reap_ret(reap_ret);
             if (reap_idle < 0) {
                 failed = 1;
                 break;
@@ -2175,7 +1831,7 @@ static int wait_idle_join(UringApiRing *self, int timeout_kind, struct __kernel_
         PyErr_SetString(PyExc_RuntimeError, "delivery callback is not set");
         failed = 1;
     } else if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
-        wait_loop_mark(self, 1);
+        wait_loop_mark(self);
     } else if (self->receive_state != URING_API_RECEIVE_IDLE) {
         PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
         failed = 1;
@@ -2183,7 +1839,7 @@ static int wait_idle_join(UringApiRing *self, int timeout_kind, struct __kernel_
         /* sole reaper for this call. WAITING blocks a service thread
          * and a second wait() until wait_participant_end. */
         self->receive_state = URING_API_RECEIVE_WAITING;
-        wait_loop_mark(self, 1);
+        wait_loop_mark(self);
     }
     Py_END_CRITICAL_SECTION();
     if (failed) {
@@ -2205,7 +1861,7 @@ static int wait_idle_join(UringApiRing *self, int timeout_kind, struct __kernel_
     }
     loop_ret = participant_service_loop(self, 1, timeout_kind, timeout, c_callback, c_callback_user_data, py_callback);
     Py_XDECREF(py_callback);
-    wait_participant_end(self, 1);
+    wait_participant_end(self);
     if (UringApiIdlePark_waiting_add(&self->idle, -1) < 0) {
         assert(0);
     }
@@ -2275,8 +1931,8 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
     }
 
     /* this worker can still publish. the driving thread's slot is the
-     * initial 1 and is not added again. a joined wait() does not enter
-     * here. min_sleeping stays 1 until a blocking wait_idle. */
+     * initial 1 and is not added again. wait() does not enter here.
+     * min_sleeping stays 1 until a blocking wait(). */
     pthread_mutex_lock(&self->cqe_mu);
     self->cqe_unblocked++;
     pthread_mutex_unlock(&self->cqe_mu);
@@ -2316,31 +1972,14 @@ int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallb
     return ret;
 }
 
-PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"timeout", NULL};
-    struct __kernel_timespec timeout;
-    PyObject *timeout_obj = Py_None;
-    int timeout_kind;
-
-    if (!URING_API_PARSE_KEYWORDS("|O", keywords, &timeout_obj)) {
-        return NULL;
-    }
-    timeout_kind = parse_timeout(timeout_obj, &timeout);
-    if (timeout_kind < 0) {
-        return NULL;
-    }
-
-    return UringApiRing_wait_impl(self, timeout_kind, &timeout);
-}
-
 static int cq_is_ready(UringApiRing *self) { return io_uring_cq_ready(&self->ring) != 0; }
 
 /*
- * Same park as wait() (unique waiter) without harvest and without
- * submit. Prepared SQEs stay queued until submit() or wait().
- * io_uring_wait_cqe / peek_cqe, no cqe_seen — a later wait() packages the CQE.
- * A peek that does not enter does not fail a setup flag. An enter the
- * kernel rejects is OSError.
+ * Park until the CQ has an entry. Does not harvest and does not submit.
+ * Prepared SQEs stay queued until submit() or a sleep that lands on
+ * min_sleeping. io_uring_wait_cqe / peek_cqe, no cqe_seen — a later
+ * wait() packages the CQE. A peek that does not enter does not fail a
+ * setup flag. An enter the kernel rejects is OSError.
  */
 int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout, int *ready) {
     struct io_uring_cqe *cqe = NULL;
@@ -2355,7 +1994,7 @@ int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel
     }
 
     Py_BEGIN_ALLOW_THREADS;
-    ret = reap_host_cqe(self, timeout_kind, timeout, &cqe, NULL, 0);
+    ret = reap_host_cqe(self, timeout_kind, timeout, &cqe);
     Py_END_ALLOW_THREADS;
 
     receive_wait_end(self);

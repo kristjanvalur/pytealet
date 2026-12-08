@@ -23,11 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   always enters to take a slot.
   One enter submits the whole tail, including a
   nowait-only queue and a send-all next leg, and an empty queue does
-  not enter on a plain ring. A lone ``wait()`` publishes before it
-  sleeps and again after its own burst. A next leg enters the same
-  way when the queue is full. A ``wait_idle`` with
-  no service thread holds the wait slot, so a full-SQ next leg still
-  enters, the same as that lone ``wait()``.
+  not enter on a plain ring. ``wait()`` is that same call. A sole
+  ``wait()`` publishes when it sleeps. A peek does not. A next leg
+  enters when the queue is full. A sole ``wait()`` holds the wait
+  slot, so a full-SQ next leg still enters.
 - ``wait_idle()`` competes with ``serve_completions()`` for the harvest
   and runs callbacks. With no service thread it is the sole reaper, and
   ``serve_completions()`` cannot start until the call returns. It
@@ -41,8 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- ``Ring.wait()`` is an alias of ``wait_idle()``. The previous drain is
-  ``wait_sync()``.
+- ``Ring.wait()`` is ``wait_idle()``. The previous drain, ``wait_sync()``,
+  is gone, and so is the per-thread publish count that only that drain
+  read. The C slot ``ring_wait`` uses the same reap and still returns
+  ``None``. The capsule ABI stays 1.
 - The publish floor starts at 1. A worker publishes when its sleep
   lands on that floor, so the last worker publishes until the host
   calls a blocking ``wait_idle``. That call drops the floor to 0 and
@@ -59,11 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``OSError``. A stuck poller is ``RuntimeError``. The C slot
   ``ring_make_room`` is gone. Removing it shifts later capsule
   pointers. The ABI stays 1.
-- ``auto_submit`` is gone. A lone ``wait()`` always publishes before it
-  sleeps: a plain ring when the queue holds a waitable SQE, and
-  ``SQPOLL`` for any unpublished tail, then again after a burst when
-  this thread's publish count moved. The C slot ``ring_auto_submit``
-  is gone. The capsule ABI stays 1.
+- ``auto_submit`` is gone. Publishing is ``submit()``, a full submission
+  queue, or a sleep that lands on the publish floor. The C slot
+  ``ring_auto_submit`` is gone. The capsule ABI stays 1.
 - ``wait_idle()`` returns ``None``. ``break_wait`` and the timeout are the
   same return. A signal handler that raises still propagates. The C
   slot ``ring_wait_idle`` no longer writes a signalled flag. The capsule

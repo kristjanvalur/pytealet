@@ -142,16 +142,6 @@ static int nowait_post_or_defer(UringApiRing *self, int must_park, unsigned int 
     return got;
 }
 
-/* nowait cancel of a silenced recv_multishot posts nothing a caller waits
- * on. every other cancel must be submitted by the next wait(), or a recv
- * (or the cancel itself) stays armed forever. */
-static int nowait_cancel_is_sq_waitable(const UringApiCompletion *target) {
-    if (target->kind == URING_API_PENDING_RECV_MULTISHOT && completion_has_bit(target, URING_API_C_NO_DELIVER_MULTI)) {
-        return 0;
-    }
-    return 1;
-}
-
 static void prep_cancel_sqe(struct io_uring_sqe *sqe, void *arg) { io_uring_prep_cancel(sqe, arg, 0); }
 
 static void prep_poll_remove_sqe(struct io_uring_sqe *sqe, void *arg) {
@@ -232,15 +222,6 @@ int try_direct_cancel_nowait(UringApiRing *self, UringApiCompletion *target) {
         }
         result = nowait_post_or_defer(self, nowait_cancel_must_park(self, target),
                                       (unsigned int)URING_API_PENDING_CANCEL, -1, prep_cancel_sqe, target);
-        /* a silenced cancel is not waitable. SQPOLL still counts it. */
-        if (result > 0) {
-            int waitable = nowait_cancel_is_sq_waitable(target);
-
-            if (waitable) {
-                self->sq_waitable = true;
-            }
-            ring_note_publish_sqe(self, waitable);
-        }
     }
     Py_END_CRITICAL_SECTION();
     return result;
@@ -256,9 +237,6 @@ int try_direct_poll_remove_nowait(UringApiRing *self, UringApiCompletion *target
         /* poll has no conflict fd. a full SQ enters. */
         result = nowait_post_or_defer(self, 0, (unsigned int)URING_API_PENDING_POLL_REMOVE, -1, prep_poll_remove_sqe,
                                       target);
-        if (result > 0) {
-            ring_note_publish_sqe(self, 0);
-        }
     }
     Py_END_CRITICAL_SECTION();
     return result;
@@ -294,9 +272,6 @@ int try_direct_close_nowait(UringApiRing *self, int fd, int abortive) {
                 fd_table_try_free(self, slot);
             }
         }
-        if (result > 0) {
-            ring_note_publish_sqe(self, 0);
-        }
     }
     Py_END_CRITICAL_SECTION();
     return result;
@@ -321,9 +296,6 @@ int try_direct_shutdown_nowait(UringApiRing *self, int fd, int how) {
         }
         result = nowait_post_or_defer(self, nowait_fd_op_must_park(self, fd), (unsigned int)URING_API_PENDING_SHUTDOWN,
                                       fd, prep_shutdown_sqe, &prep);
-        if (result > 0) {
-            ring_note_publish_sqe(self, 0);
-        }
     }
     Py_END_CRITICAL_SECTION();
     return result;
@@ -722,27 +694,6 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
             return -1;
         }
         completion_set_bit(completion, URING_API_C_PREPARED);
-        /* direct nowait cancel sets this in try_direct_cancel_nowait. a
-         * cancel that had to park is filled here, still without a Completion*
-         * on the SQE, so sqe_set_completion does not see it.
-         * a parked close, shutdown, or poll_remove sets sq_waitable, so
-         * the wait that copies it publishes the tail. a direct nowait of
-         * those ops does not: nothing is waiting on the ack. the cared
-         * count still moves for that direct nowait when the ring is SQPOLL. */
-        {
-            int waitable = 0;
-
-            if (completion->kind == URING_API_PENDING_CANCEL) {
-                if (nowait_cancel_is_sq_waitable((UringApiCompletion *)completion->cancel_target)) {
-                    self->sq_waitable = true;
-                    waitable = 1;
-                }
-            } else if (from_parked) {
-                self->sq_waitable = true;
-                waitable = 1;
-            }
-            ring_note_publish_sqe(self, waitable);
-        }
         stage_a_discharge_close(self, completion);
         return 0;
     }
