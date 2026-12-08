@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import os
 import socket
-import threading
-import time
 
 import pytest
 
@@ -35,55 +32,6 @@ def test_ring_submit_flushes_prepared_ops():
         writer.close()
 
 
-def test_wait_submits_a_lone_cancel_of_an_ordinary_recv():
-    """A nowait cancel of an ordinary recv is waitable. The next wait submits it."""
-
-    require_uring()
-
-    reader, writer = socket.socketpair()
-    try:
-        reader.setblocking(False)
-        writer.setblocking(False)
-        with uring_api.Ring() as ring:
-            pending = ring.prepare_recv(reader.fileno(), bytearray(4))
-            assert ring.submit() >= 1
-            before = ring.stats()
-            assert ring.prepare_cancel_nowait(pending) is None
-            wait_batch(ring, 0)
-            after = ring.stats()
-            assert after["submit_main_events"] == before["submit_main_events"] + 1
-            assert after["submit_main_sqes"] == before["submit_main_sqes"] + 1
-    finally:
-        reader.close()
-        writer.close()
-
-
-def test_wait_submits_nowait_queued_ahead_of_a_waitable():
-    """The SQ is ordered: a non-waitable SQE already ahead of a waitable one is submitted with it."""
-
-    require_uring()
-
-    reader, writer = socket.socketpair()
-    fd = os.dup(reader.fileno())
-    try:
-        reader.setblocking(False)
-        writer.setblocking(False)
-        with uring_api.Ring() as ring:
-            before = ring.stats()
-            assert ring.prepare_close_nowait(fd) is None
-            fd = -1
-            ring.prepare_recv(reader.fileno(), bytearray(4))
-            wait_batch(ring, 0)
-            after = ring.stats()
-            assert after["submit_main_events"] == before["submit_main_events"] + 1
-            assert after["submit_main_sqes"] == before["submit_main_sqes"] + 2
-    finally:
-        if fd >= 0:
-            os.close(fd)
-        reader.close()
-        writer.close()
-
-
 def test_wait_flushes_without_explicit_submit():
     require_uring()
 
@@ -105,7 +53,7 @@ def test_wait_flushes_without_explicit_submit():
 
 
 def test_wait_flushes_pending_even_when_cq_already_has_completions():
-    """wait() publishes prepared SQEs at entry, not only when the CQ is empty."""
+    """A blocking wait publishes a prepared recv even when a completion is already ready."""
 
     import time
 
@@ -213,44 +161,6 @@ def _fill_sq_with_recv(ring: uring_api.Ring, reader: socket.socket) -> list[obje
     for _ in range(ring.sq_entries):
         pending.append(ring.prepare_recv(reader.fileno(), bytearray(1), 0, object()))
     return pending
-
-
-@pytest.mark.parametrize(
-    "ring_flags",
-    [
-        pytest.param(0, id="plain"),
-        pytest.param(None, id="sqpoll-default"),
-    ],
-)
-def test_full_sq_leaves_the_new_sqe_for_wait(ring_flags: int | None):
-    """A full SQ submits to free a slot. wait() publishes the SQE that then fits.
-
-    Plain and SQPOLL both block inside prepare until a slot exists.
-    """
-
-    require_uring()
-
-    reader, writer = socket.socketpair()
-    try:
-        reader.setblocking(False)
-        writer.setblocking(False)
-        kwargs: dict[str, object] = {"entries": 2}
-        if ring_flags is not None:
-            kwargs["flags"] = ring_flags
-        with uring_api.Ring(**kwargs) as ring:
-            _fill_sq_with_recv(ring, reader)
-            extra = ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
-            assert extra.prepared is True
-            made = ring.stats()
-            assert made["submit_sq_full_events"] == 1
-            assert made["submit_sq_full_sqes"] == ring.sq_entries
-            assert made["submit_main_sqes"] == 0
-            assert wait_batch(ring, 0) == []
-            assert ring.stats()["submit_main_sqes"] == 1
-            assert ring.submit() == 0
-    finally:
-        reader.close()
-        writer.close()
 
 
 def test_full_sq_flushes_the_prefix():

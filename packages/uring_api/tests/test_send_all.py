@@ -114,8 +114,9 @@ def test_send_all_pending_count_holds_between_legs():
             saw_mid_drain = False
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
-                # peek: a timed wait would park again on each silent leg and
-                # this thread would not get back to drain the socket.
+                # peek, so this thread can drain between silent legs.
+                # a peek does not publish, so submit the leg filled last time.
+                ring.submit()
                 batch = wait_batch(ring, 0)
                 if pending in batch:
                     break
@@ -275,6 +276,7 @@ def test_send_all_nowait_error_callback_mode():
 
     def on_complete(completion: uring_api.Completion) -> None:
         delivered.append(completion)
+        ring.break_wait()
 
     with uring_api.Ring() as ring:
         ring.callback = on_complete
@@ -405,6 +407,8 @@ def test_send_all_then_close_nowait_waits_for_drain():
                 except BlockingIOError:
                     pass
                 # peek, so a silent send leg returns and this thread can read.
+                # a peek does not publish, so submit the leg filled last time.
+                ring.submit()
                 seen.extend(wait_batch(ring, 0) or [])
             remaining = _drain_reader(reader, len(payload) - 1, timeout=0.2)
             done = pending if pending in seen else _wait_handle(ring, pending)
@@ -421,10 +425,24 @@ def test_send_all_then_close_nowait_waits_for_drain():
 
 
 def _drive_callback(ring: uring_api.Ring, timeout: float = 2.0) -> None:
-    deadline = time.monotonic() + timeout
-    while ring.pending_count() and time.monotonic() < deadline:
-        assert ring.wait(0.2) is None
-    assert ring.pending_count() == 0
+    previous = ring.callback
+
+    def end_wait(completion: uring_api.Completion) -> None:
+        try:
+            if previous is not None:
+                previous(completion)
+        finally:
+            ring.break_wait()
+
+    ring.callback = end_wait
+    try:
+        deadline = time.monotonic() + timeout
+        while ring.pending_count() and time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            assert ring.wait(min(0.2, remaining)) is None
+        assert ring.pending_count() == 0
+    finally:
+        ring.callback = previous
 
 
 def _drive_until_idle(ring: uring_api.Ring, timeout: float = 2.0) -> None:
@@ -1398,6 +1416,7 @@ def test_second_send_all_queues_behind_first():
                     got.extend(reader.recv(8192))
                 except BlockingIOError:
                     pass
+                ring.submit()
                 seen.extend(wait_batch(ring, 0) or [])
             first_done = first if first in seen else _wait_handle(ring, first)
             second_done = second if second in seen else _wait_handle(ring, second)
@@ -1496,6 +1515,7 @@ def test_cancel_of_queued_send_all_after_active():
                     reader.recv(8192)
                 except BlockingIOError:
                     pass
+                ring.submit()
                 seen.extend(wait_batch(ring, 0) or [])
             assert ring.pending_count() == 0
             assert first.res == len(first_payload) or first.res > 0
@@ -1515,9 +1535,9 @@ def test_cancel_of_queued_send_all_after_active():
 def test_send_all_next_leg_flushes_when_sq_full():
     """A continuation submits to take a slot when the queue is full.
 
-    The fillers are direct nowait closes. A lone wait() does not publish
-    those before it reaps, so the queue is still full when the next leg
-    is filled.
+    The fillers are direct nowait closes. A peek harvests without
+    publishing them, so the queue is still full when the next leg is
+    filled. submit() then publishes the leg that took the free slot.
     """
     require_uring()
 
@@ -1544,7 +1564,11 @@ def test_send_all_next_leg_flushes_when_sq_full():
             drainer.start()
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and pending.result is None:
-                wait_batch(ring, 0.05)
+                wait_batch(ring, 0)
+                if ring.stats()["submit_sq_full_sqes"] >= 1:
+                    ring.submit()
+                else:
+                    time.sleep(0.001)
             if pending.result is None:
                 pytest.fail("send_all did not complete")
             assert pending.res == len(payload)
@@ -1849,7 +1873,7 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
     ],
 )
 def test_submit_publishes_parked_fifo(ring_flags: int | None):
-    """submit() covers a send parked on a busy fd. The completion that copies it publishes."""
+    """submit() covers a send parked on a busy fd. The completion copies it onto the queue."""
 
     require_uring()
 
@@ -1865,6 +1889,8 @@ def test_submit_publishes_parked_fifo(ring_flags: int | None):
             published = ring.stats()["submit_main_sqes"]
             assert _wait_handle(ring, first).res == 5
             assert second.prepared is True
+            # the completion copies the parked send. the next submit publishes it.
+            assert ring.submit() >= 1
             assert ring.stats()["submit_main_sqes"] > published
             assert _wait_handle(ring, second).res == 5
             assert reader.recv(10) == b"helloworld"
@@ -1881,7 +1907,7 @@ def test_submit_publishes_parked_fifo(ring_flags: int | None):
     ],
 )
 def test_fd_queue_publishes_queued_prepare(ring_flags: int | None):
-    """Copying a parked send publishes it, and an unpublished prepare already on the tail."""
+    """The completion copies a parked send. submit() publishes that copy and a queued recv."""
 
     require_uring()
 
@@ -1903,6 +1929,8 @@ def test_fd_queue_publishes_queued_prepare(ring_flags: int | None):
             assert ring.stats()["submit_main_sqes"] == published
             assert _wait_handle(ring, first).res == 5
             assert second.prepared is True
+            # the sleep published the queued recv. submit publishes the copy.
+            assert ring.submit() >= 1
             assert ring.stats()["submit_main_sqes"] >= published + 2
             assert _wait_handle(ring, second).res == 5
             idle_w.send(b"z")
@@ -1913,46 +1941,6 @@ def test_fd_queue_publishes_queued_prepare(ring_flags: int | None):
         writer.close()
         idle_r.close()
         idle_w.close()
-
-
-@pytest.mark.parametrize(
-    "ring_flags",
-    [
-        pytest.param(0, id="plain"),
-        pytest.param(None, id="sqpoll-default"),
-    ],
-)
-def test_wait_callback_error_publishes_fd_queue_copy(ring_flags: int | None):
-    """A callback exception does not skip the wait() publish of an fd-queue copy."""
-
-    require_uring()
-
-    reader, writer = socket.socketpair()
-    try:
-        reader.setblocking(False)
-        writer.setblocking(False)
-
-        def on_complete(_completion: uring_api.Completion) -> None:
-            raise RuntimeError("callback failed")
-
-        with _plain_or_default_ring(ring_flags) as ring:
-            ring.callback = on_complete
-            first = ring.prepare_send_all(writer.fileno(), b"hello")
-            second = ring.prepare_send_all(writer.fileno(), b"world")
-            assert second.prepared is False
-            assert ring.submit() >= 1
-            published = ring.stats()["submit_main_sqes"]
-            with pytest.raises(RuntimeError, match="callback failed"):
-                wait_batch(ring, 2.0)
-            assert first.res == 5
-            assert second.prepared is True
-            assert ring.stats()["submit_main_sqes"] > published
-            ring.callback = None
-            assert _wait_handle(ring, second).res == 5
-            assert reader.recv(16) == b"helloworld"
-    finally:
-        reader.close()
-        writer.close()
 
 
 def _plain_or_default_ring(ring_flags: int | None) -> uring_api.Ring:

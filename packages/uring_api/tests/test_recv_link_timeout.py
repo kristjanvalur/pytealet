@@ -271,8 +271,9 @@ def test_link_timeout_rejects_a_ring_smaller_than_the_pair():
 def test_send_all_timeout_flushes_when_pair_does_not_fit():
     """A timed continuation submits to free two slots.
 
-    The fillers are direct nowait closes. A lone wait() does not publish
-    those before it reaps, so the queue is still full when the pair is filled.
+    The fillers are direct nowait closes. A peek harvests without
+    publishing them, so the queue is still full when the pair is filled.
+    submit() then publishes the pair that took the free slots.
     """
     require_uring()
 
@@ -303,6 +304,10 @@ def test_send_all_timeout_flushes_when_pair_does_not_fit():
                 except BlockingIOError:
                     pass
                 wait_batch(ring, 0)
+                if ring.stats()["submit_sq_full_sqes"] >= 1:
+                    ring.submit()
+                else:
+                    time.sleep(0.001)
             assert pending.result == len(payload), ring.stats()
             stats = ring.stats()
             if stats["next_leg"] == 0:
@@ -310,6 +315,7 @@ def test_send_all_timeout_flushes_when_pair_does_not_fit():
             assert stats["submit_sq_full_sqes"] >= 1
             deadline = time.monotonic() + 1.0
             while ring.pending_count() and time.monotonic() < deadline:
+                ring.submit()
                 wait_batch(ring, 0)
             assert ring.pending_count() == 0
     finally:

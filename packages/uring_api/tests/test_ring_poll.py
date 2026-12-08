@@ -113,6 +113,7 @@ def test_ring_poll_remove_stops_multishot_poll_when_available():
 
             remove_handle = ring.prepare_poll_remove(handle)
             assert remove_handle.kind == uring_api.COMPLETION_KIND_POLL_REMOVE
+            assert ring.submit() >= 1
             removed = False
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:

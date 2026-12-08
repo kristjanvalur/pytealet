@@ -371,6 +371,7 @@ def test_c_api_poll_remove_operation_when_available():
             assert first.kind == uring_api.COMPLETION_KIND_POLL_MULTISHOT
 
             client.prepare_poll_remove(ring, handle)
+            assert ring.submit() >= 1
             removed = False
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:

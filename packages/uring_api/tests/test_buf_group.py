@@ -427,6 +427,7 @@ def test_ring_recv_multishot_completion_when_available():
                 assert completion.flags & uring_api.IORING_CQE_F_MORE
 
             ring.prepare_cancel(handle)
+            assert ring.submit() >= 1
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
                 for completion in wait_batch(ring, 0.0):

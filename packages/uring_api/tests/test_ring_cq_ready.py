@@ -69,6 +69,9 @@ def test_break_wait_unblocks_poll():
         assert results in ([True], [False])
         batch = wait_batch(ring, 0)
         assert batch == []
+        # the break that woke poll leaves the flag set, so that peek
+        # returns without taking the wake NOP. the next one harvests it.
+        assert wait_batch(ring, 0) == []
         assert ring.poll(0) is False
 
 

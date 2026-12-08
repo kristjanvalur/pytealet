@@ -493,6 +493,7 @@ def test_conflict_park_ref_drops_when_the_send_completes():
         got = bytearray()
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and (first.result is None or parked.result is None):
+            ring.submit()
             try:
                 chunk = reader.recv(64)
             except BlockingIOError:

@@ -204,7 +204,8 @@ def test_stats_inline_send_all_next_leg_is_not_a_next_submit():
             deadline = time.monotonic() + 2.0
             while pending.result is None and time.monotonic() < deadline:
                 # peek, so this thread can drain between silent send legs.
-                # a timed wait would hold the deadline and not return.
+                # a peek does not publish, so submit the leg filled last time.
+                ring.submit()
                 wait_batch(ring, 0)
                 try:
                     reader.recv(65536)
@@ -212,8 +213,8 @@ def test_stats_inline_send_all_next_leg_is_not_a_next_submit():
                     pass
             assert pending.res == len(payload)
             stats = _stats(ring)
-            # inline wait() does not hold the service waiter. the burst
-            # flush submits a continuation this thread filled.
+            # submit() between peeks publishes each leg. that is submit_main,
+            # not a separate next-leg counter, and this thread is the reaper.
             assert stats["sqe"] == 1 + stats["next_leg"]
             assert stats["cqe"] == stats["sqe"]
             published = (

@@ -640,6 +640,7 @@ def test_ring_wait_with_callback_delivers_and_returns_none_when_available():
 
         def callback(completion):
             completions.append(completion)
+            ring.break_wait()
 
         with uring_api.Ring() as ring:
             ring.callback = callback
@@ -747,6 +748,7 @@ def test_ring_wait_with_callback_delivers_each_ready_cqe_when_available():
 
         def callback(completion):
             completions.append(completion)
+            ring.break_wait()
 
         with uring_api.Ring() as ring:
             ring.callback = callback

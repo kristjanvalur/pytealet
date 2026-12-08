@@ -38,15 +38,22 @@ def collect_until_stable() -> None:
         pass
 
 def wait_batch(ring: uring_api.Ring, timeout: float | None = None) -> list[uring_api.Completion]:
-    """Collect the completions wait() delivers. wait() itself returns None."""
+    """Collect the completions one wait() delivers. wait() itself returns None.
+
+    A user-visible completion calls break_wait, so the wait returns after
+    the ready burst. A silent completion does not run this callback.
+    """
 
     batch: list[uring_api.Completion] = []
     previous = ring.callback
 
     def collect(completion: uring_api.Completion) -> None:
         batch.append(completion)
-        if previous is not None:
-            previous(completion)
+        try:
+            if previous is not None:
+                previous(completion)
+        finally:
+            ring.break_wait()
 
     ring.callback = collect
     try:

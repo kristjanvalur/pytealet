@@ -236,29 +236,6 @@ def test_wait_does_not_submit_silenced_recv_multishot_cancel():
         writer.close()
 
 
-def test_wait_submits_recv_multishot_cancel_without_the_flag():
-    """A nowait cancel of recv_multishot is waitable when the flag is clear."""
-
-    require_uring()
-
-    reader, writer = socket.socketpair()
-    try:
-        reader.setblocking(False)
-        writer.setblocking(False)
-        with uring_api.Ring() as ring:
-            _group, handle = _prepare_multishot(ring, reader)
-            assert ring.submit() >= 1
-            before = ring.stats()
-            ring.prepare_cancel_nowait(handle)
-            wait_batch(ring, 0)
-            after = ring.stats()
-            assert after["submit_main_events"] == before["submit_main_events"] + 1
-            assert after["submit_main_sqes"] == before["submit_main_sqes"] + 1
-    finally:
-        reader.close()
-        writer.close()
-
-
 def test_no_deliver_multi_does_not_drop_accept_fd():
     """The flag does not swallow accept_multishot. The caller still owns the fd."""
 

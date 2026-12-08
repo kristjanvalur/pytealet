@@ -39,6 +39,7 @@ def test_recv_callback_releases_slice_while_completion_is_live():
         def on_complete(completion: uring_api.Completion) -> None:
             target.release()
             seen.append(completion.res)
+            ring.break_wait()
 
         with uring_api.Ring() as ring:
             ring.callback = on_complete
@@ -75,6 +76,7 @@ def test_send_zc_callback_keeps_the_buffer_until_notif():
             with pytest.raises(BufferError):
                 view.release()
             released = True
+            ring.break_wait()
 
         with uring_api.Ring() as ring:
             ring.callback = on_complete
@@ -319,6 +321,7 @@ def test_ring_accept_multishot_tcp_nodelay_when_available():
             accepted = _accepted_socket(completion)
             assert accepted.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
             ring.prepare_cancel(handle)
+            assert ring.submit() >= 1
             cancelled = False
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
@@ -477,6 +480,7 @@ def test_ring_accept_multishot_completion_when_available():
                 assert accepted_sock.getpeername() == client.getsockname()
 
             ring.prepare_cancel(handle)
+            assert ring.submit() >= 1
             cancelled = False
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
@@ -753,6 +757,7 @@ def test_ring_shutdown_nowait_no_completion():
 
     def on_complete(completion: object) -> None:
         delivered.append(completion)
+        ring.break_wait()
 
     reader, writer = socket.socketpair()
     try:
@@ -922,6 +927,7 @@ def test_ring_close_nowait_no_completion():
 
     def on_complete(completion: object) -> None:
         delivered.append(completion)
+        ring.break_wait()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     fd = sock.detach()
