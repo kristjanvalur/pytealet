@@ -5,7 +5,6 @@
 #include "uring_api_ring.h"
 
 #include <errno.h>
-#include <stdlib.h>
 
 #include "uring_api_bufgroup.h"
 #include "uring_api_bufview.h"
@@ -54,9 +53,6 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     }
     self->cqe_waiting = 0;
     self->cqe_unblocked = 1;
-    self->publish_threshold = URING_API_DEFAULT_PUBLISH_THRESHOLD;
-    self->publish_interval_ns = 0;
-    self->last_publish_ns = 0;
 #ifdef URING_API_USE_PYTHREAD_MUTEX
     self->refcount_mutex = PyThread_allocate_lock();
     if (!self->refcount_mutex) {
@@ -86,150 +82,30 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         return NULL;
     }
     self->setup_flags = 0;
-    ring_submission_policy_apply(self);
     self->sq_waitable = false;
     self->skip_owner_break_wait = true;
     return (PyObject *)self;
 }
 
-/* omitted argument. an explicit Ring(publish_threshold=) wins, including 0.
- * otherwise URING_API_PUBLISH_THRESHOLD, then the built-in default. */
-static int publish_threshold_value(PyObject *threshold_obj, unsigned int *out) {
-    const char *env;
-    char *end = NULL;
-    unsigned long value;
-
-    if (threshold_obj != NULL) {
-        if (!PyLong_Check(threshold_obj)) {
-            PyErr_SetString(PyExc_TypeError, "publish_threshold must be an int");
-            return -1;
-        }
-        value = PyLong_AsUnsignedLong(threshold_obj);
-        if (value == (unsigned long)-1 && PyErr_Occurred()) {
-            PyErr_Clear();
-            PyErr_SetString(PyExc_ValueError, "publish_threshold must be between 0 and UINT_MAX");
-            return -1;
-        }
-        if (value > UINT_MAX) {
-            PyErr_SetString(PyExc_ValueError, "publish_threshold must be between 0 and UINT_MAX");
-            return -1;
-        }
-        *out = (unsigned int)value;
-        return 0;
-    }
-    env = getenv("URING_API_PUBLISH_THRESHOLD");
-    if (env == NULL || env[0] == '\0') {
-        *out = URING_API_DEFAULT_PUBLISH_THRESHOLD;
-        return 0;
-    }
-    if (env[0] == '-') {
-        PyErr_SetString(PyExc_ValueError, "URING_API_PUBLISH_THRESHOLD must be an integer from 0 to UINT_MAX");
-        return -1;
-    }
-    errno = 0;
-    value = strtoul(env, &end, 10);
-    if (errno != 0 || end == env || *end != '\0' || value > UINT_MAX) {
-        PyErr_SetString(PyExc_ValueError, "URING_API_PUBLISH_THRESHOLD must be an integer from 0 to UINT_MAX");
-        return -1;
-    }
-    *out = (unsigned int)value;
-    return 0;
-}
-
-/* seconds to nanoseconds. 0 stays 0. a positive value below 1 ns is 1,
- * so it does not disable the bound. caller has rejected nan, inf, and
- * a negative. */
-static uint64_t publish_interval_ns_from_seconds(double seconds) {
-    double ns;
-
-    if (seconds == 0.0) {
-        return 0;
-    }
-    ns = seconds * 1000000000.0;
-    if (ns < 1.0) {
-        return 1;
-    }
-    ns += 0.5;
-    if (ns >= 18446744073709551616.0) {
-        return UINT64_MAX;
-    }
-    return (uint64_t)ns;
-}
-
-/* omitted argument. an explicit Ring(publish_interval=) wins, including 0.
- * otherwise URING_API_PUBLISH_INTERVAL, then 0. stored as nanoseconds. */
-static int publish_interval_value(PyObject *interval_obj, uint64_t *out) {
-    const char *env;
-    char *end = NULL;
-    double seconds;
-
-    if (interval_obj != NULL) {
-        if (PyFloat_Check(interval_obj)) {
-            seconds = PyFloat_AsDouble(interval_obj);
-        } else if (PyLong_Check(interval_obj)) {
-            seconds = PyLong_AsDouble(interval_obj);
-            if (seconds == -1.0 && PyErr_Occurred()) {
-                PyErr_SetString(PyExc_ValueError, "publish_interval must be a non-negative finite number of seconds");
-                return -1;
-            }
-        } else {
-            PyErr_SetString(PyExc_TypeError, "publish_interval must be a float");
-            return -1;
-        }
-        if (seconds != seconds || seconds < 0.0 || seconds > 1.0e10) {
-            PyErr_SetString(PyExc_ValueError, "publish_interval must be a non-negative finite number of seconds");
-            return -1;
-        }
-        *out = publish_interval_ns_from_seconds(seconds);
-        return 0;
-    }
-    env = getenv("URING_API_PUBLISH_INTERVAL");
-    if (env == NULL || env[0] == '\0') {
-        *out = 0;
-        return 0;
-    }
-    errno = 0;
-    seconds = strtod(env, &end);
-    if (errno != 0 || end == env || *end != '\0' || seconds != seconds || seconds < 0.0 || seconds > 1.0e10) {
-        PyErr_SetString(PyExc_ValueError, "URING_API_PUBLISH_INTERVAL must be a non-negative finite number of seconds");
-        return -1;
-    }
-    *out = publish_interval_ns_from_seconds(seconds);
-    return 0;
-}
-
 int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
-    static char *keywords[] = {"entries",          "flags", "cq_entries", "skip_owner_break_wait", "publish_threshold",
-                               "publish_interval", NULL};
+    static char *keywords[] = {"entries", "flags", "cq_entries", "skip_owner_break_wait", NULL};
     struct io_uring_params params;
     unsigned long entries_value = 8;
     unsigned long flags_value = 0;
     unsigned long cq_entries_value;
     unsigned int entries;
     unsigned int flags;
-    unsigned int publish_threshold = URING_API_DEFAULT_PUBLISH_THRESHOLD;
-    uint64_t publish_interval_ns = 0;
     int skip_owner_break_wait = 1;
     PyObject *flags_obj = NULL;
     PyObject *cq_entries_obj = NULL;
-    PyObject *threshold_obj = NULL;
-    PyObject *interval_obj = NULL;
     int ret;
     int failed = 0;
 
     /* flags is an object so an omitted argument is distinct from flags=0.
      * omitted means IORING_SETUP_SQPOLL. an explicit integer is used as
-     * given, including 0. the C API passes that integer positionally.
-     * publish_threshold and publish_interval are the same shape: omitted
-     * reads the environment, and an explicit 0 disables that bound. */
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOOpOO", keywords, &entries_value, &flags_obj, &cq_entries_obj,
-                                     &skip_owner_break_wait, &threshold_obj, &interval_obj)) {
-        return -1;
-    }
-    if (publish_threshold_value(threshold_obj, &publish_threshold) < 0) {
-        return -1;
-    }
-    if (publish_interval_value(interval_obj, &publish_interval_ns) < 0) {
+     * given, including 0. the C API passes that integer positionally. */
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOOp", keywords, &entries_value, &flags_obj, &cq_entries_obj,
+                                     &skip_owner_break_wait)) {
         return -1;
     }
     if (flags_obj == NULL) {
@@ -292,7 +168,6 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->next_buf_group = 1;
         self->setup_flags = flags;
         self->owner_thread_id = 0;
-        ring_submission_policy_apply(self);
         self->sq_waitable = false;
         self->skip_owner_break_wait = skip_owner_break_wait != 0;
         self->cqe_queue.items = NULL;
@@ -301,12 +176,6 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->cqe_queue.cap = 0;
         self->cqe_waiting = 0;
         self->cqe_unblocked = 1;
-        self->publish_threshold = publish_threshold;
-        self->publish_interval_ns = publish_interval_ns;
-        /* start the interval at open, so the first callback does not
-         * see a tail that has been waiting since the epoch. a real
-         * publish replaces this. */
-        self->last_publish_ns = ring_monotonic_ns();
         self->cqe_wake_sticky = 0;
         self->cqe_waiter_in_enter = 0;
         self->wait_in_loop = 0;
@@ -492,26 +361,6 @@ static PyObject *UringApiRing_get_running(UringApiRing *self, void *closure) {
 
 static PyObject *UringApiRing_pending_count(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     return PyLong_FromUnsignedLong(ring_pending_count(self));
-}
-
-static PyObject *UringApiRing_get_publish_threshold(UringApiRing *self, void *closure) {
-    unsigned int value;
-
-    (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
-    value = self->publish_threshold;
-    Py_END_CRITICAL_SECTION();
-    return PyLong_FromUnsignedLong(value);
-}
-
-static PyObject *UringApiRing_get_publish_interval(UringApiRing *self, void *closure) {
-    uint64_t ns;
-
-    (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
-    ns = self->publish_interval_ns;
-    Py_END_CRITICAL_SECTION();
-    return PyFloat_FromDouble((double)ns / 1000000000.0);
 }
 
 static PyObject *UringApiRing_get_skip_owner_break_wait(UringApiRing *self, void *closure) {
@@ -806,8 +655,7 @@ static PyMethodDef UringApiRing_methods[] = {
      "nobody awake: a serve_completions thread, a non-owner wait_idle, and a\n"
      "non-owner break_wait NOP. The whole tail goes out, including a\n"
      "nowait-only queue and a send-all next leg. An empty queue does not\n"
-     "enter. publish_threshold and publish_interval are not consulted.\n"
-     "submit_sq_full is a make-room flush because the submission\n"
+     "enter. submit_sq_full is a make-room flush because the submission\n"
      "queue had no free slot, on any thread.\n"
      "sqes/events is the average batch. sqe is not the sum of submit_*_sqes:\n"
      "the difference is SQEs not yet published.\n\n"
@@ -843,8 +691,7 @@ static PyMethodDef UringApiRing_methods[] = {
      "With no service thread it is the only participant, so those sleeps "
      "publish. A zero timeout does not, "
      "and a callback that is still running does not either. That includes a "
-     "nowait-only queue and a send-all next leg. It does not read "
-     "publish_threshold or publish_interval, and it does "
+     "nowait-only queue and a send-all next leg. It does "
      "not open wait_idle. An empty queue does not enter. A lone wait() "
      "publishes after its own burst when this thread's publish count moved. "
      "prepare() fills a free slot. A full SQ enters to take one. A ring "
@@ -1170,19 +1017,6 @@ static PyGetSetDef UringApiRing_getset[] = {
     {"driver_blocks", (getter)UringApiRing_get_driver_blocks, NULL,
      "True after the host has blocked in wait_idle with a timeout other than zero, "
      "or has called note_driver_waiting(True). Stays true. A zero timeout does not set it.",
-     NULL},
-    {"publish_threshold", (getter)UringApiRing_get_publish_threshold, NULL,
-     "Fixed at construction (default 0). Stored only: the service loop "
-     "and a lone wait() do not read it. A worker publishes when its sleep "
-     "would leave nobody awake. An omitted argument reads "
-     "URING_API_PUBLISH_THRESHOLD when that variable is set.",
-     NULL},
-    {"publish_interval", (getter)UringApiRing_get_publish_interval, NULL,
-     "Fixed at construction (default 0). Seconds, so 1e-3 is a millisecond "
-     "and 1e-6 is a microsecond. Stored only: the service loop and a lone "
-     "wait() do not read it. A worker publishes when its sleep would leave "
-     "nobody awake. An omitted argument reads "
-     "URING_API_PUBLISH_INTERVAL when that variable is set.",
      NULL},
     {"skip_owner_break_wait", (getter)UringApiRing_get_skip_owner_break_wait, NULL,
      "Fixed at construction (default true). When true, break_wait() from the thread that "

@@ -128,11 +128,6 @@ void ring_pending_inc(UringApiRing *self);
 void ring_pending_dec(UringApiRing *self);
 unsigned int ring_pending_count(UringApiRing *self);
 int ring_check_open(UringApiRing *self);
-/* Fill callback_submit from SQPOLL. Called from init. The same value
- * applies on every thread. SINGLE_ISSUER and DEFER_TASKRUN are not
- * stored: io_uring_enter reports a forbidden enter as OSError. A lone
- * wait() always publishes before it sleeps. A full SQ always enters. */
-void ring_submission_policy_apply(UringApiRing *self);
 /* Flush pending SQEs. Allows zero submitted. Returns 0 or -1 with exception.
  * When submitted_out is non-NULL, adds the batch. A normal ring adds
  * io_uring_submit's return (unsubmitted SQEs). SQPOLL always calls
@@ -159,18 +154,14 @@ void delivery_mark_exited(UringApiRing *self);
  * when it does not: flushing cannot create a slot the queue lacks. Does not
  * enter or wait. */
 int sq_check_need(UringApiRing *self, unsigned int need);
-/* Make room for need free SQ slots. Caller holds the ring CS and has already
- * decided to enter. Does not take a slot. 1 if
- * io_uring_sq_space_left >= need. -1 with the too-small-ring RuntimeError,
- * the stuck RuntimeError, a flush OSError, or the SQPOLL wait error.
- * io_uring_sqring_wait runs only when the SQ is completely full. A partly
- * full queue sleeps until need slots are free. */
-int sq_ensure_space(UringApiRing *self, unsigned int need, int *submitted_out);
 /* The promised slot was missing. Sets the stuck-poller RuntimeError. */
 void ring_set_sqe_slot_stuck_error(void);
 /* Room for need free SQ slots. Does not take one, so a two-slot op cannot
- * be left holding the first. 1: the slots are free. -1: error. A full SQ
- * enters. Caller holds the ring CS. */
+ * be left holding the first. 1: the slots are free. -1: the too-small-ring
+ * RuntimeError, the stuck RuntimeError, a flush OSError, or the SQPOLL
+ * wait error. A full SQ enters. io_uring_sqring_wait runs only when the
+ * SQ is completely full. A partly full queue sleeps until need slots are
+ * free. Caller holds the ring CS. */
 int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out);
 /* Room for one slot, then io_uring_get_sqe. A full SQ enters.
  * 1: *sqe_out set. -1: error, including OSError from an enter the kernel

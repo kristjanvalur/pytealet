@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- ``publish_threshold`` and ``publish_interval`` are gone, including
+  ``URING_API_PUBLISH_THRESHOLD`` and ``URING_API_PUBLISH_INTERVAL``.
+  They were stored and never read.
 - ``make_room`` and ``SubmissionQueueFull`` are gone. A full submission
   queue always enters: a caller ``prepare()``, a send-all next leg, and
   a copy off a conflict FIFO. A ring that cannot hold the operation

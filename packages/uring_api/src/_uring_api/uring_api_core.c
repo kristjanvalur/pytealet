@@ -351,24 +351,6 @@ int ring_check_open(UringApiRing *self) {
     return 0;
 }
 
-void ring_submission_policy_apply(UringApiRing *self) {
-    UringApiSubmissionPolicy *policy = &self->submission_policy;
-    int sqpoll = (self->setup_flags & IORING_SETUP_SQPOLL) != 0;
-    /* a plain ring blocks inside the submit syscall. SQPOLL publishes,
-     * then waits for the kernel thread to consume a slot. the caller
-     * sees one wait either way. SINGLE_ISSUER and DEFER_TASKRUN are not
-     * consulted. a forbidden io_uring_enter is OSError. a full SQ always
-     * enters. lone wait() always publishes before it sleeps. under
-     * SQPOLL, END_OF_TURN also counts a direct nowait. service threads
-     * do not read callback_submit: they publish when cqe_unblocked
-     * would hit zero. */
-    if (sqpoll) {
-        policy->callback_submit = URING_API_CALLBACK_SUBMIT_END_OF_TURN;
-    } else {
-        policy->callback_submit = URING_API_CALLBACK_SUBMIT_WHEN_WAITER_HELD;
-    }
-}
-
 /* SQEs liburing will copy on the next submit. sqe_head is the last tail it
  * published. caller holds the ring CS. this does not read ktail or khead. */
 unsigned ring_sq_to_publish(UringApiRing *self) {
@@ -583,16 +565,15 @@ int sq_check_need(UringApiRing *self, unsigned int need) {
     return -1;
 }
 
-/*
- * Make room for need free SQ slots. Caller holds the ring CS and has already
- * decided to enter. Does not take a slot, so a caller that needs
- * two cannot be left holding one.
+/* Room for need slots. Does not park, and does not take a slot, so a
+ * caller that needs two cannot be left holding one. A shortfall notes
+ * sq_full once, then enters. a forbidden enter is OSError.
  *
- * A ring smaller than need fails immediately. Flushing cannot help, and the
- * error is not the stuck-poller RuntimeError.
+ * A ring smaller than need fails immediately. Flushing cannot help, and
+ * the error is not the stuck-poller RuntimeError.
  *
- * Flush, then retry. With SQPOLL the poller may lag: after the second flush
- * still fails to free the slots, wait until they appear or
+ * Flush, then retry. With SQPOLL the poller may lag: after the second
+ * flush still fails to free the slots, wait until they appear or
  * URING_API_SQE_WAIT_TIMEOUT_SEC elapses. io_uring_sqring_wait returns as
  * soon as any slot is free, so it is used only when the SQ is completely
  * full. A partly full queue sleeps instead; otherwise need > 1 tight-spins
@@ -602,7 +583,7 @@ int sq_check_need(UringApiRing *self, unsigned int need) {
  * The SQPOLL wait keeps the ring CS (GIL is released). Submit is
  * serialised on that section.
  */
-int sq_ensure_space(UringApiRing *self, unsigned int need, int *submitted_out) {
+int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out) {
     int flush_rounds = 0;
     int wait_ret;
     int errnum;
@@ -613,11 +594,12 @@ int sq_ensure_space(UringApiRing *self, unsigned int need, int *submitted_out) {
     if (sq_check_need(self, need) < 0) {
         return -1;
     }
+    if (io_uring_sq_space_left(&self->ring) >= need) {
+        return 1;
+    }
+    ring_note_sq_full(self);
 
     for (;;) {
-        if (io_uring_sq_space_left(&self->ring) >= need) {
-            return 1;
-        }
         {
             /* make-room enter, not the bucket the caller may already have pushed. */
             unsigned char saved_kind = ring_submit_kind_push(self, URING_API_SUBMIT_SQ_FULL);
@@ -689,23 +671,6 @@ int sq_ensure_space(UringApiRing *self, unsigned int need, int *submitted_out) {
             return -1;
         }
     }
-}
-
-/* Room for need slots. Does not park, and does not take a slot. A
- * shortfall notes sq_full once, including when this call then enters.
- * a forbidden enter is OSError. */
-int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out) {
-    if (sq_check_need(self, need) < 0) {
-        return -1;
-    }
-    if (io_uring_sq_space_left(&self->ring) >= need) {
-        return 1;
-    }
-    ring_note_sq_full(self);
-    if (sq_ensure_space(self, need, submitted_out) < 0) {
-        return -1;
-    }
-    return 1;
 }
 
 int get_sqe_try(UringApiRing *self, int *submitted_out, struct io_uring_sqe **sqe_out) {

@@ -917,7 +917,7 @@ static PyObject *drain_ready_completions(UringApiRing *self, int timeout_kind, s
  * submit copies the tail when its userspace head is behind, and an
  * empty publish does not enter. */
 static int wait_flush_should_publish(UringApiRing *self) {
-    if (self->submission_policy.callback_submit == URING_API_CALLBACK_SUBMIT_END_OF_TURN) {
+    if ((self->setup_flags & IORING_SETUP_SQPOLL) != 0) {
         return 1;
     }
     return self->sq_waitable;
@@ -1876,7 +1876,7 @@ static unsigned char service_submit_kind(UringApiRing *self) {
 }
 
 /* One publish of the unpublished tail. Does not read the per-thread
- * publish count, publish_threshold, or publish_interval.
+ * publish count.
  * A plain ring with an empty SQ does not enter. Caller does not hold
  * cqe_mu. a full SQ is a separate enter at prepare time. */
 static int service_publish(UringApiRing *self) {
@@ -1893,38 +1893,6 @@ static int service_publish(UringApiRing *self) {
     ring_submit_kind_pop(self, saved_kind);
     Py_END_CRITICAL_SECTION();
     return ret;
-}
-
-/* Blocking wait_idle. The driving thread drops out of cqe_unblocked for
- * the park and publishes first when that would leave nobody awake.
- * A zero timeout is a poll and does not. Returns the idle-park result.
- * Caller holds the GIL and does not hold cqe_mu. */
-int UringApiRing_host_park(UringApiRing *self, const double *timeout_ptr) {
-    int blocking = timeout_ptr == NULL || *timeout_ptr > 0.0;
-    int signaled;
-
-    if (blocking) {
-        int publish;
-
-        pthread_mutex_lock(&self->cqe_mu);
-        assert(self->cqe_unblocked > 0);
-        self->cqe_unblocked--;
-        publish = self->cqe_unblocked == 0;
-        pthread_mutex_unlock(&self->cqe_mu);
-        if (publish && service_publish(self) < 0) {
-            pthread_mutex_lock(&self->cqe_mu);
-            self->cqe_unblocked++;
-            pthread_mutex_unlock(&self->cqe_mu);
-            return -1;
-        }
-    }
-    signaled = UringApiIdlePark_wait(&self->idle, timeout_ptr);
-    if (blocking) {
-        pthread_mutex_lock(&self->cqe_mu);
-        self->cqe_unblocked++;
-        pthread_mutex_unlock(&self->cqe_mu);
-    }
-    return signaled;
 }
 
 /* Drop this thread out of cqe_unblocked. When that hits zero, publish

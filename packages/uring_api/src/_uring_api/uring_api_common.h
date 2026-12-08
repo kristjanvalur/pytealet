@@ -233,45 +233,6 @@ struct UringApiFdSlot {
     struct UringApiFdSlot *hash_next;
 };
 
-/* solo wait() publish rule.
- * service threads do not read this. they publish only when the
- * unblocked count would hit zero, and an empty publish does not
- * enter on a plain ring.
- * WHEN_WAITER_HELD is the stored value for a plain ring. nothing reads
- * it. the solo flush uses the per-thread publish count directly.
- * END_OF_TURN: SQPOLL. the solo flush publishes when the count moved,
- * including a direct nowait. publishing that tail is not an
- * io_uring_enter from this thread. */
-enum { URING_API_CALLBACK_SUBMIT_WHEN_WAITER_HELD = 1, URING_API_CALLBACK_SUBMIT_END_OF_TURN = 2 };
-
-/* automatic io_uring_enter decisions. ring_submission_policy_apply fills
- * callback_submit from SQPOLL. the same value applies on every thread.
- * setup flags such as SINGLE_ISSUER and DEFER_TASKRUN are not read here:
- * a thread that must not enter finds out from io_uring_enter, as OSError.
- * a path that does not enter does not raise. a full SQ always enters to
- * take the slot it needs, including a caller prepare, a send-all next
- * leg, and a copy off a per-fd FIFO. a ring that cannot hold the slots,
- * and a poller that does not free them, are RuntimeError. a lone wait()
- * always publishes before it sleeps: a plain ring does that when the
- * queue holds a waitable SQE, and again after a burst when this thread's
- * publish count moved. SQPOLL publishes an unpublished tail at those
- * points, including a nowait-only queue. service threads publish when
- * cqe_unblocked would hit zero, which includes the driving thread until
- * it parks. callback_submit is END_OF_TURN under SQPOLL, so a direct
- * nowait moves the solo publish count. liburing copies the tail when
- * its userspace head is behind and skips the enter when that copy
- * published nothing. a plain ring moves the count for a waitable SQE.
- * SQPOLL also moves it for a direct nowait. submit stats in that mode
- * count sqe_tail minus liburing's userspace head, not SQEs the kernel
- * thread has not issued. a next leg, or a copy off a per-fd FIFO, is a
- * waitable fill, so the post-burst publish includes it and any
- * application SQE already queued. the send_all completion is the only
- * FIFO drain. a failed copy leaves the head queued and raises. the
- * library does not complete those parked ops. see docs/AUTO_SUBMIT.md. */
-typedef struct UringApiSubmissionPolicy {
-    unsigned char callback_submit;
-} UringApiSubmissionPolicy;
-
 /* ring_flush_pending bucket. 0 is the owning thread so a zeroed ring needs
  * no init: submit(), the wait() flush, and the submit before wait_idle.
  * Nested flushes keep the pushed bucket. A full-SQ make-room flush pushes
@@ -305,11 +266,6 @@ typedef struct UringApiStatCounters {
     _Atomic uint64_t wait_back_cqes;
 } UringApiStatCounters;
 
-/* omitted Ring(publish_threshold=) and an empty URING_API_PUBLISH_THRESHOLD.
- * stored only. the service loop publishes when cqe_unblocked would hit
- * zero and does not read this. */
-#define URING_API_DEFAULT_PUBLISH_THRESHOLD 0u
-
 struct UringApiRing {
     PyObject_HEAD struct io_uring ring;
     PyObject *delivery_callback;
@@ -335,17 +291,6 @@ struct UringApiRing {
      * workers then never publish, and a later switch can take that
      * thread out of the count. protected by cqe_mu. */
     int cqe_unblocked;
-    /* stored from the constructor. the service loop does not read it:
-     * a thread publishes only when cqe_unblocked would hit zero.
-     * lone wait() does not read it either. */
-    unsigned int publish_threshold;
-    /* stored from the constructor, in nanoseconds. the service loop
-     * does not read it. lone wait() does not read it either. */
-    uint64_t publish_interval_ns;
-    /* CLOCK_MONOTONIC of the last publish that copied SQEs, or of ring
-     * open when nothing has been copied yet. 0 if that clock read failed.
-     * an empty flush does not move it. */
-    uint64_t last_publish_ns;
     /* poll(), and the latch a wait() consumes before it parks. break_wait
      * sets cqe_wake_sticky; the next blocking poll/wait consumes it.
      * cqe_waiter_in_enter is poll() inside io_uring_enter. break_wait posts
@@ -382,8 +327,6 @@ struct UringApiRing {
     unsigned long long owner_thread_id;
     bool delivery_stop_requested;
     bool initialized;
-    /* automatic enters. callback_submit is filled from the setup flags. */
-    UringApiSubmissionPolicy submission_policy;
     /* SQ holds an SQE the next wait() should submit. set when a Completion
      * is attached to an SQE, and when a cancel is queued, except a nowait
      * cancel of a recv_multishot with no_deliver_multi (nothing to wait for).
@@ -430,27 +373,11 @@ static inline void ring_note_sq_full(UringApiRing *self) { self->stats.sq_full++
 
 static inline void ring_note_next_leg(UringApiRing *self) { self->stats.next_leg++; }
 
-/* 0 when the clock read fails. caller may hold the ring CS: this is a vDSO call. */
-static inline uint64_t ring_monotonic_ns(void) {
-    struct timespec ts;
-
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
-    }
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
 static inline void ring_note_submit(UringApiRing *self, int submitted) {
     unsigned int kind;
-    uint64_t now;
 
     if (submitted <= 0) {
         return;
-    }
-    /* an empty flush must not restart the publish interval. */
-    now = ring_monotonic_ns();
-    if (now != 0) {
-        self->last_publish_ns = now;
     }
     kind = self->submit_kind;
     assert(kind < URING_API_SUBMIT_KIND_COUNT);

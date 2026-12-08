@@ -244,8 +244,8 @@ pointer), not a second stored `user_data`.
   `serve_completions` thread whose sleep would drop `cqe_unblocked` to
   zero, a non-owner `wait_idle` in that same case, and a non-owner
   `break_wait` NOP. The whole tail goes out, including a nowait-only
-  queue and a send-all next leg. `publish_threshold`,
-  `publish_interval`, and the per-thread publish count are not consulted.
+  queue and a send-all next leg. The per-thread publish count is not
+  consulted on that path.
   The depth is `sqe_tail - sqe_head`. An empty queue does not enter on a
   plain ring. On the owning thread that enter counts as `submit_main`. A send-all continuation filled while handling that
   completion is part of the same enter.
@@ -285,10 +285,6 @@ pointer), not a second stored `user_data`.
   count for each of those sleeps. With no service thread the same call
   is the sole reaper and those sleeps publish. A zero timeout does
   not. A callback still running stays awake, so the tail waits.
-  `publish_threshold` and `publish_interval` are stored and are not
-  read here. Both default to 0. Omitted,
-  `URING_API_PUBLISH_THRESHOLD` and `URING_API_PUBLISH_INTERVAL`
-  override the stored values.
   A nowait-only queue is included. An empty publish does not enter on a
   plain ring. While the driving thread is outside `wait_idle` the count
   stays at least 1. `driver_blocks` stays a host latch and is not read
@@ -335,20 +331,15 @@ pointer), not a second stored `user_data`.
   SQPOLL `get_sqe_try` may hold the
   ring CS while waiting for a slot (GIL released); intended for
   SINGLE_ISSUER-style exclusive prep.
-- **Submission policy:** automatic enters read `UringApiSubmissionPolicy`
-  (`submission_policy` on the ring, `uring_api_common.h`).
-  `ring_submission_policy_apply` fills `callback_submit` from `SQPOLL`
-  only (`END_OF_TURN` when the ring is `SQPOLL`, otherwise
-  `WHEN_WAITER_HELD`). The same field applies on every thread. A full SQ
-  always enters. There is no `before_reap` flag: a lone `wait()`
-  always publishes before it sleeps. Service threads do not take that
-  flush. Setup flags that
+- **Submission policy:** there is no stored policy. A full SQ always
+  enters. A lone `wait()` always publishes before it sleeps. On a plain
+  ring that flush runs when `sq_waitable` is set. Under `SQPOLL` it
+  publishes any unpublished tail, including a direct nowait, because
+  `io_uring_submit` copies the tail. The check is the setup flag.
+  Service threads do not take that flush. Setup flags that
   restrict which task may enter are not stored. A forbidden `io_uring_enter`
   is `OSError` (`EEXIST`). With `SQPOLL` any thread may publish, including
   the enter that frees a full SQ.
-  `callback_submit` is stored for that lone flush.
-  `END_OF_TURN` under `SQPOLL` makes the count include a direct nowait.
-  `WHEN_WAITER_HELD` is the plain-ring value and nothing reads it.
   Single-thread `wait()` publishes before the first reap, and again after
   a burst when `ring_thread_publish_sqes` moved. A silent repark does not
   submit again before the next reap, and `wait()` does not flush on the
@@ -362,7 +353,7 @@ pointer), not a second stored `user_data`.
   counter. A service thread publishes that same tail when
   `cqe_unblocked` would hit zero, and a next leg does not
   publish ahead of it. A
-  rejected enter is `OSError`. `submit()` does not read the policy.
+  rejected enter is `OSError`. `submit()` follows `io_uring_submit`.
   Under `SQPOLL` the lone-wait count includes a
   direct nowait.
 - **Cargo then `user_data`:** `construct_*` / `prepare_*` take SQE cargo
@@ -473,7 +464,7 @@ pointer), not a second stored `user_data`.
 
 `get_sqe_try` enters when the SQ cannot take the slots this fill needs,
 then retries. Room for one slot or for a link-timeout pair is
-`sq_ensure_space(need)`: it does not take a slot. `sq_check_need` rejects
+`sq_prepare_room(need)`: it does not take a slot. `sq_check_need` rejects
 `need` greater than `sq_entries` with `RuntimeError` before any flush, park,
 or wait. That is not the stuck-poller error. With `IORING_SETUP_SQPOLL`, if
 `need` slots are still unavailable after the second flush, wait until they
@@ -488,10 +479,10 @@ prepared; a mid-batch failure can leave the prefix prepared. A user prepare,
 a send-all next leg, and the FIFO copy all use ``get_sqe_try``: 1 + SQE, -1
 error. That is ``sq_prepare_room(need=1)`` then ``io_uring_get_sqe``. A link
 timeout calls ``reserve_link_timeout_sqes``, which is ``sq_prepare_room(need=2)``.
-The helper does not take a slot. 1 means `need` slots are free, with no thread
-check and no enter. -1 is a ring that cannot hold `need`, a stuck queue, or a
-flush ``OSError``, including an enter the kernel rejected. ``submit()`` and
-``wait()`` publish without a full-SQ flag. A parked copy that cannot take a
+The helper does not take a slot. A shortfall notes ``sq_full`` once, then
+enters. 1 means `need` slots are free. -1 is a ring that cannot hold `need`,
+a stuck queue, or a flush ``OSError``, including an enter the kernel rejected.
+``submit()`` and ``wait()`` publish without a full-SQ flag. A parked copy that cannot take a
 slot leaves the head queued and raises. The wake NOP uses ``get_sqe_try`` and
 ignores a shortfall.
 

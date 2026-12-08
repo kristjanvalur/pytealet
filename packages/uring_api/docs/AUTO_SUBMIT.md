@@ -64,12 +64,6 @@ A driving thread that only polls never drops its count, so workers never
 publish. That is the Qt case, where the host calls `poll` and never
 `wait_idle`. A later switch can take that thread out of the count.
 
-`publish_threshold` and `publish_interval` are still accepted and stored.
-Nothing in the service loop or a lone `wait()` reads them. Omitted
-arguments read `URING_API_PUBLISH_THRESHOLD` and
-`URING_API_PUBLISH_INTERVAL` when those variables are set. An explicit
-argument wins, including 0. The unit of the interval is seconds.
-
 ## A full queue
 
 A full submission queue is not a signal that the kernel is behind on
@@ -128,16 +122,11 @@ The library does not complete the operations still parked on a conflict
 FIFO, and it does not wait until `pending_count` reaches 0. `close()`
 drops them without delivering a result.
 
-## Policy fields
+## SQPOLL and a plain ring
 
-`ring_submission_policy_apply` fills `UringApiSubmissionPolicy` from
-`IORING_SETUP_SQPOLL`. Flags that restrict which thread may enter are
-not stored. The same field applies on every thread. A full queue enters
-either way.
-
-| Field | Follows |
-| --- | --- |
-| `callback_submit` | `END_OF_TURN` under `SQPOLL`, so the lone `wait()` flush also counts a direct nowait. `WHEN_WAITER_HELD` on a plain ring. Nothing reads that value: the flush uses the publish count. The service loop does not read the field. |
-
-`submit()` does not read the policy. A forbidden enter is `OSError` from
-the kernel.
+A lone `wait()` reads `IORING_SETUP_SQPOLL` from the setup flags. Under
+`SQPOLL` the flush before the first reap publishes any unpublished tail,
+including a direct nowait. On a plain ring that flush runs only when the
+queue holds a waitable SQE. The service loop does not take that flush.
+`submit()` follows `io_uring_submit` itself. A forbidden enter is
+`OSError` from the kernel.

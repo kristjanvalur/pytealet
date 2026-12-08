@@ -21,11 +21,6 @@ enum {
 int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop);
 PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS);
-/* Drop the driving thread out of cqe_unblocked and publish when that
- * would leave nobody awake, then wait on the idle gate. A zero timeout
- * does not. wait_idle does not call this. Returns 1 if signalled, 0 on
- * timeout, -1 on error. */
-int UringApiRing_host_park(UringApiRing *self, const double *timeout_ptr);
 /* wait_idle entry. Same reap loop with or without service threads.
  * With none, this thread is the sole reaper. Returns 0, or -1 on error.
  * break_wait and the timeout both return 0. */
