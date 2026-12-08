@@ -420,10 +420,10 @@ A next leg calls `get_sqe_try`. A full queue enters: return 1 fills the
 SQE, and return -1 fails the send-all. The FIFO copy uses the same call.
 A failure leaves the head queued and stops the worker. A worker
 submits the continuation with the rest of the tail when its sleep would
-leave nobody awake. `wait_idle` drops that count on each sleep. With
+leave nobody awake. `wait()` drops that count on each sleep. With
 no service thread it is the only participant, so the sleep publishes.
 It does not enter just because the leg was filled. A full SQ on that
-sole `wait_idle` still enters, the same as a lone `wait()`. Inline `wait()` submits
+sole `wait()` still enters. A lone `wait()` submits
 a continuation this thread filled during the burst before it returns.
 A lone `wait()` publishes a caller prepare when the queue is waitable,
 and it publishes a next leg and a copy off a per-fd queue with that

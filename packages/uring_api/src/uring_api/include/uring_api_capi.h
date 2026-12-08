@@ -84,12 +84,13 @@ typedef struct UringApiRingStats {
     uint64_t cqe;
     uint64_t sq_full;
     uint64_t next_leg;
-    /* submit(), ring.wait() flush, and the submit() a host does before wait_idle. */
+    /* Owning thread: submit(), and a blocking wait() sleep that publishes. */
     uint64_t submit_main_events;
     uint64_t submit_main_sqes;
-    /* serve_completions harvest flush, a non-owner break_wait NOP, and the
-     * enter after that thread handles a completion and prepared a waitable
-     * SQE. A send-all continuation filled there is part of that enter. */
+    /* Non-owner publish when that sleep lands on the floor: a
+     * serve_completions thread, a non-owner wait(), and a non-owner
+     * break_wait NOP. A send-all continuation filled while handling
+     * the completion is part of that enter. */
     uint64_t submit_worker_events;
     uint64_t submit_worker_sqes;
     /* a fill flushed because the SQ had no free slot. One bucket for every thread. */
@@ -202,13 +203,13 @@ typedef struct UringApi_CAPI {
 
     int (*ring_break_wait)(PyObject *ring);
     /*
-     * Same wait as ring_wait_idle. Requires a Python or C delivery callback
-     * and returns None. Invokes that callback for each user-visible CQE.
-     * With no callback this raises RuntimeError. timeout < 0 blocks,
-     * timeout == 0 peeks, and timeout > 0 waits for at most that many
-     * seconds. A blocking call publishes when its sleep lands on the
-     * publish floor. A peek does not submit. break_wait and the timeout
-     * both return None. Returns NULL with an exception set on error.
+     * Host wait. Requires a Python or C delivery callback and returns
+     * None. Invokes that callback for each user-visible CQE. With no
+     * callback this raises RuntimeError. timeout < 0 blocks, timeout == 0
+     * peeks, and timeout > 0 waits for at most that many seconds. A
+     * blocking call publishes when its sleep lands on the publish floor.
+     * A peek does not submit. break_wait and the timeout both return
+     * None. Returns NULL with an exception set on error.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);
 
@@ -247,10 +248,6 @@ typedef struct UringApi_CAPI {
 
     /* Seed completion.sequence (first multishot leg). Same as Completion.sequence = n. */
     int (*completion_set_sequence)(PyObject *completion, unsigned long long value);
-    /* Same wait as ring_wait. timeout < 0 blocks, 0 peeks, > 0 is seconds.
-     * Returns 0, including on break_wait and the timeout, or -1 when a
-     * Python signal handler raises or another error is set. */
-    int (*ring_wait_idle)(PyObject *ring, double timeout);
     /* Synthetic drain: kernel sees IORING_OP_SEND legs. Later prepare of
      * send/close/shutdown/send_all on the same fd parks on the conflict FIFO. */
     PyObject *(*ring_construct_send_all)(PyObject *ring, int fd, PyObject *data, unsigned int flags,

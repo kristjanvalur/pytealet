@@ -234,7 +234,7 @@ struct UringApiFdSlot {
 };
 
 /* ring_flush_pending bucket. 0 is the owning thread so a zeroed ring needs
- * no init: submit(), the wait() flush, and the submit before wait_idle.
+ * no init: submit(), and a blocking wait() whose sleep publishes.
  * Nested flushes keep the pushed bucket. A full-SQ make-room flush pushes
  * SQ_FULL so it is not counted as that deliberate enter. poll() never submits. */
 enum {
@@ -286,11 +286,11 @@ struct UringApiRing {
     /* threads that can still publish later. starts at 1 for the driving
      * thread. each serve_completions thread adds one on entry and drops
      * it on the way out. a thread drops it while blocked in cond_wait or
-     * in the kernel reap. wait_idle uses those same sleeps, including
+     * in the kernel reap. wait() uses those same sleeps, including
      * when it is the sole reaper. publish when the decrement lands on
      * min_sleeping. that floor starts at 1: the owner is counted and is
      * not yet a sleeper, so the last worker publishes. the first blocking
-     * wait_idle drops the floor to 0 and leaves it there. a zero timeout
+     * wait() drops the floor to 0 and leaves it there. a zero timeout
      * does not. poll() and note_driver_waiting do not. after the drop, a
      * sleep publishes only when it would leave nobody awake. both fields
      * are protected by cqe_mu. */
@@ -302,7 +302,7 @@ struct UringApiRing {
      * a wake NOP for that enter. poll() does not join the reap loop. */
     int cqe_wake_sticky;
     int cqe_waiter_in_enter;
-    /* wait() or wait_idle() in the shared reap loop. Not a service
+    /* wait() in the shared reap loop. Not a service
      * worker. With no other participant this thread is the reaper.
      * The unique reaper adds it to the participant count and pushes a
      * CQE copy when that count is more than one. wait_leave is sticky
@@ -310,7 +310,7 @@ struct UringApiRing {
      * thread is inside io_uring_enter. break_wait also NOPs poll()
      * (cqe_waiter_in_enter). */
     int wait_in_loop;
-    /* 1 while the creating thread is inside wait_idle(). break_wait from
+    /* 1 while the creating thread is inside wait(). break_wait from
      * that thread sets wait_leave even when skip_owner_break_wait is on.
      * a call before the wait, or while another thread is the waiter,
      * still heeds the flag. cleared with wait_in_loop. */

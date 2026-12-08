@@ -1780,7 +1780,7 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
             assert ring.prepare(close) == 1
             assert close.prepared is False
             parked_result: list[object] = []
-            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait(3.0)))
             parked.start()
             park_deadline = time.monotonic() + 1.0
             while not ring.driver_waiting and time.monotonic() < park_deadline:
@@ -1809,7 +1809,7 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
 def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
     """The sole reaper copies the parked send-all, then its publish enter fails.
 
-    ``wait_idle`` runs on a non-owner thread with no service thread, so
+    ``wait`` runs on a non-owner thread with no service thread, so
     that thread is the one that enters.
     """
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
@@ -1826,7 +1826,7 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
 
         def run(ring: uring_api.Ring) -> None:
             try:
-                ring.wait_idle(3.0)
+                ring.wait(3.0)
             except BaseException as exc:
                 errors.append(exc)
 
@@ -2023,7 +2023,7 @@ def test_worker_publishes_fd_queue_copy(ring_flags: int | None):
             worker.start()
             wait_until_running(ring)
             parked_result: list[object] = []
-            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait(3.0)))
             parked.start()
             park_deadline = time.monotonic() + 1.0
             while not ring.driver_waiting and time.monotonic() < park_deadline:
@@ -2084,7 +2084,7 @@ def test_worker_publishes_send_all_next_leg(ring_flags: int | None):
             worker.start()
             wait_until_running(ring)
             parked_result: list[object] = []
-            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait(3.0)))
             parked.start()
             park_deadline = time.monotonic() + 1.0
             while not ring.driver_waiting and time.monotonic() < park_deadline:
@@ -2126,7 +2126,7 @@ def test_single_issuer_worker_next_leg_enter_fails():
 
         def run(ring: uring_api.Ring) -> None:
             try:
-                ring.wait_idle(3.0)
+                ring.wait(3.0)
             except BaseException as exc:
                 errors.append(exc)
 
@@ -2192,7 +2192,7 @@ def test_worker_next_leg_flushes_when_sq_full():
             # sole reaper: this sleep publishes the full SQ. the next
             # leg then fits, and the same thread reaps it.
             parked_result: list[object] = []
-            parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(3.0)))
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait(3.0)))
             threads: list[threading.Thread] = []
             parked.start()
             park_deadline = time.monotonic() + 1.0

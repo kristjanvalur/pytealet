@@ -9,7 +9,7 @@ can be filled.
 rejects is `OSError`.
 
 `wait()` and `serve_completions()` publish that same tail when a sleep
-lands on the publish floor. `wait()` is `wait_idle()`.
+lands on the publish floor.
 
 Setup flags are not stored on this policy. `IORING_SETUP_SINGLE_ISSUER`
 and `IORING_SETUP_DEFER_TASKRUN` are the caller's contract with the

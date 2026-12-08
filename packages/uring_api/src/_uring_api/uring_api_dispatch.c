@@ -281,7 +281,7 @@ static int consume_cqe(UringApiRing *self, struct io_uring_cqe *cqe, UringApiSta
 
 /*
  * Wake entry point:
- * - sticky leave for wait() or wait_idle(), plus a broadcast for anyone
+ * - sticky leave for wait(), plus a broadcast for anyone
  *   blocked on the copy queue. the flag sticks if that thread has not
  *   entered the loop yet
  * - best-effort internal NOP when that thread or poll() is inside
@@ -291,7 +291,7 @@ static int consume_cqe(UringApiRing *self, struct io_uring_cqe *cqe, UringApiSta
  * leaves via the flag and the broadcast. poll() is not in that loop, so
  * its enter still needs the NOP. When the SQ is full, NOP failure is
  * ignored: a real CQE will arrive soon enough. The owner skip returns
- * before the latch, unless that thread is already inside wait_idle().
+ * before the latch, unless that thread is already inside wait().
  */
 int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
     struct io_uring_sqe *sqe;
@@ -317,7 +317,7 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
      * skip_owner_break_wait is fixed at init. when it is off, this call
      * must still latch if no waiter is inside yet: a later wait on
      * another thread has to see it. while the owner is already inside
-     * wait_idle(), the same call sets the leave flag: that thread is
+     * wait(), the same call sets the leave flag: that thread is
      * the waiter, and the flag is what ends this call. */
     if (!force_nop && skip_owner && break_wait_from_owner_thread(self)) {
         int inside_idle = 0;
@@ -435,7 +435,7 @@ PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS) {
 }
 
 /* Host spans the submit-then-park in its blocking wait. True increments,
- * False decrements. wait_idle nests its own count around the acquire. */
+ * False decrements. wait() nests its own count around the acquire. */
 PyObject *UringApiRing_note_driver_waiting(UringApiRing *self, PyObject *arg) {
     int delta;
 
@@ -484,7 +484,7 @@ int UringApiRing_stop_delivery(UringApiRing *self) {
     pthread_mutex_unlock(&self->cqe_mu);
     Py_END_ALLOW_THREADS;
 
-    /* workers only. a sole wait_idle is the main thread, and it leaves
+    /* workers only. a sole wait() is the main thread, and it leaves
      * on break_wait, not on this call. */
     if (!running) {
         return 0;
@@ -1437,7 +1437,7 @@ static int waiter_consume_burst(UringApiRing *self, struct io_uring_cqe *first, 
                 return -1;
             }
             /* a service worker stops mid-burst. the host keeps the ready
-             * queue and leaves between reaps, including a sole wait_idle
+             * queue and leaves between reaps, including a sole wait()
              * whose receive slot is WAITING rather than DELIVERING. */
             if (!note_front && delivery_should_stop(self) && !callback_failed) {
                 break;
@@ -1648,8 +1648,8 @@ static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int ke
     return !delivery_should_stop(self);
 }
 
-/* Shared reap loop for serve_completions() and for wait(), which is
- * the same host entry as wait_idle(). as_wait is that host participant.
+/* Shared reap loop for serve_completions() and for wait().
+ * as_wait is that host participant.
  * It leaves on its deadline or on the sticky leave flag. With no service
  * thread it is the only participant. Its condvar wait is one sleep.
  * Signal checks slice that sleep to 100ms and the awake count stays down

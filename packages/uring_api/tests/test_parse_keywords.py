@@ -29,12 +29,12 @@ def test_ring_construct_read_accepts_keywords():
         ring.prepare(completion)
 
 
-def test_ring_wait_idle_accepts_timeout_keyword():
+def test_ring_wait_accepts_timeout_keyword():
     require_uring()
 
     with uring_api.Ring() as ring:
         ring.callback = lambda _completion: None
-        ring.wait_idle(timeout=0)
+        ring.wait(timeout=0)
 
 
 def test_ring_poll_accepts_timeout_keyword():

@@ -238,8 +238,8 @@ pointer), not a second stored `user_data`.
   post-flush retry or an `SQPOLL` spin. A continuation that cannot be
   submitted fails that send-all. It is not a counter.
   `submit_main` is the owning thread: `submit()`, and a blocking `wait()`
-  or `wait_idle` sleep that publishes because it lands on `min_sleeping`.
-  `wait()` is `wait_idle()`. A zero timeout does not publish. `poll()`
+  or a `wait()` sleep that publishes because it lands on `min_sleeping`.
+  A zero timeout does not publish. `poll()`
   does not submit. `submit_worker` is a non-owner publish: a
   `serve_completions` thread whose sleep lands on `min_sleeping`, a
   non-owner `wait()` in that same case, and a non-owner
@@ -257,7 +257,7 @@ pointer), not a second stored `user_data`.
   userspace publish cursor) at the call, not `sqe_tail - khead`. A copy
   of nothing adds nothing. Free-slot checks still use the kernel head:
   a slot stays occupied until the poller consumes it.
-  `wait_calls` increments at the start of every `wait()` / `wait_idle()`
+  `wait_calls` increments at the start of every `wait()`
   that reached a reap, so every such call counts, empty or not. `poll()` and
   `serve_completions` do not. `wait_front` is a `wait()` that was itself
   the reaper. `wait_back` is `waiter_consume_burst` on a service
@@ -274,8 +274,8 @@ pointer), not a second stored `user_data`.
   (`wait(0)`) does not sleep and does not publish. A peek that does not
   enter does not fail a setup flag. SQ-full `get_sqe_try` enters. A
   `serve_completions` thread, and `wait()` itself, publish the whole
-  unpublished tail when a sleep lands on `min_sleeping`. `wait()` is
-  `wait_idle()`. The count starts at 1 for the driving thread, and each
+  unpublished tail when a sleep lands on `min_sleeping`. The count
+  starts at 1 for the driving thread, and each
   service thread adds one. A thread drops it for a condvar wait or a
   kernel reap. The floor starts at 1, so the last worker publishes until
   a blocking `wait()` drops it to 0. A zero timeout does not drop the
@@ -304,7 +304,7 @@ pointer), not a second stored `user_data`.
   the enter when that copy published nothing. `submit_*_sqes` and the
   `submit()` return count that copy (`sqe_tail - sqe_head`), not SQEs
   the kernel thread has not issued. A rejected enter is `OSError`.
-  tealetio threaded parks call `ring.submit()` before `wait_idle` because
+  tealetio threaded parks call `ring.submit()` before `wait()` because
   the host stays awake. A synchronous `ring.wait()` publishes when it
   sleeps. SQPOLL `get_sqe_try` may hold the ring CS while waiting for a
   slot (GIL released); intended for SINGLE_ISSUER-style exclusive prep.
@@ -468,16 +468,16 @@ get_sqe_try/re-validate protocol across prepare).
   threads. `poll()` observes CQ readiness without `cqe_seen` or packaging
   and does not submit; a later `wait()` harvests. A peek that does not
   enter does not fail a setup flag.
-- `break_wait()` sets the leave flag for a joined `wait()` or `wait_idle()`,
-  including a sole `wait_idle()`, and broadcasts. With `skip_owner_break_wait`
-  (default) the creating thread does not latch unless it is already inside
-  `wait_idle()`. A call from any other thread sets the same flag. The call
+- `break_wait()` sets the leave flag for a joined `wait()`, including a
+  sole `wait()`, and broadcasts. With `skip_owner_break_wait` (default)
+  the creating thread does not latch unless it is already inside
+  `wait()`. A call from any other thread sets the same flag. The call
   best-effort submits one internal NOP when that thread or `poll()` is
   inside `io_uring_enter`, and otherwise the broadcast is the wake. A
   service worker blocked in the kernel is not NOP'd. `poll()` does not join
   the reap loop; its enter flag is what the NOP watches. `stop_serving()`
   forces a NOP so a worker blocked in the kernel can exit. It does not end
-  a sole `wait_idle()`.
+  a sole `wait()`.
   SQ-full NOP failure still wakes the waiter.
   There is no setup-flag pre-check. A NOP the kernel rejects is cleared,
   and `break_wait()` does not raise.
@@ -486,8 +486,8 @@ get_sqe_try/re-validate protocol across prepare).
   `Ring(skip_owner_break_wait=False)` keeps the sticky wake for a waiter on
   another thread (inline `wait_async`). The latch must stick before that
   thread parks. There is no setter.
-- `wait()` and `serve_completions()` share one reap loop. `wait_idle()` is
-  the same function as `wait()`. A lone `wait()` is the only participant:
+- `wait()` and `serve_completions()` share one reap loop. A lone `wait()`
+  is the only participant:
   it reaps inline and holds the receive slot (`WAITING`), so
   `serve_completions()` cannot start until it returns. `poll()` does not
   enter the loop. While workers are running, `wait()` joins as another
@@ -514,7 +514,7 @@ get_sqe_try/re-validate protocol across prepare).
   either packs them (one worker) or pushes copies so other threads never
   enter the CQ. A copied callback publishes the unpublished tail when
   its sleep lands on ``min_sleeping``. While workers are running, a blocking
-  ``wait_idle`` uses the loop and drops ``cqe_unblocked`` for each
+  ``wait()`` uses the loop and drops ``cqe_unblocked`` for each
   sleep, including when it is the sole reaper. Before that first
   blocking call the floor stays 1, so the last worker publishes. After
   the drop, a worker does not publish while the driving thread is awake.
@@ -598,7 +598,7 @@ Native sources live under `src/_uring_api/` (mirroring core `tealet`'s
 | Condvar wait | `uring_api_cond.c`, `uring_api_cond.h` |
 | Provided buffers | `uring_api_bufgroup.c`, `uring_api_bufview.c` |
 | statx buffer helper | `uring_api_statx.c` |
-| `wait_idle` park | `uring_api_idle.c` |
+| idle park | `uring_api_idle.c` |
 | Kernel version gates | `uring_api_kernel_version.c` |
 | Probing | `uring_api_probe.c` |
 | Wait, consume, callbacks | `uring_api_dispatch.c` (`skip_success_omit_delivery` lives with consume) |

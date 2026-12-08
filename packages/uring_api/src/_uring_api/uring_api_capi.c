@@ -172,29 +172,6 @@ int UringApiCapi_RingPoll(PyObject *ring, double timeout, int *ready) {
                                   timeout_kind == URING_API_WAIT_TIMEOUT ? &timeout_value : NULL, ready);
 }
 
-int UringApiCapi_RingWaitIdle(PyObject *ring, double timeout) {
-    UringApiRing *self;
-    const double *timeout_ptr;
-
-    if (!ring_type_check(ring)) {
-        return -1;
-    }
-    self = (UringApiRing *)ring;
-    if (!self->initialized) {
-        PyErr_SetString(PyExc_RuntimeError, "ring is closed");
-        return -1;
-    }
-    if (timeout < 0.0) {
-        timeout_ptr = NULL;
-    } else {
-        timeout_ptr = &timeout;
-    }
-    if (UringApiRing_wait_idle_impl(self, timeout_ptr) < 0) {
-        return -1;
-    }
-    return 0;
-}
-
 int UringApiCapi_RingRunning(PyObject *ring) {
     if (!ring_type_check(ring)) {
         return -1;
@@ -210,7 +187,23 @@ int UringApiCapi_RingBreakWait(PyObject *ring) {
 }
 
 PyObject *UringApiCapi_RingWait(PyObject *ring, double timeout) {
-    if (UringApiCapi_RingWaitIdle(ring, timeout) < 0) {
+    UringApiRing *self;
+    const double *timeout_ptr;
+
+    if (!ring_type_check(ring)) {
+        return NULL;
+    }
+    self = (UringApiRing *)ring;
+    if (!self->initialized) {
+        PyErr_SetString(PyExc_RuntimeError, "ring is closed");
+        return NULL;
+    }
+    if (timeout < 0.0) {
+        timeout_ptr = NULL;
+    } else {
+        timeout_ptr = &timeout;
+    }
+    if (UringApiRing_wait_idle_impl(self, timeout_ptr) < 0) {
         return NULL;
     }
     Py_RETURN_NONE;

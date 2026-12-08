@@ -108,16 +108,16 @@ def test_ring_break_wait_interrupts_wait_when_available():
     assert results == [[]]
 
 
-def test_ring_wait_idle_timeout_when_available():
+def test_ring_wait_timeout_when_available():
     require_uring()
 
     with uring_api.Ring() as ring:
         ring.callback = lambda _completion: None
         assert ring.driver_waiting is False
         assert ring.driver_blocks is False
-        ring.wait_idle(0)
+        ring.wait(0)
         assert ring.driver_blocks is False
-        ring.wait_idle(0.05)
+        ring.wait(0.05)
         assert ring.driver_waiting is False
         assert ring.driver_blocks is True
         ring.note_driver_waiting(True)
@@ -125,11 +125,11 @@ def test_ring_wait_idle_timeout_when_available():
         ring.note_driver_waiting(False)
         assert ring.driver_waiting is False
         assert ring.driver_blocks is True
-        ring.wait_idle(0)
+        ring.wait(0)
 
 
-def test_ring_wait_idle_sigint_raises_keyboardinterrupt():
-    """SIGINT during a blocking wait_idle raises KeyboardInterrupt in the caller."""
+def test_ring_wait_sigint_raises_keyboardinterrupt():
+    """SIGINT during a blocking wait raises KeyboardInterrupt in the caller."""
 
     require_uring()
 
@@ -150,7 +150,7 @@ def test_ring_wait_idle_sigint_raises_keyboardinterrupt():
             started = time.monotonic()
             thread.start()
             with pytest.raises(KeyboardInterrupt):
-                ring.wait_idle(None)
+                ring.wait(None)
             elapsed = time.monotonic() - started
             done.set()
             thread.join(1.0)
@@ -159,18 +159,18 @@ def test_ring_wait_idle_sigint_raises_keyboardinterrupt():
             assert ring.driver_waiting is False
             # the interrupt did not leave the flag set
             started = time.monotonic()
-            ring.wait_idle(0.25)
+            ring.wait(0.25)
             assert time.monotonic() - started >= 0.2
             break_wait_from_other_thread(ring)
             started = time.monotonic()
-            ring.wait_idle(1.0)
+            ring.wait(1.0)
             assert time.monotonic() - started < 0.2
     finally:
         signal.signal(signal.SIGINT, previous)
 
 
-def test_ring_wait_idle_signal_without_exception_keeps_waiting():
-    """A handler that returns does not end wait_idle. break_wait does."""
+def test_ring_wait_signal_without_exception_keeps_waiting():
+    """A handler that returns does not end wait. break_wait does."""
 
     require_uring()
 
@@ -197,7 +197,7 @@ def test_ring_wait_idle_signal_without_exception_keeps_waiting():
             thread = threading.Thread(target=poke, daemon=True)
             started = time.monotonic()
             thread.start()
-            ring.wait_idle(None)
+            ring.wait(None)
             elapsed = time.monotonic() - started
             done.set()
             thread.join(1.0)
@@ -208,13 +208,13 @@ def test_ring_wait_idle_signal_without_exception_keeps_waiting():
             assert ring.driver_waiting is False
             # break_wait consumed the leave flag
             started = time.monotonic()
-            ring.wait_idle(0.25)
+            ring.wait(0.25)
             assert time.monotonic() - started >= 0.2
     finally:
         signal.signal(signal.SIGINT, previous)
 
 
-def test_wait_idle_joins_workers_delivers_and_leaves_on_break_wait():
+def test_wait_joins_workers_delivers_and_leaves_on_break_wait():
     """The host competes with the workers, and another thread's break_wait ends it.
 
     The callback's follow-up SQE is published when the last awake thread
@@ -264,7 +264,7 @@ def test_wait_idle_joins_workers_delivers_and_leaves_on_break_wait():
             sender = threading.Thread(target=send_then_wake)
             sender.start()
             try:
-                ring.wait_idle(2.0)
+                ring.wait(2.0)
             finally:
                 sender.join(1.0)
                 ring.stop_serving()
@@ -286,8 +286,8 @@ def test_wait_idle_joins_workers_delivers_and_leaves_on_break_wait():
         right.close()
 
 
-def test_wait_idle_timeout_while_workers_run():
-    """A joined wait_idle keeps the caller's deadline across 100ms slices."""
+def test_wait_timeout_while_workers_run():
+    """A joined wait keeps the caller's deadline across 100ms slices."""
 
     require_uring()
 
@@ -306,7 +306,7 @@ def test_wait_idle_timeout_while_workers_run():
         wait_until_running(ring)
         try:
             started = time.monotonic()
-            ring.wait_idle(0.3)
+            ring.wait(0.3)
             elapsed = time.monotonic() - started
             assert 0.2 < elapsed < 1.0
             assert ring.stats()["wait_calls"] == 1
@@ -318,8 +318,8 @@ def test_wait_idle_timeout_while_workers_run():
         assert worker_errors == []
 
 
-def test_wait_idle_sigint_while_workers_run():
-    """SIGINT during a joined wait_idle raises inside one signal slice."""
+def test_wait_sigint_while_workers_run():
+    """SIGINT during a joined wait raises inside one signal slice."""
 
     require_uring()
 
@@ -352,7 +352,7 @@ def test_wait_idle_sigint_while_workers_run():
             started = time.monotonic()
             try:
                 with pytest.raises(KeyboardInterrupt):
-                    ring.wait_idle(5.0)
+                    ring.wait(5.0)
                 elapsed = time.monotonic() - started
             finally:
                 done.set()
@@ -367,8 +367,8 @@ def test_wait_idle_sigint_while_workers_run():
         signal.signal(signal.SIGINT, previous)
 
 
-def test_wait_idle_without_workers_is_the_sole_reaper():
-    """No service thread: wait_idle publishes, reaps, and runs the callback."""
+def test_wait_without_workers_is_the_sole_reaper():
+    """No service thread: wait publishes, reaps, and runs the callback."""
 
     require_uring()
 
@@ -387,7 +387,7 @@ def test_wait_idle_without_workers_is_the_sole_reaper():
             buf = bytearray(4)
             pending = ring.prepare_recv(left.fileno(), buf, 0, 1)
             assert right.send(b"ping") == 4
-            ring.wait_idle(1.0)
+            ring.wait(1.0)
             assert delivered == [pending]
             assert bytes(buf) == b"ping"
             stats = ring.stats()
@@ -403,8 +403,8 @@ def test_wait_idle_without_workers_is_the_sole_reaper():
         right.close()
 
 
-def test_stop_serving_does_not_end_a_sole_wait_idle():
-    """stop_serving asks workers to quit. A sole wait_idle leaves on break_wait."""
+def test_stop_serving_does_not_end_a_sole_wait():
+    """stop_serving asks workers to quit. A sole wait leaves on break_wait."""
 
     require_uring()
 
@@ -424,7 +424,7 @@ def test_stop_serving_does_not_end_a_sole_wait_idle():
             ring.prepare_recv(left.fileno(), buf, 0, 1)
             assert right.send(b"ping") == 4
             started = time.monotonic()
-            ring.wait_idle(0.25)
+            ring.wait(0.25)
             assert time.monotonic() - started >= 0.2
             assert delivered
             assert bytes(buf) == b"ping"
@@ -433,7 +433,7 @@ def test_stop_serving_does_not_end_a_sole_wait_idle():
         right.close()
 
 
-def test_wait_idle_without_workers_blocks_serve_completions():
+def test_wait_without_workers_blocks_serve_completions():
     require_uring()
 
     with uring_api.Ring(flags=0) as ring:
@@ -447,7 +447,7 @@ def test_wait_idle_without_workers_blocks_serve_completions():
                 errors.append(exc)
 
         holder: list[object] = []
-        parked = threading.Thread(target=lambda: holder.append(ring.wait_idle(2.0)))
+        parked = threading.Thread(target=lambda: holder.append(ring.wait(2.0)))
         parked.start()
         _wait_driver(ring)
         worker = threading.Thread(target=run_worker)
@@ -461,13 +461,13 @@ def test_wait_idle_without_workers_blocks_serve_completions():
         assert holder == [None]
 
 
-def test_ring_break_wait_wakes_wait_idle_when_available():
+def test_ring_break_wait_wakes_wait_when_available():
     require_uring()
 
     with uring_api.Ring() as ring:
         ring.callback = lambda _completion: None
         results: list[object] = []
-        thread = threading.Thread(target=lambda: results.append(ring.wait_idle(10.0)))
+        thread = threading.Thread(target=lambda: results.append(ring.wait(10.0)))
         thread.start()
         deadline = time.monotonic() + 1.0
         while not ring.driver_waiting and time.monotonic() < deadline:
@@ -483,8 +483,8 @@ def test_ring_break_wait_wakes_wait_idle_when_available():
     assert results == [None]
 
 
-def test_owner_break_wait_from_sole_callback_ends_wait_idle():
-    """A callback on the creating thread can end the wait_idle it is inside."""
+def test_owner_break_wait_from_sole_callback_ends_wait():
+    """A callback on the creating thread can end the wait it is inside."""
 
     require_uring()
 
@@ -503,7 +503,7 @@ def test_owner_break_wait_from_sole_callback_ends_wait_idle():
             buf = bytearray(4)
             pending = ring.prepare_recv(left.fileno(), buf, 0, 1)
             assert right.send(b"ping") == 4
-            ring.wait_idle(1.0)
+            ring.wait(1.0)
             assert delivered == [pending]
             assert bytes(buf) == b"ping"
             assert ring.running is False
@@ -512,7 +512,7 @@ def test_owner_break_wait_from_sole_callback_ends_wait_idle():
         right.close()
 
 
-def test_owner_break_wait_does_not_wake_another_threads_wait_idle():
+def test_owner_break_wait_does_not_wake_another_threads_wait():
     """The creating thread's break_wait still ignores a waiter on another thread."""
 
     require_uring()
@@ -523,7 +523,7 @@ def test_owner_break_wait_does_not_wake_another_threads_wait_idle():
 
         def run() -> None:
             started = time.monotonic()
-            ring.wait_idle(0.3)
+            ring.wait(0.3)
             elapsed.append(time.monotonic() - started)
 
         thread = threading.Thread(target=run)
@@ -546,7 +546,7 @@ def test_owner_break_wait_does_not_latch_by_default():
             ring.skip_owner_break_wait = False
         ring.break_wait()
         started = time.monotonic()
-        ring.wait_idle(0.25)
+        ring.wait(0.25)
         assert time.monotonic() - started >= 0.2
 
 
@@ -560,10 +560,10 @@ def test_owner_break_wait_latches_when_skip_disabled():
             ring.skip_owner_break_wait = True
         ring.break_wait()
         started = time.monotonic()
-        ring.wait_idle(0.5)
+        ring.wait(0.5)
         assert time.monotonic() - started < 0.2
         started = time.monotonic()
-        ring.wait_idle(0.25)
+        ring.wait(0.25)
         assert time.monotonic() - started >= 0.2
 
 
@@ -579,7 +579,7 @@ def test_owner_break_wait_sticks_for_a_later_waiter_when_skip_disabled():
 
         def run() -> None:
             started = time.monotonic()
-            ring.wait_idle(0.3)
+            ring.wait(0.3)
             elapsed.append(time.monotonic() - started)
 
         thread = threading.Thread(target=run)
@@ -590,8 +590,8 @@ def test_owner_break_wait_sticks_for_a_later_waiter_when_skip_disabled():
         assert elapsed[0] < 0.2
 
 
-def test_ring_break_wait_latches_wait_idle_before_park_when_available():
-    """break_wait opens wait_idle immediately (not only after a NOP CQE)."""
+def test_ring_break_wait_latches_wait_before_park_when_available():
+    """break_wait opens wait immediately (not only after a NOP CQE)."""
 
     require_uring()
 
@@ -601,15 +601,15 @@ def test_ring_break_wait_latches_wait_idle_before_park_when_available():
         # the leave flag is set without reaping the internal NOP from the CQ.
         # the first call consumes it. the second takes its timeout.
         started = time.monotonic()
-        ring.wait_idle(0.5)
+        ring.wait(0.5)
         assert time.monotonic() - started < 0.2
         started = time.monotonic()
-        ring.wait_idle(0.25)
+        ring.wait(0.25)
         assert time.monotonic() - started >= 0.2
 
 
 def test_ring_break_wait_opens_idle_while_serving_when_available():
-    """While serve workers own the CQ, break_wait still opens wait_idle (no wait())."""
+    """While serve workers own the CQ, break_wait still opens a joined wait()."""
 
     require_uring()
 
@@ -621,7 +621,7 @@ def test_ring_break_wait_opens_idle_while_serving_when_available():
         try:
             break_wait_from_other_thread(ring)
             started = time.monotonic()
-            ring.wait_idle(1.0)
+            ring.wait(1.0)
             assert time.monotonic() - started < 0.3
         finally:
             ring.stop_serving()
@@ -1010,7 +1010,7 @@ def test_callback_prepare_is_submitted_while_the_other_worker_waits_when_availab
     """Prepare from a delivery callback must reach a waiter already in the kernel.
 
     Two service threads: one can be inside ``io_uring_wait_cqe`` while the
-    other runs the callback. The host is parked in ``wait_idle`` and does
+    other runs the callback. The host is parked in ``wait`` and does
     not submit again. The SQE filled by the callback still has to be entered.
     ``plain`` is the waiter-held rule. ``sqpoll-default`` publishes at end of turn.
     """
@@ -1051,7 +1051,7 @@ def test_callback_prepare_is_submitted_while_the_other_worker_waits_when_availab
         # let the other worker take the unique-waiter role and enter
         time.sleep(0.05)
         parked_result: list[object] = []
-        parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(2.0)))
+        parked = threading.Thread(target=lambda: parked_result.append(ring.wait(2.0)))
         parked.start()
         deadline = time.monotonic() + 1.0
         while not ring.driver_waiting and time.monotonic() < deadline:
@@ -1079,7 +1079,7 @@ def test_callback_nowait_close_rides_a_waitable_prepare_when_available(ring_flag
 
     On a plain ring the close does not move the waitable count; the send
     does, and one publish flushes the ordered queue. The SQPOLL default
-    publishes at end of turn. The host is parked in ``wait_idle``.
+    publishes at end of turn. The host is parked in ``wait``.
     """
 
     require_uring()
@@ -1120,7 +1120,7 @@ def test_callback_nowait_close_rides_a_waitable_prepare_when_available(ring_flag
         assert callback_entered.wait(1.0)
         time.sleep(0.05)
         parked_result: list[object] = []
-        parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(2.0)))
+        parked = threading.Thread(target=lambda: parked_result.append(ring.wait(2.0)))
         parked.start()
         deadline = time.monotonic() + 1.0
         while not ring.driver_waiting and time.monotonic() < deadline:
@@ -1161,7 +1161,7 @@ def test_callback_nowait_close_publishes_when_the_last_worker_sleeps():
     """A plain ring publishes a nowait-only close when the last worker goes idle.
 
     The callback blocks until the other worker holds the reaper and the host
-    is parked in ``wait_idle``. The close does not move the waitable count.
+    is parked in ``wait``. The close does not move the waitable count.
     The last-awake publish submits it anyway, and that enter does not open the
     host park. ``flags=0`` keeps this ring off the SQPOLL default.
     """
@@ -1202,7 +1202,7 @@ def test_callback_nowait_close_publishes_when_the_last_worker_sleeps():
         # let the other worker take the unique-waiter role and enter
         time.sleep(0.05)
         parked_result: list[object] = []
-        parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(2.0)))
+        parked = threading.Thread(target=lambda: parked_result.append(ring.wait(2.0)))
         parked.start()
         deadline = time.monotonic() + 1.0
         while not ring.driver_waiting and time.monotonic() < deadline:
@@ -1289,7 +1289,7 @@ def test_sqpoll_callback_publishes_nowait_close():
         assert right.send(b"ping") == 4
         assert callback_entered.wait(1.0)
         parked_result: list[object] = []
-        parked = threading.Thread(target=lambda: parked_result.append(ring.wait_idle(2.0)))
+        parked = threading.Thread(target=lambda: parked_result.append(ring.wait(2.0)))
         parked.start()
         _wait_driver(ring)
         before = ring.stats()
@@ -1767,7 +1767,7 @@ def _unpublished(ring: uring_api.Ring) -> int:
     return stats["sqe"] - submitted
 
 
-def test_single_issuer_non_owner_wait_idle_publish_is_eexist():
+def test_single_issuer_non_owner_wait_publish_is_eexist():
     """A non-owner sole reaper publishes on sleep. SINGLE_ISSUER rejects that enter.
 
     The prepared SQE stays unpublished.
@@ -1785,7 +1785,7 @@ def test_single_issuer_non_owner_wait_idle_publish_is_eexist():
         def run() -> None:
             assert ring is not None
             try:
-                ring.wait_idle(1.0)
+                ring.wait(1.0)
             except BaseException as exc:
                 errors.append(exc)
 
@@ -1838,7 +1838,7 @@ def test_single_issuer_full_queue_prepare_stops_the_reaper_when_available():
         def run() -> None:
             assert ring is not None
             try:
-                ring.wait_idle(2.0)
+                ring.wait(2.0)
             except BaseException as exc:
                 errors.append(exc)
 
@@ -1871,10 +1871,10 @@ def test_single_issuer_full_queue_prepare_stops_the_reaper_when_available():
 
 
 def test_single_issuer_worker_publishes_until_the_host_blocks():
-    """Before a blocking wait_idle, the last worker publishes.
+    """Before a blocking wait, the last worker publishes.
 
     ``SINGLE_ISSUER`` rejects that enter. A zero timeout does not drop the
-    floor and does not publish. After one blocking ``wait_idle`` the floor
+    floor and does not publish. After one blocking ``wait`` the floor
     stays at 0, so a later worker leaves the tail while the host is awake.
     """
 
@@ -1908,7 +1908,7 @@ def test_single_issuer_worker_publishes_until_the_host_blocks():
         worker = threading.Thread(target=run_worker)
         worker.start()
         wait_until_running(ring)
-        ring.wait_idle(0)
+        ring.wait(0)
         assert ring.driver_blocks is False
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
         assert ring.submit() >= 1
@@ -1921,11 +1921,11 @@ def test_single_issuer_worker_publishes_until_the_host_blocks():
         assert errors[0].errno == errno.EEXIST
         held = _unpublished(ring)
         assert held >= 1
-        ring.wait_idle(0)
+        ring.wait(0)
         assert ring.driver_blocks is False
         assert _unpublished(ring) == held
 
-        ring.wait_idle(0.05)
+        ring.wait(0.05)
         assert ring.driver_blocks is True
         assert _unpublished(ring) == 0
 
@@ -1943,7 +1943,7 @@ def test_single_issuer_worker_publishes_until_the_host_blocks():
         assert errors == []
         queued = _unpublished(ring)
         assert queued >= 1
-        ring.wait_idle(0)
+        ring.wait(0)
         assert _unpublished(ring) == queued
         ring.stop_serving()
         worker.join(2.0)
@@ -1959,8 +1959,8 @@ def test_single_issuer_worker_publishes_until_the_host_blocks():
         right.close()
 
 
-def test_single_issuer_wait_idle_publish_is_eexist():
-    """A sole wait_idle on another thread publishes when it sleeps.
+def test_single_issuer_wait_publish_is_eexist():
+    """A sole wait on another thread publishes when it sleeps.
 
     ``SINGLE_ISSUER`` rejects that non-owner enter. The SQE stays unpublished.
     """
@@ -1977,7 +1977,7 @@ def test_single_issuer_wait_idle_publish_is_eexist():
         def run() -> None:
             assert ring is not None
             try:
-                ring.wait_idle(1.0)
+                ring.wait(1.0)
             except BaseException as exc:
                 errors.append(exc)
 
@@ -2000,7 +2000,7 @@ def test_single_issuer_wait_idle_publish_is_eexist():
 
 
 def test_plain_ring_worker_does_not_wake_a_parked_host_when_available():
-    """Publishing the callback SQE does not return from a joined wait_idle.
+    """Publishing the callback SQE does not return from a joined wait.
 
     The host competes with the worker. Either thread may submit. break_wait
     is what ends the wait.
@@ -2034,7 +2034,7 @@ def test_plain_ring_worker_does_not_wake_a_parked_host_when_available():
         assert ring.submit() >= 1
 
         results: list[object] = []
-        parked = threading.Thread(target=lambda: results.append(ring.wait_idle(2.0)))
+        parked = threading.Thread(target=lambda: results.append(ring.wait(2.0)))
         parked.start()
         _wait_driver(ring)
         assert right.send(b"ping") == 4

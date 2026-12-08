@@ -14,25 +14,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``wait()`` with no callback raises ``RuntimeError``.
 - A completion worker publishes the unpublished tail when its sleep
   lands on the publish floor. The floor starts at 1 and drops to 0
-  on the first blocking ``wait_idle``. After that, a sleep publishes
-  only when it would leave nobody awake. ``wait_idle`` uses that same reap
-  and drops the awake count for each sleep. With no service thread it
+  on the first blocking ``wait()``. After that, a sleep publishes
+  only when it would leave nobody awake. ``wait()`` drops the awake
+  count for each sleep. With no service thread it
   is the only participant, so those sleeps publish. A zero timeout
   does not count, and a callback that is still running does not
   either. Another thread publishes later. A full submission queue
   always enters to take a slot.
   One enter submits the whole tail, including a
   nowait-only queue and a send-all next leg, and an empty queue does
-  not enter on a plain ring. ``wait()`` is that same call. A sole
-  ``wait()`` publishes when it sleeps. A peek does not. A next leg
+  not enter on a plain ring. A sole ``wait()`` publishes when it
+  sleeps. A peek does not. A next leg
   enters when the queue is full. A sole ``wait()`` holds the wait
   slot, so a full-SQ next leg still enters.
-- ``wait_idle()`` competes with ``serve_completions()`` for the harvest
+- ``wait()`` competes with ``serve_completions()`` for the harvest
   and runs callbacks. With no service thread it is the sole reaper, and
   ``serve_completions()`` cannot start until the call returns. It
   returns ``None`` on ``break_wait`` or the timeout. A ``break_wait()`` from the
   creating thread sets that leave flag when the thread is already inside
-  ``wait_idle()``. Before the call, and while another thread is the
+  ``wait()``. Before the call, and while another thread is the
   waiter, it still does nothing. A call from any other thread sets the
   same flag. ``stop_serving()`` stops workers only. Blocking sleeps are 100ms
   slices, so ``SIGINT`` raises ``KeyboardInterrupt``. A handler that
@@ -40,13 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- ``Ring.wait()`` is ``wait_idle()``. The previous drain, ``wait_sync()``,
-  is gone, and so is the per-thread publish count that only that drain
-  read. The C slot ``ring_wait`` uses the same reap and still returns
-  ``None``. The capsule ABI stays 1.
+- ``Ring.wait()`` is the only public wait. ``wait_idle()`` is gone, and
+  so is the C slot ``ring_wait_idle``. ``ring_wait`` is that wait and
+  still returns ``None``. Removing the slot shifts later capsule
+  pointers. The ABI stays 1. ``wait_sync()`` and the per-thread publish
+  count that only that drain read are gone too.
 - The publish floor starts at 1. A worker publishes when its sleep
   lands on that floor, so the last worker publishes until the host
-  calls a blocking ``wait_idle``. That call drops the floor to 0 and
+  calls a blocking ``wait()``. That call drops the floor to 0 and
   leaves it there. A zero timeout does not. ``poll()`` does not
   submit. A driver that only polls, and has no workers, calls
   ``submit()``.
@@ -63,15 +64,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ``auto_submit`` is gone. Publishing is ``submit()``, a full submission
   queue, or a sleep that lands on the publish floor. The C slot
   ``ring_auto_submit`` is gone. The capsule ABI stays 1.
-- ``wait_idle()`` returns ``None``. ``break_wait`` and the timeout are the
-  same return. A signal handler that raises still propagates. The C
-  slot ``ring_wait_idle`` no longer writes a signalled flag. The capsule
-  ABI stays 1.
-- ``wait_idle()`` is the service reap loop even when no worker is
+- ``wait()`` returns ``None``. ``break_wait`` and the timeout are the
+  same return. A signal handler that raises still propagates.
+- ``wait()`` is the service reap loop even when no worker is
   running. The caller is then the sole reaper and holds the receive
   slot until it returns. Sleeps are capped at 100ms so a signal can
   be checked between them. ``break_wait()`` from the creating thread
-  sets the leave flag once that thread is inside ``wait_idle()``.
+  sets the leave flag once that thread is inside ``wait()``.
   ``stop_serving()`` does not end that call.
 - ``serve_completions()`` checks pending signals when a kernel wait
   returns without a completion. On a worker thread that does nothing.
@@ -107,7 +106,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- ``wait_idle()`` delivers ``KeyboardInterrupt`` when ``SIGINT`` interrupts
+- ``wait()`` delivers ``KeyboardInterrupt`` when ``SIGINT`` interrupts
   a blocking sleep, including a wait with no timeout. A handler that
   returns does not end the call.
 - Cancelling an in-flight ``send_all`` sets abandon before the cancel

@@ -191,7 +191,7 @@ def test_full_sq_flushes_the_prefix():
 def test_unique_waiter_flushes_prepared_ops(ring_flags: int | None):
     """A prepared recv is delivered without a host submit().
 
-    With no service thread, wait_idle is the sole reaper. Its sleep is
+    With no service thread, wait is the sole reaper. Its sleep is
     the last awake thread, so it publishes the recv and then delivers it.
     """
 
@@ -216,7 +216,7 @@ def test_unique_waiter_flushes_prepared_ops(ring_flags: int | None):
             buf = bytearray(2)
             pending = ring.prepare_recv(reader.fileno(), buf, 0, object())
             writer.send(b"ok")
-            ring.wait_idle(2.0)
+            ring.wait(2.0)
             assert pending in delivered
             assert bytes(buf) == b"ok"
     finally:

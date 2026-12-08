@@ -665,21 +665,20 @@ static PyMethodDef UringApiRing_methods[] = {
      "is how many SQEs liburing had not yet copied (sqe_tail minus its\n"
      "userspace head). A copy of nothing adds nothing, and the count is not\n"
      "how many the kernel thread has still not issued.\n"
-     "main is the owning thread: submit(), and a blocking wait() or\n"
-     "wait_idle sleep that publishes because it lands on the publish floor.\n"
-     "They are the same call. A zero timeout does not enter. poll()\n"
-     "does not submit. worker is a non-owner publish when that sleep lands\n"
-     "on the same floor: a serve_completions thread, a non-owner wait_idle,\n"
-     "and a non-owner break_wait NOP. The floor starts at 1, so the last\n"
-     "worker publishes until a blocking wait_idle drops it to 0. The whole\n"
+     "main is the owning thread: submit(), and a blocking wait() sleep\n"
+     "that publishes because it lands on the publish floor. A zero\n"
+     "timeout does not enter. poll() does not submit. worker is a\n"
+     "non-owner publish when that sleep lands on the same floor: a\n"
+     "serve_completions thread, a non-owner wait(), and a non-owner\n"
+     "break_wait NOP. The floor starts at 1, so the last worker\n"
+     "publishes until a blocking wait() drops it to 0. The whole\n"
      "tail goes out, including a\n"
      "nowait-only queue and a send-all next leg. An empty queue does not\n"
      "enter. submit_sq_full is a make-room flush because the submission\n"
      "queue had no free slot, on any thread.\n"
      "sqes/events is the average batch. sqe is not the sum of submit_*_sqes:\n"
      "the difference is SQEs not yet published.\n\n"
-     "wait_calls is every wait() and wait_idle() that reached the reap.\n"
-     "They are the same call. Empty calls count.\n"
+     "wait_calls is every wait() that reached the reap. Empty calls count.\n"
      "poll() and serve_completions are not included. wait_front_* is a\n"
      "reap by that wait when it was the reaper and got a CQE.\n"
      "wait_back_* is the serve_completions reaper. One event is a reap that\n"
@@ -698,7 +697,7 @@ static PyMethodDef UringApiRing_methods[] = {
      "kernel thread has not consumed. A copy of nothing returns 0. The count includes those flushed to make room while "
      "filling a parked "
      "send-all next-leg. prepare_* fills SQEs; call submit() when "
-     "you want them to run. wait() is wait_idle: it publishes the whole "
+     "you want them to run. A blocking wait() publishes the whole "
      "tail when a sleep lands on the publish floor. A zero timeout does "
      "not. A serve_completions thread publishes the same way. The floor "
      "starts at 1, so the last worker publishes until a blocking wait "
@@ -956,36 +955,22 @@ static PyMethodDef UringApiRing_methods[] = {
     {"prepare_socket", _PyCFunction_CAST(UringApiRing_prepare_socket), URING_API_METH_KEYWORDS,
      "Construct and prepare a socket creation (convenience for construct_socket + prepare)."},
     {"break_wait", (PyCFunction)UringApiRing_break_wait, METH_NOARGS,
-     "Latch the leave flag for a wait() or wait_idle() in the reap loop, "
-     "including a sole wait_idle(). Broadcast, "
-     "and post a NOP if that thread or poll() is already inside io_uring_enter "
-     "(no Completion object; tagged wake user_data). A service worker is not NOP'd. "
-     "With skip_owner_break_wait (default, fixed at construction), a call from the thread that "
-     "created the ring does nothing unless that thread is already inside wait_idle(). "
-     "It looks at queued work before it parks. A call from any other thread sets the same "
-     "leave flag. Ring(skip_owner_break_wait=False) keeps the latch, including a call that "
-     "arrives before another thread parks. stop_serving posts a NOP to kick a worker blocked "
-     "in the kernel. It does not end a sole wait_idle(). NOP failure still succeeds after "
-     "signalling."},
-    {"wait_idle", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS,
-     "Host entry into the same reap loop as serve_completions(). While workers "
-     "are running, this thread competes for the kernel harvest and runs callbacks. "
-     "With no service thread it is the sole reaper: the receive slot stays "
-     "WAITING until this call returns, so a service thread cannot start. "
-     "It leaves on break_wait or when timeout elapses. Blocking sleeps "
-     "are sliced to 100ms so a signal can be checked between them. SIGINT raises "
-     "KeyboardInterrupt. A handler that returns does not end the call. "
-     "Returns None. break_wait and the timeout are the same return. "
-     "Requires a delivery callback. wait() is this function. "
-     "At most one host wait can be in the loop. "
-     "A timeout of None or greater than zero latches driver_blocks and drops "
-     "the publish floor to 0. That drop sticks. A zero timeout "
-     "does neither, and does not count as sleep."},
+     "Latch the leave flag for a wait() in the reap loop, including a sole "
+     "wait(). Broadcast, and post a NOP if that thread or poll() is already "
+     "inside io_uring_enter (no Completion object; tagged wake user_data). "
+     "A service worker is not NOP'd. With skip_owner_break_wait (default, "
+     "fixed at construction), a call from the thread that created the ring "
+     "does nothing unless that thread is already inside wait(). It looks at "
+     "queued work before it parks. A call from any other thread sets the same "
+     "leave flag. Ring(skip_owner_break_wait=False) keeps the latch, including "
+     "a call that arrives before another thread parks. stop_serving posts a "
+     "NOP to kick a worker blocked in the kernel. It does not end a sole "
+     "wait(). NOP failure still succeeds after signalling."},
     {"note_driver_waiting", (PyCFunction)UringApiRing_note_driver_waiting, METH_O,
      "True or False. The host calls True before the submit that precedes a blocking "
-     "wait_idle, and False after that wait returns. Nested with the mark wait_idle "
+     "wait(), and False after that wait returns. Nested with the mark wait() "
      "itself takes around the call. True also latches driver_blocks. This does not "
-     "change the awake count or the publish floor. Before a blocking wait_idle, "
+     "change the awake count or the publish floor. Before a blocking wait(), "
      "the last worker publishes. After that call drops the floor, a worker leaves "
      "the tail while the host is awake. False without a matching True raises "
      "ValueError. False does not clear the latch."},
@@ -996,7 +981,20 @@ static PyMethodDef UringApiRing_methods[] = {
      "timeout None blocks, 0 peeks, >0 is seconds. Uses the same receive slot "
      "as a sole wait(), so the two cannot run together. A peek that does not "
      "enter does not fail a setup flag. An enter the kernel rejects is OSError."},
-    {"wait", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS, "Same as wait_idle()."},
+    {"wait", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS,
+     "Host entry into the same reap loop as serve_completions(). While workers "
+     "are running, this thread competes for the kernel harvest and runs callbacks. "
+     "With no service thread it is the sole reaper: the receive slot stays "
+     "WAITING until this call returns, so a service thread cannot start. "
+     "It leaves on break_wait or when timeout elapses. Blocking sleeps "
+     "are sliced to 100ms so a signal can be checked between them. SIGINT raises "
+     "KeyboardInterrupt. A handler that returns does not end the call. "
+     "Returns None. break_wait and the timeout are the same return. "
+     "Requires a delivery callback. "
+     "At most one host wait can be in the loop. "
+     "A timeout of None or greater than zero latches driver_blocks and drops "
+     "the publish floor to 0. That drop sticks. A zero timeout "
+     "does neither, and does not count as sleep."},
     {"__enter__", (PyCFunction)UringApiRing_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)UringApiRing_exit, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}};
@@ -1009,16 +1007,16 @@ static PyGetSetDef UringApiRing_getset[] = {
     {"closed", (getter)UringApiRing_get_closed, NULL, NULL, NULL},
     {"running", (getter)UringApiRing_get_running, NULL, NULL, NULL},
     {"driver_waiting", (getter)UringApiRing_get_driver_waiting, NULL,
-     "True while the host is inside wait_idle or a note_driver_waiting span.", NULL},
+     "True while the host is inside wait() or a note_driver_waiting span.", NULL},
     {"driver_blocks", (getter)UringApiRing_get_driver_blocks, NULL,
-     "True after the host has blocked in wait_idle with a timeout other than zero, "
+     "True after the host has blocked in wait() with a timeout other than zero, "
      "or has called note_driver_waiting(True). Stays true. A zero timeout does not set it.",
      NULL},
     {"skip_owner_break_wait", (getter)UringApiRing_get_skip_owner_break_wait, NULL,
      "Fixed at construction (default true). When true, break_wait() from the thread that "
-     "created the ring does nothing unless that thread is already inside wait_idle(). "
+     "created the ring does nothing unless that thread is already inside wait(). "
      "It looks at queued work before it parks. Pass false when another thread will wait() "
-     "or wait_idle() and this thread must arm that wake before the other thread parks. The "
+     "and this thread must arm that wake before the other thread parks. The "
      "latch sticks if it arrives first. stop_serving still posts a NOP for a worker.",
      NULL},
     {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},

@@ -12,7 +12,7 @@ enum {
 };
 
 /*
- * Opens wait_idle immediately. Sets the wait() leave flag and broadcasts.
+ * Opens the wait() park immediately. Sets the leave flag and broadcasts.
  * Submits a wake NOP when force_nop is set, or when wait() or poll() is
  * inside io_uring_enter. A service worker is not NOP'd. The owner skip
  * returns before the park.
@@ -21,7 +21,7 @@ enum {
 int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop);
 PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS);
-/* wait_idle entry. Same reap loop with or without service threads.
+/* wait() entry. Same reap loop with or without service threads.
  * With none, this thread is the sole reaper. Returns 0, or -1 on error.
  * break_wait and the timeout both return 0. */
 int UringApiRing_wait_idle_impl(UringApiRing *self, const double *timeout_ptr);

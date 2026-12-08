@@ -20,7 +20,7 @@ typedef struct UringApiIdlePark {
     /* Protects ``signaled`` only (short critical section). */
     UringApiMutex state_mutex;
     int signaled;
-    /* Nested count. Non-zero while the host is inside wait_idle, or across
+    /* Nested count. Non-zero while the host is inside wait(), or across
      * the submit-then-park span note_driver_waiting covers. Not the
      * signaled latch: that stays clear after the host has consumed a wake
      * and is running again. */
