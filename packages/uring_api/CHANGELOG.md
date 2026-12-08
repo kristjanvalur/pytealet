@@ -41,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- ``Ring.wait()`` is an alias of ``wait_idle()``. The previous drain is
+  ``wait_sync()``.
 - The publish floor starts at 1. A worker publishes when its sleep
   lands on that floor, so the last worker publishes until the host
   calls a blocking ``wait_idle``. That call drops the floor to 0 and

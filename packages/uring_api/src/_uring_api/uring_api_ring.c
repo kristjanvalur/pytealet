@@ -990,8 +990,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "timeout None blocks, 0 peeks, >0 is seconds. Same "
      "unique-waiter slot as wait(). A peek that does not enter does not fail a setup "
      "flag. An enter the kernel rejects is OSError."},
-    {"wait", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,
-     "Flush prepared SQEs, then wait for ready completions "
+    {"wait_sync", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,
+     "Previous drain path, formerly wait(). Flush prepared SQEs, then wait for ready completions "
      "with the given timeout. A plain ring flushes before the first reap only "
      "when the queue holds a waitable SQE. A direct nowait stays queued until "
      "submit(), a full SQ, or a later waitable flush. SQPOLL publishes an "
@@ -1012,6 +1012,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "queue is full. A timed "
      "wait keeps its original deadline and parks again with the time still "
      "left. A peek still returns."},
+    {"wait", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS,
+     "Alias of wait_idle(). The previous drain is wait_sync()."},
     {"__enter__", (PyCFunction)UringApiRing_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)UringApiRing_exit, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}};
