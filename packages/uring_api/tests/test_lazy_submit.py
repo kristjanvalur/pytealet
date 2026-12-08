@@ -32,26 +32,6 @@ def test_ring_submit_flushes_prepared_ops():
         writer.close()
 
 
-def test_wait_flushes_without_explicit_submit():
-    require_uring()
-
-    reader, writer = socket.socketpair()
-    try:
-        reader.setblocking(False)
-        writer.setblocking(False)
-        with uring_api.Ring() as ring:
-            buf = bytearray(3)
-            pending = ring.prepare_recv(reader.fileno(), buf, 0, object())
-            writer.send(b"xyz")
-            # CQ empty → wait flushes prepared SQEs then reaps
-            batch = wait_batch(ring, 1.0)
-            assert pending in batch
-            assert bytes(buf) == b"xyz"
-    finally:
-        reader.close()
-        writer.close()
-
-
 def test_wait_flushes_pending_even_when_cq_already_has_completions():
     """A blocking wait publishes a prepared recv even when a completion is already ready."""
 

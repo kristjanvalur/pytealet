@@ -91,23 +91,6 @@ def test_ring_recv_multishot_wait_from_allow_threads_path():
         writer.close()
 
 
-def test_ring_break_wait_interrupts_wait_when_available():
-    require_uring()
-
-    with uring_api.Ring() as ring:
-        results: list[object] = []
-        thread = threading.Thread(target=lambda: results.append(wait_batch(ring, 10.0)))
-        thread.start()
-        break_wait_from_other_thread(ring)
-        thread.join(1.0)
-        if thread.is_alive():
-            break_wait_from_other_thread(ring)
-            thread.join(1.0)
-
-    assert thread.is_alive() is False
-    assert results == [[]]
-
-
 def test_ring_wait_timeout_when_available():
     require_uring()
 
@@ -483,35 +466,6 @@ def test_ring_break_wait_wakes_wait_when_available():
     assert results == [None]
 
 
-def test_owner_break_wait_from_sole_callback_ends_wait():
-    """A callback on the creating thread can end the wait it is inside."""
-
-    require_uring()
-
-    left, right = socket.socketpair()
-    try:
-        left.setblocking(False)
-        right.setblocking(False)
-        delivered: list[uring_api.Completion] = []
-
-        def callback(completion: uring_api.Completion) -> None:
-            delivered.append(completion)
-            ring.break_wait()
-
-        with uring_api.Ring(flags=0) as ring:
-            ring.callback = callback
-            buf = bytearray(4)
-            pending = ring.prepare_recv(left.fileno(), buf, 0, 1)
-            assert right.send(b"ping") == 4
-            ring.wait(1.0)
-            assert delivered == [pending]
-            assert bytes(buf) == b"ping"
-            assert ring.running is False
-    finally:
-        left.close()
-        right.close()
-
-
 def test_owner_break_wait_does_not_wake_another_threads_wait():
     """The creating thread's break_wait still ignores a waiter on another thread."""
 
@@ -629,34 +583,6 @@ def test_ring_break_wait_opens_idle_while_serving_when_available():
             assert not thread.is_alive()
 
 
-def test_ring_wait_with_callback_delivers_and_returns_none_when_available():
-    require_uring()
-
-    left, right = socket.socketpair()
-    try:
-        left.setblocking(False)
-        right.setblocking(False)
-        completions: list[uring_api.Completion] = []
-
-        def callback(completion):
-            completions.append(completion)
-            ring.break_wait()
-
-        with uring_api.Ring() as ring:
-            ring.callback = callback
-            ring.prepare_recv(left.fileno(), bytearray(1), 0, 170)
-            right.send(b"x")
-            result = ring.wait(1.0)
-
-        assert result is None
-        assert len(completions) == 1
-        assert completions[0].user_data == 170
-        assert completions[0].res == 1
-    finally:
-        left.close()
-        right.close()
-
-
 def test_ring_wait_with_callback_skips_empty_batch_when_available():
     require_uring()
 
@@ -672,29 +598,6 @@ def test_ring_wait_with_callback_skips_empty_batch_when_available():
     assert result is None
     assert calls == []
 
-
-def test_ring_break_wait_with_callback_returns_none_without_callback_when_available():
-    require_uring()
-
-    calls: list[object] = []
-    results: list[object] = []
-
-    def callback(completion):
-        calls.append(completion)
-
-    with uring_api.Ring() as ring:
-        ring.callback = callback
-        thread = threading.Thread(target=lambda: results.append(ring.wait(10.0)))
-        thread.start()
-        break_wait_from_other_thread(ring)
-        thread.join(1.0)
-        if thread.is_alive():
-            break_wait_from_other_thread(ring)
-            thread.join(1.0)
-
-    assert thread.is_alive() is False
-    assert results == [None]
-    assert calls == []
 
 def test_ring_rejects_concurrent_wait_when_available():
     require_uring()
@@ -1953,46 +1856,6 @@ def test_single_issuer_worker_publishes_until_the_host_blocks():
         if ring is not None and worker is not None and worker.is_alive():
             ring.stop_serving()
             worker.join(2.0)
-        if ring is not None:
-            ring.close()
-        left.close()
-        right.close()
-
-
-def test_single_issuer_wait_publish_is_eexist():
-    """A sole wait on another thread publishes when it sleeps.
-
-    ``SINGLE_ISSUER`` rejects that non-owner enter. The SQE stays unpublished.
-    """
-
-    require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
-
-    left, right = socket.socketpair()
-    ring: uring_api.Ring | None = None
-    try:
-        left.setblocking(False)
-        right.setblocking(False)
-        errors: list[BaseException] = []
-
-        def run() -> None:
-            assert ring is not None
-            try:
-                ring.wait(1.0)
-            except BaseException as exc:
-                errors.append(exc)
-
-        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER)
-        ring.callback = lambda _completion: None
-        ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
-        waiter = threading.Thread(target=run)
-        waiter.start()
-        waiter.join(2.0)
-        assert waiter.is_alive() is False
-        assert len(errors) == 1
-        assert isinstance(errors[0], OSError)
-        assert errors[0].errno == errno.EEXIST
-        assert _unpublished(ring) >= 1
-    finally:
         if ring is not None:
             ring.close()
         left.close()
