@@ -5,6 +5,7 @@
 #include "uring_api_ring.h"
 
 #include <errno.h>
+#include <time.h>
 
 #include "uring_api_bufgroup.h"
 #include "uring_api_bufview.h"
@@ -14,6 +15,23 @@
 #include "uring_api_fd_table.h"
 #include "uring_api_park.h"
 #include "uring_api_prepare.h"
+
+/* deadlines are CLOCK_MONOTONIC. the condvar uses that clock so
+ * pthread_cond_timedwait takes one directly. */
+static int cqe_cond_init(pthread_cond_t *cond) {
+    pthread_condattr_t attr;
+    int rc;
+
+    if (pthread_condattr_init(&attr) != 0) {
+        return -1;
+    }
+    rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (rc == 0) {
+        rc = pthread_cond_init(cond, &attr);
+    }
+    pthread_condattr_destroy(&attr);
+    return rc == 0 ? 0 : -1;
+}
 
 PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs) {
     UringApiRing *self = (UringApiRing *)type->tp_alloc(type, 0);
@@ -41,7 +59,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         PyObject_GC_Del(self);
         return NULL;
     }
-    if (pthread_cond_init(&self->cqe_cv, NULL) != 0) {
+    if (cqe_cond_init(&self->cqe_cv) != 0) {
         pthread_mutex_destroy(&self->cqe_mu);
 #ifdef URING_API_USE_PYTHREAD_RING_LOCK
         PyThread_free_lock(self->ring_lock);

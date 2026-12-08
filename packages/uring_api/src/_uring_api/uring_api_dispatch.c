@@ -5,6 +5,7 @@
 #include "uring_api_dispatch.h"
 #include "uring_api_bufgroup.h"
 #include "uring_api_completion.h"
+#include "uring_api_cond.h"
 #include "uring_api_core.h"
 #include "uring_api_prepare.h"
 #include "uring_api_send_all.h"
@@ -33,10 +34,10 @@ static int service_publish(UringApiRing *self);
 static int deadline_passed(const struct timespec *deadline);
 static int wait_leave_set(UringApiRing *self);
 
-/* Host condvar and kernel sleeps wake at least this often.
- * pthread_cond_wait does not surface EINTR, so the slice is what
- * lets the host run PyErr_CheckSignals. io_uring_wait_cqe does
- * return EINTR, and every participant checks signals then. */
+/* Host kernel sleeps wake at least this often so PyErr_CheckSignals
+ * runs even when io_uring_wait_cqe does not return EINTR. The condvar
+ * helper slices on its own copy of this interval. A worker's enter
+ * returns EINTR, and every participant checks signals then. */
 #define URING_API_HOST_SIGNAL_SLICE_NS 100000000L
 
 static int break_wait_from_owner_thread(UringApiRing *self) {
@@ -1546,75 +1547,6 @@ static int deadline_passed(const struct timespec *deadline) {
     return !wait_timeout_remaining(&left, deadline);
 }
 
-/* CLOCK_REALTIME abstime for pthread_cond_timedwait. The wait deadline is
- * monotonic; cond_timedwait on the default cond clock is not. */
-static void monotonic_deadline_to_realtime(const struct timespec *deadline, struct timespec *rt) {
-    struct timespec mono_now;
-    struct timespec real_now;
-    time_t sec;
-    long nsec;
-
-    clock_gettime(CLOCK_MONOTONIC, &mono_now);
-    clock_gettime(CLOCK_REALTIME, &real_now);
-    sec = deadline->tv_sec - mono_now.tv_sec;
-    nsec = deadline->tv_nsec - mono_now.tv_nsec;
-    if (nsec < 0) {
-        sec--;
-        nsec += 1000000000L;
-    }
-    if (sec < 0) {
-        *rt = real_now;
-        return;
-    }
-    rt->tv_sec = real_now.tv_sec + sec;
-    rt->tv_nsec = real_now.tv_nsec + nsec;
-    if (rt->tv_nsec >= 1000000000L) {
-        rt->tv_sec++;
-        rt->tv_nsec -= 1000000000L;
-    }
-}
-
-/* Absolute CLOCK_REALTIME for one host cond wait: the sooner of
- * now+100ms and deadline. deadline NULL is only the slice.
- * 1 if deadline is already due. */
-static int host_cond_slice(struct timespec *rt, const struct timespec *deadline) {
-    struct timespec mono_now;
-    struct timespec slice;
-
-    clock_gettime(CLOCK_MONOTONIC, &mono_now);
-    if (deadline != NULL && (mono_now.tv_sec > deadline->tv_sec ||
-                             (mono_now.tv_sec == deadline->tv_sec && mono_now.tv_nsec >= deadline->tv_nsec))) {
-        return 1;
-    }
-    slice.tv_sec = mono_now.tv_sec;
-    slice.tv_nsec = mono_now.tv_nsec + URING_API_HOST_SIGNAL_SLICE_NS;
-    if (slice.tv_nsec >= 1000000000L) {
-        slice.tv_sec++;
-        slice.tv_nsec -= 1000000000L;
-    }
-    if (deadline != NULL &&
-        (slice.tv_sec > deadline->tv_sec || (slice.tv_sec == deadline->tv_sec && slice.tv_nsec > deadline->tv_nsec))) {
-        slice = *deadline;
-    }
-    monotonic_deadline_to_realtime(&slice, rt);
-    return 0;
-}
-
-/* Caller holds cqe_mu and not the GIL. Unlocks across the signal check
- * so break_wait can take the GIL and then this mutex. Relocks after.
- * -1 if a handler set an exception. */
-static int host_signals_while_unlocked(UringApiRing *self) {
-    PyGILState_STATE gstate;
-    int sig;
-
-    pthread_mutex_unlock(&self->cqe_mu);
-    gstate = PyGILState_Ensure();
-    sig = PyErr_CheckSignals();
-    PyGILState_Release(gstate);
-    pthread_mutex_lock(&self->cqe_mu);
-    return sig;
-}
-
 static int wait_leave_set(UringApiRing *self) {
     int leave;
 
@@ -1624,15 +1556,31 @@ static int wait_leave_set(UringApiRing *self) {
     return leave;
 }
 
+struct cqe_wait_pred {
+    UringApiRing *self;
+    const struct cqe_claim_view *view;
+};
+
+static int claim_predicate(void *userdata) {
+    struct cqe_wait_pred *pred = userdata;
+
+    return claim_is_ready(pred->self, pred->view);
+}
+
 /* cqe_mu held, GIL not held, both on return including -1.
- * claim_is_ready is the predicate for the host and for a worker.
- * check_signals slices the wait so PyErr_CheckSignals runs between
- * wakes. A worker passes 0: pthread_cond_wait does not return EINTR,
- * and slicing it would publish again each time this thread was the
- * last one awake. Returns the predicate's positive claim code, or -1
- * when a publish or a signal handler has set an exception. A deadline
- * is CQE_CLAIM_LEAVE from the predicate, not a separate timeout code. */
+ * claim_is_ready runs before the count drops, so a condition that is
+ * already true does not publish. The drop then covers the whole
+ * cond_wait_for, including its signal slices. A worker passes
+ * check_signals 0 and blocks in one pthread_cond_wait. The predicate's
+ * claim code is returned as-is. A deadline the predicate did not
+ * report is LEAVE. -1 means a publish or a signal handler set an
+ * exception. */
 static int cqe_cond_wait_for(UringApiRing *self, const struct cqe_claim_view *view, int check_signals) {
+    struct cqe_wait_pred pred;
+    int result;
+
+    pred.self = self;
+    pred.view = view;
     for (;;) {
         int ready = claim_is_ready(self, view);
         int prepared;
@@ -1647,23 +1595,13 @@ static int cqe_cond_wait_for(UringApiRing *self, const struct cqe_claim_view *vi
         if (prepared > 0) {
             continue;
         }
-        if (check_signals) {
-            struct timespec rt;
-
-            /* the count is down. a deadline that is already due restores
-             * it and the next predicate returns LEAVE. */
-            if (host_cond_slice(&rt, view->deadline) > 0) {
-                self->cqe_unblocked++;
-                continue;
-            }
-            pthread_cond_timedwait(&self->cqe_cv, &self->cqe_mu, &rt);
-        } else {
-            pthread_cond_wait(&self->cqe_cv, &self->cqe_mu);
-        }
+        result = uring_api_cond_wait_for(&self->cqe_cv, &self->cqe_mu, claim_predicate, &pred, view->deadline,
+                                         check_signals);
         self->cqe_unblocked++;
-        if (check_signals && host_signals_while_unlocked(self) < 0) {
-            return -1;
+        if (result == 0) {
+            return CQE_CLAIM_LEAVE;
         }
+        return result;
     }
 }
 
@@ -2057,9 +1995,11 @@ static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int ke
 /* Shared reap loop for serve_completions() and for a host that joins it
  * (wait() or wait_idle()). A lone wait() does not enter. as_wait is the
  * host participant. It leaves on its deadline or on the sticky leave flag.
- * Its condvar sleeps are 100ms slices. Its kernel sleeps are too, so a
- * handler runs even when the enter does not return EINTR. A worker blocks
- * in io_uring_wait_cqe; that call returns EINTR, and the same signal
+ * Its condvar wait is one sleep. Signal checks slice that sleep to
+ * 100ms and the awake count stays down across the slices. Its kernel
+ * sleeps are 100ms too, so a handler runs even when the enter does not
+ * return EINTR. A worker blocks in io_uring_wait_cqe; that call
+ * returns EINTR, and the same signal
  * check runs for both. With no other participant the claim always takes
  * the reaper and completions run inline. With more than one, the unique
  * reaper pushes a copy. A thread publishes when its cond_wait or its
