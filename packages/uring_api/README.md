@@ -846,12 +846,14 @@ object adds native locking around the parts that matter for normal use.
 The intended baseline is simple:
 
 - one thread may reap completions with `wait()`;
-- `poll()` is the same park as `wait()` without harvesting and without
-    submitting: same unique-waiter slot, but prepared SQEs
-    stay queued until `submit()` or `wait()`, and it leaves the CQE for a
-    later `wait()`. A peek that does not enter does not fail a setup flag.
-    `break_wait()` unblocks `poll()` the same way it unblocks `wait()` (internal
-    NOP; the following `wait()` may then return empty);
+- a side thread blocks in `poll()` and, once it returns, signals the
+    owning thread. The owning thread's `wait(0)` delivers what `poll()`
+    left in the kernel queue. `poll()` is the same park as `wait()`
+    without harvesting and without submitting: same unique-waiter slot,
+    but prepared SQEs stay queued until `submit()` or `wait()`. A peek
+    that does not enter does not fail a setup flag. `break_wait()`
+    unblocks `poll()` the same way it unblocks `wait()` (internal NOP;
+    the following `wait()` may then return empty);
 - other threads may call `construct_*` / `prepare_*`, `create_buf_group()`,
     and `break_wait()`. `poll()` follows the same caller-thread rules as `wait()`.
     An enter the kernel rejects is `OSError`;
