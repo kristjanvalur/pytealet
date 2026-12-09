@@ -27,7 +27,8 @@ A blocking `wait()` with no service thread is the only participant, so
 each of its sleeps publishes. That includes the sleep before the first
 reap when the completion queue is empty. A burst that delivered nothing
 user-visible, and was not a `break_wait`, parks again. A timed wait
-keeps its original deadline. `wait(0)` returns after one peek.
+keeps its original deadline. `wait(0)` peeks while the completion queue
+still has entries and returns when a peek finds none.
 
 While workers are running, a blocking `wait()` joins that loop. After
 the floor has dropped to 0, a worker leaves the tail queued while this

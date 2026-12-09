@@ -1697,9 +1697,6 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
         if (failed || leave_reaper) {
             break;
         }
-        if (as_wait && peek) {
-            break;
-        }
     }
 
     Py_BEGIN_ALLOW_THREADS;
@@ -1727,7 +1724,9 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
  * added again. A blocking call drops min_sleeping to 0 before the
  * first sleep. A zero timeout does not. Sleeps inside the loop
  * publish when they land on that floor. A positive timeout is the
- * longest the call may block. It may return sooner. Returns 0, or -1
+ * longest the call may block waiting. Callback delivery is outside
+ * that bound. A zero timeout does not block: it peeks while the CQ
+ * has entries and returns when a peek finds none. Returns 0, or -1
  * with an exception. break_wait and the timeout are the same return. */
 int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     UringApiCompletionCallback c_callback = NULL;

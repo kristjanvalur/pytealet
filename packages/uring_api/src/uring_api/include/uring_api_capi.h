@@ -203,11 +203,14 @@ typedef struct UringApi_CAPI {
     /*
      * Host wait. Requires a Python or C delivery callback and returns
      * None. Invokes that callback for each user-visible CQE. With no
-     * callback this raises RuntimeError. timeout < 0 has no deadline,
-     * timeout == 0 peeks, and timeout > 0 is the longest the call may
-     * block, in seconds. The call may return sooner. A blocking call
-     * publishes when its sleep lands on the publish floor.
-     * A peek does not submit. break_wait and the timeout both return
+     * callback this raises RuntimeError. timeout < 0 has no deadline.
+     * timeout > 0 is the longest the call may block waiting, in seconds.
+     * Callback delivery is outside that bound, so the call can run
+     * longer. It may also return sooner. timeout == 0 does not block:
+     * it peeks while the CQ has entries and returns when a peek finds
+     * none. A blocking call publishes when its sleep lands on the
+     * publish floor. A peek does not submit. break_wait and the timeout
+     * both return
      * None. Returns NULL with an exception set on error.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);

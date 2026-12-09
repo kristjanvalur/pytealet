@@ -494,8 +494,12 @@ get_sqe_try/re-validate protocol across prepare).
   enter the loop. While workers are running, `wait()` joins as another
   participant (a deadline and a leave flag, not a service worker). It
   competes for the harvest and runs callbacks. A positive timeout on
-  `wait()` or `poll()` is the longest that call may block. Either may
-  return sooner. `wait()` returns `None` either way. Its condvar and
+  `wait()` or `poll()` is the longest that call may block waiting.
+  Callback delivery sits outside that bound, so `wait()` can run longer
+  than the timeout. Either call may return sooner. `wait(0)` does not
+  block: it peeks while the completion queue has entries, runs those
+  callbacks, and returns when a peek finds none. `wait()` returns
+  `None` either way. Its condvar and
   kernel sleeps are 100ms slices so `SIGINT` can raise between them.
   `pthread_cond_wait` does not
   return `EINTR`; `io_uring_wait_cqe` does, and a service thread checks

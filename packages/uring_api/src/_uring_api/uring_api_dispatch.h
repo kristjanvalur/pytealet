@@ -28,7 +28,9 @@ PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS);
 /* wait() entry. Same reap loop with or without service threads.
  * With none, this thread is the sole reaper. timeout is set only for
  * URING_API_WAIT_TIMEOUT. A positive timeout is the longest the call
- * may block. It may return sooner. Returns 0, or -1 on error.
+ * may block waiting. Callback delivery is outside that bound. A zero
+ * timeout does not block: it peeks while the CQ has entries and returns
+ * when a peek finds none. Returns 0, or -1 on error.
  * break_wait and the timeout both return 0. */
 int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
 PyObject *UringApiRing_note_driver_waiting(UringApiRing *self, PyObject *arg);

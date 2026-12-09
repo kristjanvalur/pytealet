@@ -250,7 +250,9 @@ stays awake.
 A blocking or timed `wait()` that reaped only silent CQEs (nothing
 delivered, and not a `break_wait`) parks again. That next sleep publishes
 when it lands on the floor. A timed wait keeps the original deadline.
-`wait(0)` returns after one peek. `break_wait` still returns: a wake
+`wait(0)` peeks while the completion queue still has entries and returns
+when a peek finds none. It does not sleep, and it does not publish.
+`break_wait` still returns: a wake
 NOP, or a sticky latch taken before the reaper entered the kernel, is
 not retried.
 
@@ -905,8 +907,12 @@ does not.
 for the harvest and runs callbacks. With no service thread it is the
 sole reaper, and the receive slot stays held so a service thread
 cannot start until the call returns. A positive timeout is the longest
-the call may block. It may return sooner, and it returns `None` either
-way. `poll()` uses that same bound. Blocking sleeps are 100ms slices,
+the call may block waiting. Callback delivery sits outside that bound,
+so the call can run longer than the timeout. It may also return sooner.
+`wait(0)` does not block: it peeks while the completion queue has
+entries, runs those callbacks, and returns when a peek finds none.
+`poll()` uses that same bound on its park. `wait()` returns `None`
+either way. Blocking sleeps are 100ms slices,
 so `SIGINT` raises `KeyboardInterrupt` without one long kernel wait,
 including when `timeout` is `None`. A handler that returns does not end the call.
 Many threads may call `break_wait()`, but only one host may be in
