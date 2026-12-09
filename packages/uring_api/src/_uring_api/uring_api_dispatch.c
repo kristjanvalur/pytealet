@@ -21,10 +21,6 @@ static bool delivery_snapshot(UringApiRing *self, UringApiCompletionCallback *c_
                               PyObject **py_callback);
 static void report_nowait_error(UringApiRing *self, int res, unsigned int flags, unsigned int kind, int has_fd, int fd);
 
-static int deliver_staged_one(UringApiRing *self, const UringApiStagedCQE *staged,
-                              UringApiCompletionCallback c_callback, void *c_callback_user_data, PyObject *py_callback);
-static int process_staged_cqe(UringApiRing *self, const UringApiStagedCQE *staged,
-                              UringApiCompletionCallback c_callback, void *c_callback_user_data, PyObject *py_callback);
 static int delivery_invoke_one(UringApiRing *self, PyObject *completion, UringApiCompletionCallback c_callback,
                                void *c_callback_user_data, PyObject *py_callback);
 static int participant_service_loop(UringApiRing *self, int as_wait, int timeout_kind,
@@ -330,9 +326,6 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
         }
     }
 
-    /* host park first: independent of SQ capacity and of the NOP */
-    UringApiIdlePark_signal(&self->idle);
-
     /* stop_serving (force_nop) must kick whoever is blocked in wait_cqe.
      * a normal break_wait NOPs when wait() or poll() is already inside
      * io_uring_enter. a service worker is not. otherwise the leave flag
@@ -434,8 +427,8 @@ PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS) {
     Py_RETURN_NONE;
 }
 
-/* Host spans the submit-then-park in its blocking wait. True increments,
- * False decrements. wait() nests its own count around the acquire. */
+/* Host spans its blocking wait. True increments, False decrements.
+ * wait() nests its own count around the reap loop. */
 PyObject *UringApiRing_note_driver_waiting(UringApiRing *self, PyObject *arg) {
     int delta;
 
@@ -1165,6 +1158,9 @@ static int claim_prepare_sleep(UringApiRing *self, const struct cqe_claim_view *
     return 0;
 }
 
+/* One staged CQE: package, then the callback. The send_all completion
+ * copies its FIFO inside package. Publishing waits until a later sleep
+ * lands on min_sleeping. */
 static int deliver_staged_one(UringApiRing *self, const UringApiStagedCQE *staged,
                               UringApiCompletionCallback c_callback, void *c_callback_user_data,
                               PyObject *py_callback) {
@@ -1183,15 +1179,6 @@ static int deliver_staged_one(UringApiRing *self, const UringApiStagedCQE *stage
     }
     Py_DECREF(result);
     return 0;
-}
-
-/* One copied CQE: package, then the callback. The send_all completion
- * copies its FIFO inside package. Publishing waits until a later sleep
- * lands on min_sleeping. */
-static int process_staged_cqe(UringApiRing *self, const UringApiStagedCQE *staged,
-                              UringApiCompletionCallback c_callback, void *c_callback_user_data,
-                              PyObject *py_callback) {
-    return deliver_staged_one(self, staged, c_callback, c_callback_user_data, py_callback);
 }
 
 static int deadline_passed(const struct timespec *deadline) {
@@ -1362,7 +1349,7 @@ static int finish_leftover_cqes(UringApiRing *self, UringApiCqeFifo *fifo, Uring
         PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
     }
     while (cqe_fifo_pop(fifo, &item)) {
-        if (process_staged_cqe(self, &item, c_callback, c_callback_user_data, py_callback) < 0) {
+        if (deliver_staged_one(self, &item, c_callback, c_callback_user_data, py_callback) < 0) {
             if (already_failed || first_fail) {
                 PyErr_WriteUnraisable(py_callback != NULL ? py_callback : (PyObject *)self);
             } else {
@@ -1518,10 +1505,9 @@ static void end_service_sleep(UringApiRing *self) {
 }
 
 /* Publish, keeping an exception that is already set. A flush error beside
- * that exception is unraisable. *publish_failed is set when the flush
- * itself failed, so the caller does not enter again on the way out.
- * Returns -1 when an exception is set on return. */
-static int service_publish_keeping_error(UringApiRing *self, int *publish_failed) {
+ * that exception is unraisable. Returns -1 when an exception is set on
+ * return. */
+static int service_publish_keeping_error(UringApiRing *self) {
     PyObject *exc_type = NULL;
     PyObject *exc_value = NULL;
     PyObject *exc_tb = NULL;
@@ -1533,12 +1519,9 @@ static int service_publish_keeping_error(UringApiRing *self, int *publish_failed
         PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
     }
     ret = service_publish(self);
-    if (ret < 0) {
-        *publish_failed = 1;
-    }
     if (had) {
         if (ret < 0) {
-            /* the same enter failure twice is the error already stored.
+            /* a flush error of the type already stored is that error.
              * a different failure beside it is unraisable. */
             if (PyErr_ExceptionMatches(exc_type)) {
                 PyErr_Clear();
@@ -1557,7 +1540,6 @@ static int service_publish_keeping_error(UringApiRing *self, int *publish_failed
  * not call this. */
 static int service_depart(UringApiRing *self) {
     int publish;
-    int publish_failed = 0;
 
     pthread_mutex_lock(&self->cqe_mu);
     assert(self->cqe_unblocked > self->min_sleeping);
@@ -1567,7 +1549,7 @@ static int service_depart(UringApiRing *self) {
     if (!publish) {
         return 0;
     }
-    return service_publish_keeping_error(self, &publish_failed);
+    return service_publish_keeping_error(self);
 }
 
 /* 1 and *slice is at most 100ms, shorter when the caller deadline is.
@@ -1699,7 +1681,7 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
             break;
         }
         if (claim == CQE_CLAIM_TAKE) {
-            if (process_staged_cqe(self, &item, c_callback, c_callback_user_data, py_callback) < 0) {
+            if (deliver_staged_one(self, &item, c_callback, c_callback_user_data, py_callback) < 0) {
                 failed = 1;
                 break;
             }

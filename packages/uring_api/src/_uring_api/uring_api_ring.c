@@ -86,20 +86,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         return NULL;
     }
 #endif
-    if (UringApiIdlePark_init(&self->idle) < 0) {
-#ifdef URING_API_USE_PYTHREAD_MUTEX
-        PyThread_free_lock(self->refcount_mutex);
-        self->refcount_mutex = NULL;
-#endif
-        pthread_cond_destroy(&self->cqe_cv);
-        pthread_mutex_destroy(&self->cqe_mu);
-#ifdef URING_API_USE_PYTHREAD_RING_LOCK
-        PyThread_free_lock(self->ring_lock);
-        self->ring_lock = NULL;
-#endif
-        PyObject_GC_Del(self);
-        return NULL;
-    }
+    UringApiIdlePark_init(&self->idle);
     self->setup_flags = 0;
     self->skip_owner_break_wait = true;
     return (PyObject *)self;
@@ -258,7 +245,6 @@ void UringApiRing_dealloc(UringApiRing *self) {
         self->refcount_mutex = NULL;
     }
 #endif
-    UringApiIdlePark_fini(&self->idle);
 #ifdef URING_API_USE_PYTHREAD_RING_LOCK
     if (self->ring_lock) {
         PyThread_free_lock(self->ring_lock);
@@ -323,8 +309,6 @@ PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     if (failed) {
         return NULL;
     }
-    /* wake any host-side idle park after the ring is no longer open. */
-    UringApiIdlePark_signal(&self->idle);
     Py_RETURN_NONE;
 }
 

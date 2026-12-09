@@ -12,10 +12,9 @@ enum {
 };
 
 /*
- * Opens the wait() park immediately. Sets the leave flag and broadcasts.
- * Submits a wake NOP when force_nop is set, or when wait() or poll() is
- * inside io_uring_enter. A service worker is not NOP'd. The owner skip
- * returns before the park.
+ * Sets the leave flag and broadcasts. Submits a wake NOP when force_nop
+ * is set, or when wait() or poll() is inside io_uring_enter. A service
+ * worker is not NOP'd. The owner skip returns before the latch.
  * Returns 0 or -1 with exception set.
  */
 int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop);
