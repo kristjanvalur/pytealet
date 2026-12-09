@@ -184,7 +184,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->cqe_wake_sticky = 0;
         self->cqe_waiter_in_enter = 0;
         self->wait_in_loop = 0;
-        self->owner_in_wait_idle = 0;
+        self->owner_in_wait = 0;
         self->wait_leave = 0;
         self->wait_in_enter = 0;
 
@@ -961,7 +961,7 @@ static PyMethodDef UringApiRing_methods[] = {
      "timeout None blocks, 0 peeks, >0 is seconds. Uses the same receive slot "
      "as a sole wait(), so the two cannot run together. A peek that does not "
      "enter does not fail a setup flag. An enter the kernel rejects is OSError."},
-    {"wait", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS,
+    {"wait", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,
      "Host entry into the same reap loop as serve_completions(). The kernel "
      "waiter copies every ready completion, then every participant pulls "
      "one copy and runs the callback. With no service thread this call is "

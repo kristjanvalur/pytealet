@@ -305,17 +305,17 @@ struct UringApiRing {
     int cqe_waiter_in_enter;
     /* wait() in the shared reap loop. Not a service
      * worker. With no other participant this thread is the reaper.
-     * The unique reaper adds it to the participant count and pushes a
-     * CQE copy when that count is more than one. wait_leave is sticky
-     * until that call returns. wait_in_enter is 1 only while that
-     * thread is inside io_uring_enter. break_wait also NOPs poll()
+     * The unique reaper peeks the ready CQ and pushes a copy of each
+     * completion. wait_leave is sticky until that call returns.
+     * wait_in_enter is 1 only while that thread is inside
+     * io_uring_enter. break_wait also NOPs poll()
      * (cqe_waiter_in_enter). */
     int wait_in_loop;
     /* 1 while the creating thread is inside wait(). break_wait from
      * that thread sets wait_leave even when skip_owner_break_wait is on.
      * a call before the wait, or while another thread is the waiter,
      * still heeds the flag. cleared with wait_in_loop. */
-    int owner_in_wait_idle;
+    int owner_in_wait;
     int wait_leave;
     int wait_in_enter;
     UringApiMutex refcount_mutex;

@@ -202,7 +202,7 @@ PyObject *UringApiCapi_RingWait(PyObject *ring, double timeout) {
     } else {
         timeout_ptr = &timeout;
     }
-    if (UringApiRing_wait_idle_impl(self, timeout_ptr) < 0) {
+    if (UringApiRing_wait_impl(self, timeout_ptr) < 0) {
         return NULL;
     }
     Py_RETURN_NONE;

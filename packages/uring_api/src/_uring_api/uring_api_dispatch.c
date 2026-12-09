@@ -316,12 +316,12 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
      * wait(), the same call sets the leave flag: that thread is
      * the waiter, and the flag is what ends this call. */
     if (!force_nop && skip_owner && break_wait_from_owner_thread(self)) {
-        int inside_idle = 0;
+        int inside_wait = 0;
 
         Py_BEGIN_CRITICAL_SECTION(self);
-        inside_idle = self->owner_in_wait_idle;
+        inside_wait = self->owner_in_wait;
         Py_END_CRITICAL_SECTION();
-        if (!inside_idle) {
+        if (!inside_wait) {
             return 0;
         }
     }
@@ -388,7 +388,7 @@ PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *Py_UNUSED(ignore
  * With none, this thread is the sole reaper until it returns.
  * timeout: None = forever, float/int seconds (0 = poll). Returns None.
  */
-PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS) {
+PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS) {
     static char *keywords[] = {"timeout", NULL};
     PyObject *timeout_obj = Py_None;
     double timeout_sec;
@@ -420,7 +420,7 @@ PyObject *UringApiRing_wait_idle(UringApiRing *self, URING_API_PARSE_ARGS) {
         timeout_ptr = &timeout_sec;
     }
 
-    waited = UringApiRing_wait_idle_impl(self, timeout_ptr);
+    waited = UringApiRing_wait_impl(self, timeout_ptr);
     if (waited < 0) {
         return NULL;
     }
@@ -738,7 +738,7 @@ static int wait_timeout_remaining(struct __kernel_timespec *timeout, const struc
 static void wait_loop_mark(UringApiRing *self) {
     self->wait_in_loop = 1;
     if (break_wait_from_owner_thread(self)) {
-        self->owner_in_wait_idle = 1;
+        self->owner_in_wait = 1;
     }
 }
 
@@ -750,7 +750,7 @@ static void wait_participant_end(UringApiRing *self) {
     pthread_mutex_unlock(&self->cqe_mu);
     Py_BEGIN_CRITICAL_SECTION(self);
     self->wait_in_loop = 0;
-    self->owner_in_wait_idle = 0;
+    self->owner_in_wait = 0;
     if (self->delivery_active_workers == 0) {
         self->receive_state = URING_API_RECEIVE_IDLE;
     }
@@ -1731,7 +1731,7 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
  * first sleep. A zero timeout does not. Sleeps inside the loop
  * publish when they land on that floor. Returns 0, or -1 with an
  * exception. break_wait and the timeout are the same return. */
-static int wait_idle_join(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
+static int wait_join(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     UringApiCompletionCallback c_callback = NULL;
     void *c_callback_user_data = NULL;
     PyObject *py_callback = NULL;
@@ -1790,7 +1790,7 @@ static int wait_idle_join(UringApiRing *self, int timeout_kind, struct __kernel_
     return 0;
 }
 
-int UringApiRing_wait_idle_impl(UringApiRing *self, const double *timeout_ptr) {
+int UringApiRing_wait_impl(UringApiRing *self, const double *timeout_ptr) {
     int timeout_kind;
     struct __kernel_timespec timeout_value;
     struct __kernel_timespec *timeout = NULL;
@@ -1815,7 +1815,7 @@ int UringApiRing_wait_idle_impl(UringApiRing *self, const double *timeout_ptr) {
         }
         timeout = &timeout_value;
     }
-    return wait_idle_join(self, timeout_kind, timeout);
+    return wait_join(self, timeout_kind, timeout);
 }
 
 PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
