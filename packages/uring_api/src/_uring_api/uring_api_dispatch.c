@@ -417,27 +417,27 @@ PyObject *UringApiRing_note_driver_waiting(UringApiRing *self, PyObject *arg) {
         return NULL;
     }
     delta = (arg == Py_True) ? 1 : -1;
-    if (UringApiIdlePark_waiting_add(&self->idle, delta) < 0) {
+    if (UringApiHostWait_waiting_add(&self->host_wait, delta) < 0) {
         PyErr_SetString(PyExc_ValueError, "note_driver_waiting(False) without a matching True");
         return NULL;
     }
     /* depth first, then the sticky bit, so a worker that observes the
      * bit also observes the sleep flag. False does not clear the bit. */
     if (delta > 0) {
-        UringApiIdlePark_latch_blocks(&self->idle);
+        UringApiHostWait_latch_blocks(&self->host_wait);
     }
     Py_RETURN_NONE;
 }
 
 PyObject *UringApiRing_get_driver_waiting(UringApiRing *self, void *Py_UNUSED(closure)) {
-    if (UringApiIdlePark_is_waiting(&self->idle)) {
+    if (UringApiHostWait_is_waiting(&self->host_wait)) {
         Py_RETURN_TRUE;
     }
     Py_RETURN_FALSE;
 }
 
 PyObject *UringApiRing_get_driver_blocks(UringApiRing *self, void *Py_UNUSED(closure)) {
-    if (UringApiIdlePark_has_blocked(&self->idle)) {
+    if (UringApiHostWait_has_blocked(&self->host_wait)) {
         Py_RETURN_TRUE;
     }
     Py_RETURN_FALSE;
@@ -1728,7 +1728,7 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
  * first sleep. A zero timeout does not. Sleeps inside the loop
  * publish when they land on that floor. Returns 0, or -1 with an
  * exception. break_wait and the timeout are the same return. */
-static int wait_join(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
+int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     UringApiCompletionCallback c_callback = NULL;
     void *c_callback_user_data = NULL;
     PyObject *py_callback = NULL;
@@ -1763,7 +1763,7 @@ static int wait_join(UringApiRing *self, int timeout_kind, struct __kernel_times
     }
 
     (void)delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
-    if (UringApiIdlePark_waiting_add(&self->idle, 1) < 0) {
+    if (UringApiHostWait_waiting_add(&self->host_wait, 1) < 0) {
         assert(0);
     }
     if (blocking) {
@@ -1773,22 +1773,18 @@ static int wait_join(UringApiRing *self, int timeout_kind, struct __kernel_times
         pthread_mutex_lock(&self->cqe_mu);
         self->min_sleeping = 0;
         pthread_mutex_unlock(&self->cqe_mu);
-        UringApiIdlePark_latch_blocks(&self->idle);
+        UringApiHostWait_latch_blocks(&self->host_wait);
     }
     loop_ret = participant_service_loop(self, 1, timeout_kind, timeout, c_callback, c_callback_user_data, py_callback);
     Py_XDECREF(py_callback);
     wait_participant_end(self);
-    if (UringApiIdlePark_waiting_add(&self->idle, -1) < 0) {
+    if (UringApiHostWait_waiting_add(&self->host_wait, -1) < 0) {
         assert(0);
     }
     if (loop_ret < 0) {
         return -1;
     }
     return 0;
-}
-
-int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
-    return wait_join(self, timeout_kind, timeout);
 }
 
 PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {

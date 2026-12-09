@@ -86,7 +86,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         return NULL;
     }
 #endif
-    UringApiIdlePark_init(&self->idle);
+    UringApiHostWait_init(&self->host_wait);
     self->setup_flags = 0;
     self->skip_owner_break_wait = true;
     return (PyObject *)self;

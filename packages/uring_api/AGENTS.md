@@ -599,7 +599,7 @@ Native sources live under `src/_uring_api/` (mirroring core `tealet`'s
 | Condvar wait | `uring_api_cond.c`, `uring_api_cond.h` |
 | Provided buffers | `uring_api_bufgroup.c`, `uring_api_bufview.c` |
 | statx buffer helper | `uring_api_statx.c` |
-| host wait counters | `uring_api_idle.c` |
+| host wait counters | `uring_api_host_wait.c` |
 | Kernel version gates | `uring_api_kernel_version.c` |
 | Probing | `uring_api_probe.c` |
 | Wait, consume, callbacks | `uring_api_dispatch.c` (`skip_success_omit_delivery` lives with consume) |

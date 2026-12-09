@@ -102,7 +102,7 @@ static inline PyObject *uring_api_xnewref_locked(UringApiMutex *mutex, PyObject 
     return value;
 }
 
-#include "uring_api_idle.h"
+#include "uring_api_host_wait.h"
 
 #ifndef _PyCFunction_CAST
 #define _PyCFunction_CAST(func) ((PyCFunction)(void (*)(void))(func))
@@ -278,7 +278,7 @@ struct UringApiRing {
 #ifdef URING_API_USE_PYTHREAD_RING_LOCK
     PyThread_type_lock ring_lock;
 #endif
-    /* completion workers: one kernel waiter dumps CQEs; the rest pack one each.
+    /* cqe_mu and cqe_cv guard the copy queue and the unique waiter.
      * cqe_cv is CLOCK_MONOTONIC, the same clock as the wait deadlines. */
     pthread_mutex_t cqe_mu;
     pthread_cond_t cqe_cv;
@@ -316,7 +316,7 @@ struct UringApiRing {
     int wait_leave;
     int wait_in_enter;
     UringApiMutex refcount_mutex;
-    UringApiIdlePark idle;
+    UringApiHostWait host_wait;
     unsigned int delivery_active_workers;
     unsigned int receive_state;
     unsigned short next_buf_group;
