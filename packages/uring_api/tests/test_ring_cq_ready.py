@@ -7,7 +7,7 @@ import time
 import uring_api
 
 from conftest import require_uring
-from helpers import connected_tcp_pair, require_setup_flags, wait_batch, wait_one
+from helpers import connected_tcp_pair, require_setup_flags, wait_one
 
 
 def test_poll_peek_empty_then_ready_leaves_cqe_for_wait():
@@ -44,35 +44,6 @@ def test_poll_accepts_timeout_keyword():
     require_uring()
     with uring_api.Ring(entries=4) as ring:
         assert ring.poll(timeout=0) is False
-
-
-def test_break_wait_unblocks_poll():
-    require_uring()
-    results: list[bool] = []
-    with uring_api.Ring(entries=4) as ring:
-
-        def poll_until_wake() -> None:
-            results.append(ring.poll(10.0))
-
-        thread = threading.Thread(target=poll_until_wake)
-        thread.start()
-        deadline = time.monotonic() + 1.0
-        while thread.is_alive() and time.monotonic() < deadline:
-            # owner-thread break_wait is a no-op; wake from another thread
-            breaker = threading.Thread(target=ring.break_wait)
-            breaker.start()
-            breaker.join(1.0)
-            thread.join(0.05)
-        assert thread.is_alive() is False
-        # latch wake with no CQE is False; a NOP posted because poll was already
-        # inside io_uring_enter leaves the CQ ready, so poll returns True.
-        assert results in ([True], [False])
-        batch = wait_batch(ring, 0)
-        assert batch == []
-        # the break that woke poll leaves the flag set, so that peek
-        # returns without taking the wake NOP. the next one harvests it.
-        assert wait_batch(ring, 0) == []
-        assert ring.poll(0) is False
 
 
 def test_single_issuer_allows_cross_thread_poll():

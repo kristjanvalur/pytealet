@@ -181,8 +181,6 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->cqe_waiting = 0;
         self->cqe_unblocked = 1;
         self->min_sleeping = 1;
-        self->cqe_wake_sticky = 0;
-        self->cqe_waiter_in_enter = 0;
         self->wait_in_loop = 0;
         self->owner_in_wait = 0;
         self->wait_leave = 0;
@@ -936,8 +934,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "Construct and prepare a socket creation (convenience for construct_socket + prepare)."},
     {"break_wait", (PyCFunction)UringApiRing_break_wait, METH_NOARGS,
      "Latch the leave flag for a wait() in the reap loop, including a sole "
-     "wait(). Broadcast, and post a NOP if that thread or poll() is already "
-     "inside io_uring_enter (no Completion object; tagged wake user_data). "
+     "wait(). Broadcast, and post a NOP if that wait() is already inside "
+     "io_uring_enter (no Completion object; tagged wake user_data). "
      "A service worker is not NOP'd. With skip_owner_break_wait (default, "
      "fixed at construction), a call from the thread that created the ring "
      "does nothing unless that thread is already inside wait(). It looks at "

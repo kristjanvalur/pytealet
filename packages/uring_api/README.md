@@ -851,9 +851,7 @@ The intended baseline is simple:
     left in the kernel queue. `poll()` is the same park as `wait()`
     without harvesting and without submitting: same unique-waiter slot,
     but prepared SQEs stay queued until `submit()` or `wait()`. A peek
-    that does not enter does not fail a setup flag. `break_wait()`
-    unblocks `poll()` the same way it unblocks `wait()` (internal NOP;
-    the following `wait()` may then return empty);
+    that does not enter does not fail a setup flag;
 - other threads may call `construct_*` / `prepare_*`, `create_buf_group()`,
     and `break_wait()`. `poll()` follows the same caller-thread rules as `wait()`.
     An enter the kernel rejects is `OSError`;
@@ -870,13 +868,15 @@ creating thread. `wait()`, `poll()`, and `serve_completions()` raise
 `OSError` when they enter from another thread. A peek that does not enter
 does not. `break_wait()` does not raise.
 
-`break_wait()` is the single ring wakeup entry point. It latches a
-leave flag for a `wait()` in the reap loop, including a sole `wait()`,
-and that flag sticks if the waiter has not
-entered yet. It broadcasts so a participant blocked on a copied CQE
-can return. A best-effort internal NOP (not a user completion) is
-posted when that thread or `poll()` is already inside
+`break_wait()` ends a `wait()`. It latches one leave flag for a
+`wait()` in the reap loop, including a sole `wait()`, and that flag
+sticks if the waiter has not entered yet. The broadcast wakes a
+participant blocked on a copied CQE. A best-effort internal NOP (not a
+user completion) is posted when that `wait()` is already inside
 `io_uring_enter`, which is what lets the reaper return on an empty CQ.
+`poll()` shares the flag and the enter mark so the two parks have one
+control path. A blocking `poll()` clears the flag on the way out. A
+peek does not.
 A `serve_completions()` worker blocked in the kernel is not NOP'd: the
 leave flag is enough for `wait()`, and the workers keep reaping.
 `stop_serving()` still forces a NOP so a worker blocked in the kernel

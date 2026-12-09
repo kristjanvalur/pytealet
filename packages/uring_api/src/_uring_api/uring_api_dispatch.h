@@ -16,8 +16,10 @@ int uring_api_timeout_kind_from_seconds(double seconds, struct __kernel_timespec
 
 /*
  * Sets the leave flag and broadcasts. Submits a wake NOP when force_nop
- * is set, or when wait() or poll() is inside io_uring_enter. A service
- * worker is not NOP'd. The owner skip returns before the latch.
+ * is set, or when wait_in_enter is set. wait() and poll() share that
+ * mark. A service worker is not NOP'd. A blocking poll() clears the
+ * flag on return so it does not stick for a later wait(). The owner
+ * skip returns before the latch.
  * Returns 0 or -1 with exception set.
  */
 int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop);

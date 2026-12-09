@@ -59,10 +59,12 @@ static int reap_one_cqe(UringApiRing *self, int timeout_kind, struct __kernel_ti
 }
 
 /* poll() only. Does not join the reap loop and does not harvest.
- * A sticky break_wait is consumed here and returns -EAGAIN when the
- * CQ is empty. The enter flag is cqe_waiter_in_enter, so break_wait
- * can NOP a poll that is inside io_uring_enter. serve_completions must
- * not call this: its waiter is woken by the copy queue. */
+ * Shares wait_leave and wait_in_enter with wait(). A leave flag
+ * already set is consumed here: peek, and return -EAGAIN when the
+ * CQ is empty. Otherwise wait_in_enter covers the enter, so
+ * break_wait can NOP it, and the flag is cleared on the way out.
+ * A peek does not touch the flag. serve_completions must not call
+ * this: its waiter is woken by the copy queue. */
 static int reap_host_cqe(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout,
                          struct io_uring_cqe **cqe_out) {
     int skip;
@@ -73,11 +75,11 @@ static int reap_host_cqe(UringApiRing *self, int timeout_kind, struct __kernel_t
     }
 
     pthread_mutex_lock(&self->cqe_mu);
-    if (self->cqe_wake_sticky) {
-        self->cqe_wake_sticky = 0;
+    if (self->wait_leave) {
+        self->wait_leave = 0;
         skip = 1;
     } else {
-        self->cqe_waiter_in_enter = 1;
+        self->wait_in_enter = 1;
         skip = 0;
     }
     pthread_mutex_unlock(&self->cqe_mu);
@@ -96,7 +98,8 @@ static int reap_host_cqe(UringApiRing *self, int timeout_kind, struct __kernel_t
     ret = reap_one_cqe(self, timeout_kind, timeout, cqe_out);
 
     pthread_mutex_lock(&self->cqe_mu);
-    self->cqe_waiter_in_enter = 0;
+    self->wait_in_enter = 0;
+    self->wait_leave = 0;
     pthread_mutex_unlock(&self->cqe_mu);
     return ret;
 }
@@ -285,10 +288,12 @@ static int consume_cqe(UringApiRing *self, struct io_uring_cqe *cqe, UringApiSta
  *   io_uring_enter (or force_nop, for stop_serving)
  *
  * A service worker blocked in the kernel is not NOP'd: the wait() thread
- * leaves via the flag and the broadcast. poll() is not in that loop, so
- * its enter still needs the NOP. When the SQ is full, NOP failure is
- * ignored: a real CQE will arrive soon enough. The owner skip returns
- * before the latch, unless that thread is already inside wait().
+ * leaves via the flag and the broadcast. poll() shares the enter mark
+ * so both parks have one control path. A blocking poll() clears the
+ * leave flag when it returns, so it does not stick for a later wait().
+ * When the SQ is full, NOP failure is ignored: a real CQE will arrive
+ * soon enough. The owner skip returns before the latch, unless that
+ * thread is already inside wait().
  */
 int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
     struct io_uring_sqe *sqe;
@@ -328,14 +333,13 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
     }
 
     /* stop_serving (force_nop) must kick whoever is blocked in wait_cqe.
-     * a normal break_wait NOPs when wait() or poll() is already inside
-     * io_uring_enter. a service worker is not. otherwise the leave flag
-     * and the poll latch make the next park return, and the broadcast
-     * wakes a participant waiting on a copy. */
+     * a normal break_wait NOPs when wait_in_enter is set. wait() and
+     * poll() share that mark. a service worker is not. the leave flag
+     * makes the next wait() return, and the broadcast wakes a
+     * participant waiting on a copy. */
     pthread_mutex_lock(&self->cqe_mu);
-    self->cqe_wake_sticky = 1;
     self->wait_leave = 1;
-    need_nop = force_nop || self->wait_in_enter || self->cqe_waiter_in_enter;
+    need_nop = force_nop || self->wait_in_enter;
     pthread_cond_broadcast(&self->cqe_cv);
     pthread_mutex_unlock(&self->cqe_mu);
     if (!need_nop) {
