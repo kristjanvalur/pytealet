@@ -11,6 +11,9 @@ enum {
     URING_API_WAIT_PEEK = 2,
 };
 
+/* negative seconds block. 0 peeks. a positive value fills *timeout. */
+int uring_api_timeout_kind_from_seconds(double seconds, struct __kernel_timespec *timeout);
+
 /*
  * Sets the leave flag and broadcasts. Submits a wake NOP when force_nop
  * is set, or when wait() or poll() is inside io_uring_enter. A service
@@ -21,9 +24,10 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop);
 PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS);
 /* wait() entry. Same reap loop with or without service threads.
- * With none, this thread is the sole reaper. Returns 0, or -1 on error.
+ * With none, this thread is the sole reaper. timeout is set only for
+ * URING_API_WAIT_TIMEOUT. Returns 0, or -1 on error.
  * break_wait and the timeout both return 0. */
-int UringApiRing_wait_impl(UringApiRing *self, const double *timeout_ptr);
+int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
 PyObject *UringApiRing_note_driver_waiting(UringApiRing *self, PyObject *arg);
 PyObject *UringApiRing_get_driver_waiting(UringApiRing *self, void *closure);
 PyObject *UringApiRing_get_driver_blocks(UringApiRing *self, void *closure);

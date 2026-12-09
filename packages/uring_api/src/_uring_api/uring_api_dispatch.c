@@ -29,6 +29,7 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
 static int service_publish(UringApiRing *self);
 static int deadline_passed(const struct timespec *deadline);
 static int wait_leave_set(UringApiRing *self);
+static int parse_py_timeout(URING_API_PARSE_ARGS, struct __kernel_timespec *timeout);
 
 /* Host kernel sleeps wake at least this often so PyErr_CheckSignals
  * runs even when io_uring_wait_cqe does not return EINTR. The condvar
@@ -389,39 +390,14 @@ PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *Py_UNUSED(ignore
  * timeout: None = forever, float/int seconds (0 = poll). Returns None.
  */
 PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"timeout", NULL};
-    PyObject *timeout_obj = Py_None;
-    double timeout_sec;
-    const double *timeout_ptr;
-    int waited;
+    struct __kernel_timespec timeout;
+    int timeout_kind;
 
-    if (!URING_API_PARSE_KEYWORDS("|O", keywords, &timeout_obj)) {
+    timeout_kind = parse_py_timeout(URING_API_PARSE_PASS, &timeout);
+    if (timeout_kind < 0) {
         return NULL;
     }
-    if (timeout_obj == Py_None) {
-        timeout_ptr = NULL;
-    } else {
-        if (PyLong_Check(timeout_obj)) {
-            long value = PyLong_AsLong(timeout_obj);
-            if (value == -1 && PyErr_Occurred()) {
-                return NULL;
-            }
-            timeout_sec = (double)value;
-        } else {
-            timeout_sec = PyFloat_AsDouble(timeout_obj);
-            if (PyErr_Occurred()) {
-                return NULL;
-            }
-        }
-        if (timeout_sec < 0.0) {
-            PyErr_SetString(PyExc_ValueError, "timeout must be non-negative or None");
-            return NULL;
-        }
-        timeout_ptr = &timeout_sec;
-    }
-
-    waited = UringApiRing_wait_impl(self, timeout_ptr);
-    if (waited < 0) {
+    if (UringApiRing_wait_impl(self, timeout_kind, timeout_kind == URING_API_WAIT_TIMEOUT ? &timeout : NULL) < 0) {
         return NULL;
     }
     Py_RETURN_NONE;
@@ -515,8 +491,36 @@ PyObject *UringApiRing_reset_serving(UringApiRing *self, PyObject *Py_UNUSED(ign
     Py_RETURN_NONE;
 }
 
-static int parse_timeout(PyObject *timeout_obj, struct __kernel_timespec *timeout) {
+/* negative seconds block. 0 peeks. a positive value fills *timeout. */
+int uring_api_timeout_kind_from_seconds(double seconds, struct __kernel_timespec *timeout) {
+    if (seconds < 0.0) {
+        return URING_API_WAIT_BLOCKING;
+    }
+    if (seconds == 0.0) {
+        return URING_API_WAIT_PEEK;
+    }
+    timeout->tv_sec = (long long)seconds;
+    timeout->tv_nsec = (long long)((seconds - (double)timeout->tv_sec) * 1000000000.0);
+    if (timeout->tv_nsec < 0) {
+        timeout->tv_nsec = 0;
+    }
+    if (timeout->tv_nsec > 999999999) {
+        timeout->tv_nsec = 999999999;
+    }
+    return URING_API_WAIT_TIMEOUT;
+}
+
+/* Python timeout for wait() and poll(). None blocks, 0 peeks, a positive
+ * int or float is seconds. A negative value is ValueError. Returns the
+ * wait kind, or -1. */
+static int parse_py_timeout(URING_API_PARSE_ARGS, struct __kernel_timespec *timeout) {
+    static char *keywords[] = {"timeout", NULL};
+    PyObject *timeout_obj = Py_None;
     double seconds;
+
+    if (!URING_API_PARSE_KEYWORDS("|O", keywords, &timeout_obj)) {
+        return -1;
+    }
     if (timeout_obj == NULL || timeout_obj == Py_None) {
         return URING_API_WAIT_BLOCKING;
     }
@@ -536,18 +540,7 @@ static int parse_timeout(PyObject *timeout_obj, struct __kernel_timespec *timeou
         PyErr_SetString(PyExc_ValueError, "timeout must be non-negative or None");
         return -1;
     }
-    if (seconds == 0.0) {
-        return URING_API_WAIT_PEEK;
-    }
-    timeout->tv_sec = (long long)seconds;
-    timeout->tv_nsec = (long long)((seconds - (double)timeout->tv_sec) * 1000000000.0);
-    if (timeout->tv_nsec < 0) {
-        timeout->tv_nsec = 0;
-    }
-    if (timeout->tv_nsec > 999999999) {
-        timeout->tv_nsec = 999999999;
-    }
-    return URING_API_WAIT_TIMEOUT;
+    return uring_api_timeout_kind_from_seconds(seconds, timeout);
 }
 
 /* recv_multishot only. MORE shells do not copy this bit; the MORE path
@@ -1790,31 +1783,7 @@ static int wait_join(UringApiRing *self, int timeout_kind, struct __kernel_times
     return 0;
 }
 
-int UringApiRing_wait_impl(UringApiRing *self, const double *timeout_ptr) {
-    int timeout_kind;
-    struct __kernel_timespec timeout_value;
-    struct __kernel_timespec *timeout = NULL;
-
-    /* NULL is forever. A negative C-API timeout is forever too.
-     * Python rejects a negative before it calls this. */
-    if (timeout_ptr == NULL || *timeout_ptr < 0.0) {
-        timeout_kind = URING_API_WAIT_BLOCKING;
-    } else if (*timeout_ptr == 0.0) {
-        timeout_kind = URING_API_WAIT_PEEK;
-    } else {
-        double seconds = *timeout_ptr;
-
-        timeout_kind = URING_API_WAIT_TIMEOUT;
-        timeout_value.tv_sec = (long long)seconds;
-        timeout_value.tv_nsec = (long long)((seconds - (double)timeout_value.tv_sec) * 1000000000.0);
-        if (timeout_value.tv_nsec < 0) {
-            timeout_value.tv_nsec = 0;
-        }
-        if (timeout_value.tv_nsec > 999999999) {
-            timeout_value.tv_nsec = 999999999;
-        }
-        timeout = &timeout_value;
-    }
+int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     return wait_join(self, timeout_kind, timeout);
 }
 
@@ -1933,16 +1902,11 @@ int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel
 }
 
 PyObject *UringApiRing_poll(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"timeout", NULL};
     struct __kernel_timespec timeout;
-    PyObject *timeout_obj = Py_None;
     int timeout_kind;
     int ready = 0;
 
-    if (!URING_API_PARSE_KEYWORDS("|O", keywords, &timeout_obj)) {
-        return NULL;
-    }
-    timeout_kind = parse_timeout(timeout_obj, &timeout);
+    timeout_kind = parse_py_timeout(URING_API_PARSE_PASS, &timeout);
     if (timeout_kind < 0) {
         return NULL;
     }
