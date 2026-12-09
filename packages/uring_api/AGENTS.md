@@ -233,7 +233,7 @@ pointer), not a second stored `user_data`.
   it is not a measurement. `sqe` / `sq_full`
   / `next_leg` / `submit_{main,worker,sq_full}_{events,sqes}`
   increment under the ring critical section. `cqe` and
-  `wait_{front,back}_{events,cqes}` are relaxed atomics written only by the
+  `reap_{events,cqes}` are relaxed atomics written only by the
   unique waiter. `sq_full` is the first peek of a fill attempt, not the
   post-flush retry or an `SQPOLL` spin. A continuation that cannot be
   submitted fails that send-all. It is not a counter.
@@ -259,13 +259,11 @@ pointer), not a second stored `user_data`.
   a slot stays occupied until the poller consumes it.
   `wait_calls` increments at the start of every `wait()`
   that reached a reap, so every such call counts, empty or not. `poll()` and
-  `serve_completions` do not. `wait_front` is a `wait()` that was itself
-  the reaper. `wait_back` is `waiter_consume_burst` on a service
-  reaper. An event is one reap that
-  returned a CQE; peeks in that reap are not extra events; an empty reap is
-  not an event. `cqe` should match `wait_front_cqes + wait_back_cqes`.
-  A `wait()` notes one event per non-empty reap, so `wait_front_events`
-  can pass `wait_calls`.
+  `serve_completions` do not. `reap_events` is one reap that returned a
+  CQE, whoever held the kernel waiter. Peeks in that reap are not extra
+  events. An empty reap is not an event. `cqe` should match `reap_cqes`.
+  A worker can reap with no `wait()` in the loop, so `reap_events` can
+  pass `wait_calls`.
   `cq_overflow` copies kernel `cq.koverflow` under the ring CS (0 if the
   ring is closed). Mean batch is `*_sqes / *_events` or `*_cqes / *_events`.
 - **Lazy submit:** ordinary `prepare_*` and all nowait helpers only fill SQEs
@@ -487,9 +485,9 @@ get_sqe_try/re-validate protocol across prepare).
   another thread (inline `wait_async`). The latch must stick before that
   thread parks. There is no setter.
 - `wait()` and `serve_completions()` share one reap loop. A lone `wait()`
-  is the only participant:
-  it reaps inline and holds the receive slot (`WAITING`), so
-  `serve_completions()` cannot start until it returns. `poll()` does not
+  is the only participant and holds the receive slot (`WAITING`), so
+  `serve_completions()` cannot start until it returns. The harvest is the
+  same queue either way. `poll()` does not
   enter the loop. While workers are running, `wait()` joins as another
   participant (a deadline and a leave flag, not a service worker). It
   competes for the harvest, runs callbacks, and returns `None` on
@@ -498,8 +496,9 @@ get_sqe_try/re-validate protocol across prepare).
   return `EINTR`; `io_uring_wait_cqe` does, and a service thread checks
   signals on that return. Off the main thread the check does nothing. A
   service thread does not slice: a 100ms return would publish again
-  whenever it was the last thread awake. The unique reaper pushes a CQE
-  copy when more than one participant is in the loop. `break_wait()`
+  whenever it was the last thread awake. The unique reaper peeks the
+  ready CQ and pushes a copy of each completion. Every participant pulls
+  one copy, including a lone reaper. `break_wait()`
   makes that joined call return and leaves the workers running. `wait()`
   always returns `None` and requires a delivery callback, including a
   lone wait. Join worker threads and call `stop_serving()` before
@@ -507,12 +506,11 @@ get_sqe_try/re-validate protocol across prepare).
 - Delivery callback exceptions invoke `exception_handler` when set; handler
   failures (or no handler) propagate from `serve_completions()` and stop only
   that worker.
-- ``wait()`` and ``serve_completions`` consume one kernel CQE at a time
-  (``cqe_seen``, package, next-leg, callback). There is no
-  harvest-then-package staging buffer. Completion workers share a CQE FIFO
-  (mutex + condvar): the unique waiter waits, consumes ready CQEs, and
-  either packs them (one worker) or pushes copies so other threads never
-  enter the CQ. A copied callback publishes the unpublished tail when
+- ``wait()`` and ``serve_completions`` share one harvest. The unique
+  waiter peeks every ready CQE, marks each seen, and pushes a staged
+  copy. Every participant then pulls one copy and runs it (package,
+  callback, next leg). A lone reaper pulls against itself. Other threads
+  never enter the CQ. A callback publishes the unpublished tail when
   its sleep lands on ``min_sleeping``. While workers are running, a blocking
   ``wait()`` uses the loop and drops ``cqe_unblocked`` for each
   sleep, including when it is the sole reaper. Before that first

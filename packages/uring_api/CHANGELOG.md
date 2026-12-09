@@ -40,6 +40,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The kernel waiter peeks every completion already sitting in the
+  completion queue, copies each one, and every participant then pulls
+  a copy and runs the callback. A lone ``wait()`` uses that same queue.
+  ``stop_serving()`` takes effect after the copies from that reap have
+  been delivered, with any number of workers. ``wait_front_*`` and
+  ``wait_back_*`` are gone. ``reap_events`` and ``reap_cqes`` count
+  every harvest that returned a completion, whoever held the kernel
+  waiter. An empty harvest is not an event. A service thread can reap
+  with no ``wait()`` in the loop, so ``reap_events`` can pass
+  ``wait_calls``. ``UringApiRingStats`` drops those four fields and
+  adds the two. The ABI stays 1.
 - ``Ring.wait()`` is the only public wait. ``wait_idle()`` is gone, and
   so is the C slot ``ring_wait_idle``. ``ring_wait`` is that wait and
   still returns ``None``. Removing the slot shifts later capsule

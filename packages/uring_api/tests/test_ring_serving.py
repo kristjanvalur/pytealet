@@ -263,7 +263,7 @@ def test_wait_joins_workers_delivers_and_leaves_on_break_wait():
             assert stats["cqe"] >= 1
             published = stats["submit_main_sqes"] + stats["submit_worker_sqes"] + stats["submit_sq_full_sqes"]
             assert published == stats["sqe"]
-            assert stats["wait_front_cqes"] + stats["wait_back_cqes"] >= 1
+            assert stats["reap_cqes"] >= 1
     finally:
         left.close()
         right.close()
@@ -375,9 +375,8 @@ def test_wait_without_workers_is_the_sole_reaper():
             assert bytes(buf) == b"ping"
             stats = ring.stats()
             assert stats["wait_calls"] == 1
-            assert stats["wait_front_events"] >= 1
-            assert stats["wait_back_events"] == 0
-            assert stats["wait_front_cqes"] >= 1
+            assert stats["reap_events"] >= 1
+            assert stats["reap_cqes"] >= 1
             published = stats["submit_main_sqes"] + stats["submit_worker_sqes"] + stats["submit_sq_full_sqes"]
             assert published == stats["sqe"]
             assert ring.running is False
@@ -755,7 +754,7 @@ def test_ring_serve_completions_invokes_callback_when_available():
 
 
 def test_ring_wait_joins_service_until_break_wait():
-    """One worker plus wait() is two participants, so the reaper pushes copies.
+    """One worker plus wait() share the copy queue.
 
     The first callback blocks. The second still runs and calls break_wait
     from that non-owner thread. wait() returns None. The worker stays up.

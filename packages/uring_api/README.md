@@ -286,8 +286,7 @@ flushes them. The dict is monotonic — subtract two calls; there is no reset.
 | `submit_worker_events` / `submit_worker_sqes` | A non-owner publish when that sleep lands on the publish floor, including a non-owner `wait()` and a non-owner `break_wait` NOP. The floor starts at 1 and drops to 0 on the first blocking `wait()`. The whole tail is one enter, including a send-all continuation filled while handling the completion |
 | `submit_sq_full_events` / `submit_sq_full_sqes` | A make-room flush because the submission queue had no free slot |
 | `wait_calls` | Every `wait()` that reached the reap, including an empty return |
-| `wait_front_events` / `wait_front_cqes` | Harvests by that `wait()` when it was the reaper and got a completion |
-| `wait_back_events` / `wait_back_cqes` | `serve_completions()` reaper harvests |
+| `reap_events` / `reap_cqes` | One harvest that returned a completion, and how many CQEs that drain consumed. The waiter is `wait()` or `serve_completions()` |
 | `cq_overflow` | Kernel overflow count at this call; `0` after `close()` |
 
 `submit_*_sqes / submit_*_events` is the average batch per publish. On a
@@ -298,13 +297,13 @@ many SQEs liburing had not yet copied, its userspace head against
 not track how many SQEs the kernel thread has still not issued. `sqe`
 minus that sum is SQEs not yet published.
 
-A wait event is one reap that returned a completion; `*_cqes` is how
-many that drain took, so `cqes / events` is how many were gathered at a time.
-An empty reap is not an event. `wait()` notes one event per non-empty
-reap, so that count can pass `wait_calls`. `poll()`
-and `serve_completions()` are not `wait_calls`. `cqe` is
-`wait_front_cqes + wait_back_cqes` (one completion of sampling skew aside).
-`cqe` can still run ahead of the submission-side fields.
+A reap event is one harvest that returned a completion. `reap_cqes` is how
+many that drain took, so `reap_cqes / reap_events` is how many were gathered
+at a time. An empty reap is not an event. One `wait()` can harvest more
+than once, and a service thread can harvest with no `wait()` in the loop,
+so `reap_events` can pass `wait_calls`. `poll()` and `serve_completions()`
+are not `wait_calls`. `cqe` matches `reap_cqes` (one completion of sampling
+skew aside). `cqe` can still run ahead of the submission-side fields.
 
 **Construct then prepare:** every waitable op has `construct_*` (bind cargo,
 no SQE) and `prepare_*` (construct + prepare of one handle). Cargo lives on
@@ -919,19 +918,18 @@ treat it as an empty/internal batch and continue.
 
 Serving workers and a joined `wait()` share one reap loop. `wait()` with a
 delivery callback joins that loop as another participant. It has a deadline
-and a leave flag, it is not a service worker, and the unique reaper pushes
-a CQE copy when more than one participant is in the loop. `break_wait()`
-makes that `wait()` return `None` and leaves the workers running. `wait()`
-with no callback still raises `RuntimeError` while the service is active.
-A lone `wait()` reaps inline on the calling thread, delivers through the
-callback, and returns `None`. `poll()`
-does not enter the loop. Each worker calls
-`serve_completions()`, then loops until `stop_serving()` asks the service to
-exit. One thread is the unique kernel waiter: it waits, consumes each ready CQE,
-and either packs it or pushes a copy onto a work FIFO so other threads never
-enter the completion queue. Each packer takes **one** CQE, drops the mutex, and
-runs it to completion (package, `Ring.callback`, and any follow-up SQE that
-fits). A service thread publishes the unpublished tail when its
+and a leave flag, and it is not a service worker. The unique kernel waiter
+peeks every completion already in the completion queue and copies each one
+onto a work FIFO. Every participant then pulls one copy and runs it to
+completion (package, `Ring.callback`, and any follow-up SQE that fits). A
+lone `wait()` pulls against itself. `stop_serving()` and `break_wait()`
+take effect after the copies from that reap have been delivered.
+`break_wait()` makes that `wait()` return `None` and leaves the workers
+running. `wait()` with no callback still raises `RuntimeError` while the
+service is active. `poll()` does not enter the loop. Each worker calls
+`serve_completions()`, then loops until `stop_serving()` asks the service
+to exit. Other threads never enter the completion queue.
+A service thread publishes the unpublished tail when its
 condvar wait or its kernel reap lands on the publish floor. The floor
 starts at 1 and drops to 0 on the first blocking `wait()`. `wait()`
 uses those same sleeps. With no service thread it is the only
@@ -945,8 +943,8 @@ its own.
 An enter the kernel rejects is `OSError` and stops that worker. A full
 SQ on a next-leg flush fails that send-all the same way. Under
 `SINGLE_ISSUER` without `SQPOLL` a worker that publishes gets that error
-(see the setup-flags caveat). A lone `wait()` uses that consume-one path on
-the calling thread, and each blocking sleep publishes.
+(see the setup-flags caveat). A lone `wait()` pulls from that same queue
+on the calling thread, and each blocking sleep publishes.
 `stop_serving()` sets the
 stop flag, wakes queue waiters, and uses `break_wait()` so a worker blocked
 in the kernel wait can observe stop and exit. The caller owns the threads, so the

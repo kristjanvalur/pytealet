@@ -388,10 +388,8 @@ void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {
     out->submit_sq_full_events = self->stats.submit_events[URING_API_SUBMIT_SQ_FULL];
     out->submit_sq_full_sqes = self->stats.submit_sqes[URING_API_SUBMIT_SQ_FULL];
     out->wait_calls = atomic_load_explicit(&self->stats.wait_calls, memory_order_relaxed);
-    out->wait_front_events = atomic_load_explicit(&self->stats.wait_front_events, memory_order_relaxed);
-    out->wait_front_cqes = atomic_load_explicit(&self->stats.wait_front_cqes, memory_order_relaxed);
-    out->wait_back_events = atomic_load_explicit(&self->stats.wait_back_events, memory_order_relaxed);
-    out->wait_back_cqes = atomic_load_explicit(&self->stats.wait_back_cqes, memory_order_relaxed);
+    out->reap_events = atomic_load_explicit(&self->stats.reap_events, memory_order_relaxed);
+    out->reap_cqes = atomic_load_explicit(&self->stats.reap_cqes, memory_order_relaxed);
     out->cq_overflow = 0;
     /* kernel counter. close() unmaps the ring under this same critical section. */
     if (self->initialized && self->ring.cq.koverflow != NULL) {

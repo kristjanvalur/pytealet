@@ -697,35 +697,6 @@ static int handle_reap_ret(int reap_ret) {
     return -1;
 }
 
-/* 1 = the callback ran. 0 = nothing user-visible. -1 = error.
- * A callback error is stashed and the caller reraises it. Publishing
- * is a later sleep that lands on min_sleeping. This function does not
- * enter. */
-static int apply_ready_cqe(UringApiRing *self, const UringApiStagedCQE *staged, UringApiCompletionCallback c_callback,
-                           void *c_callback_user_data, PyObject *py_callback, int *callback_failed, PyObject **exc_type,
-                           PyObject **exc_value, PyObject **exc_tb) {
-    int saw = 0;
-    PyObject *result = NULL;
-
-    if (package_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index, &result) <
-        0) {
-        return -1;
-    }
-    if (result) {
-        saw = 1;
-        if (delivery_invoke_one(self, result, c_callback, c_callback_user_data, py_callback) < 0) {
-            if (!*callback_failed) {
-                *callback_failed = 1;
-                PyErr_Fetch(exc_type, exc_value, exc_tb);
-            } else {
-                PyErr_WriteUnraisable(result);
-            }
-        }
-        Py_DECREF(result);
-    }
-    return saw;
-}
-
 /* The kernel timeout is relative and is not written back. Remember the
  * caller's deadline and, before parking again, store only the time left. */
 static void wait_deadline_from_timeout(struct timespec *deadline, const struct __kernel_timespec *timeout) {
@@ -1325,7 +1296,7 @@ static void cqe_queue_take_all(UringApiRing *self, UringApiCqeFifo *dst) {
 }
 
 /* Service workers plus the wait() participant, when it is in the loop.
- * The unique reaper pushes a copy when this is more than one. */
+ * The last participant drains copies the others will not pick up. */
 static unsigned reap_participant_count(UringApiRing *self) {
     unsigned workers;
     int wait_in;
@@ -1370,35 +1341,22 @@ static int finish_leftover_cqes(UringApiRing *self, UringApiCqeFifo *fifo, Uring
     return 0;
 }
 
-static int waiter_consume_burst(UringApiRing *self, struct io_uring_cqe *first, UringApiCompletionCallback c_callback,
-                                void *c_callback_user_data, PyObject *py_callback, int *join_take, int note_front) {
-    unsigned n = reap_participant_count(self);
+/* Peek every ready CQE and copy it. Callbacks run later, from the claim
+ * loop, on whichever participant pulls the copy. One participant pulls
+ * against itself. */
+static int waiter_consume_burst(UringApiRing *self, struct io_uring_cqe *first, int *join_take) {
     int first_cqe = 1;
     int pushed = 0;
-    int callback_failed = 0;
     struct io_uring_cqe *cqe = first;
-    PyObject *exc_type = NULL;
-    PyObject *exc_value = NULL;
-    PyObject *exc_tb = NULL;
-    _Atomic uint64_t *stat_events;
-    _Atomic uint64_t *stat_cqes;
-
     uint64_t harvested = 0;
 
-    if (note_front) {
-        stat_events = &self->stats.wait_front_events;
-        stat_cqes = &self->stats.wait_front_cqes;
-    } else {
-        stat_events = &self->stats.wait_back_events;
-        stat_cqes = &self->stats.wait_back_cqes;
-    }
     *join_take = 0;
     for (;;) {
         UringApiStagedCQE staged;
         int take;
 
-        if (n > 1 && cqe_queue_reserve(self) < 0) {
-            ring_note_wait_burst(stat_events, stat_cqes, harvested);
+        if (cqe_queue_reserve(self) < 0) {
+            ring_note_wait_burst(&self->stats.reap_events, &self->stats.reap_cqes, harvested);
             PyErr_NoMemory();
             return -1;
         }
@@ -1414,35 +1372,15 @@ static int waiter_consume_burst(UringApiRing *self, struct io_uring_cqe *first, 
         if (take != CQE_TAKE_READY) {
             continue;
         }
-        if (n <= 1) {
-            if (apply_ready_cqe(self, &staged, c_callback, c_callback_user_data, py_callback, &callback_failed,
-                                &exc_type, &exc_value, &exc_tb) < 0) {
-                ring_note_wait_burst(stat_events, stat_cqes, harvested);
-                Py_XDECREF(exc_type);
-                Py_XDECREF(exc_value);
-                Py_XDECREF(exc_tb);
-                return -1;
-            }
-            /* a service worker stops mid-burst. the host keeps the ready
-             * queue and leaves between reaps, including a sole wait()
-             * whose receive slot is WAITING rather than DELIVERING. */
-            if (!note_front && delivery_should_stop(self) && !callback_failed) {
-                break;
-            }
-        } else if (cqe_queue_push(self, &staged) < 0) {
-            ring_note_wait_burst(stat_events, stat_cqes, harvested);
+        if (cqe_queue_push(self, &staged) < 0) {
+            ring_note_wait_burst(&self->stats.reap_events, &self->stats.reap_cqes, harvested);
             PyErr_NoMemory();
             return -1;
-        } else {
-            pushed = 1;
         }
+        pushed = 1;
     }
-    ring_note_wait_burst(stat_events, stat_cqes, harvested);
-    if (callback_failed) {
-        PyErr_Restore(exc_type, exc_value, exc_tb);
-        return -1;
-    }
-    if (n > 1 && pushed) {
+    ring_note_wait_burst(&self->stats.reap_events, &self->stats.reap_cqes, harvested);
+    if (pushed) {
         *join_take = 1;
     }
     return 0;
@@ -1638,9 +1576,9 @@ static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int ke
  * across the slices. Its kernel sleeps are 100ms too, so a handler runs
  * even when the enter does not return EINTR. A worker blocks in
  * io_uring_wait_cqe; that call returns EINTR, and the same signal check
- * runs for both. With no other participant the claim always takes the
- * reaper and completions run inline. With more than one, the unique
- * reaper pushes a copy. A thread publishes when its cond_wait or its
+ * runs for both. The unique reaper peeks the ready CQ and pushes a copy
+ * of each completion. Every participant then pulls one copy and runs the
+ * callback, including a lone reaper. A thread publishes when its cond_wait or its
  * kernel reap lands on min_sleeping. Before the first blocking wait()
  * that floor is 1, so the last worker publishes. After it drops to 0, a
  * callback still running or a driving thread outside this loop keeps
@@ -1748,8 +1686,7 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
                 leave_reaper = as_wait;
                 break;
             }
-            if (waiter_consume_burst(self, cqe, c_callback, c_callback_user_data, py_callback, &join_take, as_wait) <
-                0) {
+            if (waiter_consume_burst(self, cqe, &join_take) < 0) {
                 failed = 1;
                 break;
             }

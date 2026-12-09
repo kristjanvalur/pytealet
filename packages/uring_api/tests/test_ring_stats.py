@@ -24,10 +24,8 @@ _STAT_KEYS = (
     "submit_sq_full_events",
     "submit_sq_full_sqes",
     "wait_calls",
-    "wait_front_events",
-    "wait_front_cqes",
-    "wait_back_events",
-    "wait_back_cqes",
+    "reap_events",
+    "reap_cqes",
     "cq_overflow",
 )
 
@@ -46,13 +44,10 @@ def _zero() -> dict[str, int]:
 
 
 def _assert_harvest(stats: dict[str, int]) -> None:
-    """cqe is the two harvest totals; each event took at least one CQE."""
-    assert stats["cqe"] == stats["wait_front_cqes"] + stats["wait_back_cqes"]
-    assert stats["wait_calls"] >= stats["wait_front_events"]
-    if stats["wait_front_events"]:
-        assert stats["wait_front_cqes"] >= stats["wait_front_events"]
-    if stats["wait_back_events"]:
-        assert stats["wait_back_cqes"] >= stats["wait_back_events"]
+    """cqe matches the reap total; each event took at least one CQE."""
+    assert stats["cqe"] == stats["reap_cqes"]
+    if stats["reap_events"]:
+        assert stats["reap_cqes"] >= stats["reap_events"]
 
 
 def test_stats_poll_does_not_submit():
@@ -87,7 +82,7 @@ def test_stats_start_at_zero_and_empty_submit_is_not_an_event():
         assert wait_batch(ring, 0) == []
         empty = _stats(ring)
         assert empty["wait_calls"] == 2
-        assert empty["wait_front_events"] == 0
+        assert empty["reap_events"] == 0
         assert empty["cqe"] == 0
     # closed: kernel overflow mapping is gone, so the gauge reads 0.
     assert ring.stats()["cq_overflow"] == 0
@@ -122,9 +117,8 @@ def test_stats_submit_is_front_and_wait_of_empty_sq_is_not_waiter():
             assert done["sq_full"] == 0
             assert done["next_leg"] == 0
             assert done["wait_calls"] == 1
-            assert done["wait_front_events"] == 1
-            assert done["wait_front_cqes"] == 1
-            assert done["wait_back_events"] == 0
+            assert done["reap_events"] == 1
+            assert done["reap_cqes"] == 1
             _assert_harvest(done)
     finally:
         reader.close()
@@ -152,9 +146,8 @@ def test_stats_inline_wait_flush_is_waiter():
             assert stats["submit_worker_events"] == 0
             assert stats["submit_sq_full_events"] == 0
             assert stats["wait_calls"] == 1
-            assert stats["wait_front_events"] == 1
-            assert stats["wait_front_cqes"] == 1
-            assert stats["wait_back_events"] == 0
+            assert stats["reap_events"] == 1
+            assert stats["reap_cqes"] == 1
             _assert_harvest(stats)
     finally:
         reader.close()
@@ -221,8 +214,7 @@ def test_stats_inline_send_all_next_leg_is_not_a_next_submit():
                 stats["submit_main_sqes"] + stats["submit_worker_sqes"] + stats["submit_sq_full_sqes"]
             )
             assert published == stats["sqe"]
-            assert stats["wait_back_events"] == 0
-            assert stats["wait_front_events"] >= 1
+            assert stats["reap_events"] >= 1
             _assert_harvest(stats)
     finally:
         reader.close()
@@ -285,12 +277,8 @@ def test_stats_parked_waiter_submits_send_all_next_leg():
             assert published == stats["sqe"]
             assert stats["wait_calls"] == 1
             # one joined call stays in the loop, so it can reap more than once.
-            assert stats["wait_front_events"] + stats["wait_back_events"] >= 1
-            assert stats["cqe"] == stats["wait_front_cqes"] + stats["wait_back_cqes"]
-            if stats["wait_front_events"]:
-                assert stats["wait_front_cqes"] >= stats["wait_front_events"]
-            if stats["wait_back_events"]:
-                assert stats["wait_back_cqes"] >= stats["wait_back_events"]
+            assert stats["reap_events"] >= 1
+            _assert_harvest(stats)
     finally:
         reader.close()
         writer.close()
@@ -344,8 +332,8 @@ def test_stats_next_leg_flushes_when_the_sq_is_full():
                 # leg then fits. that enter is not the full-SQ make-room flush.
                 assert stats["submit_worker_sqes"] >= 1
                 assert stats["wait_calls"] >= 1
-                assert stats["wait_front_events"] >= 1
-                assert stats["cqe"] == stats["wait_front_cqes"] + stats["wait_back_cqes"]
+                assert stats["reap_events"] >= 1
+                _assert_harvest(stats)
             finally:
                 break_wait_from_other_thread(ring)
                 parked.join(1.0)

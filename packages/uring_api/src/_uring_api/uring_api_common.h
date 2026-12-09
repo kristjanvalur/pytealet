@@ -205,7 +205,8 @@ typedef struct UringApiStagedCQE {
     unsigned long long leg_index;
 } UringApiStagedCQE;
 
-/* extra serve workers: copied CQEs, not the kernel CQ. */
+/* staged copies of ready CQEs. the unique waiter pushes; every participant
+ * pulls, including a lone reaper. not the kernel CQ. */
 typedef struct UringApiCqeFifo {
     UringApiStagedCQE *items;
     size_t head;
@@ -255,15 +256,15 @@ typedef struct UringApiStatCounters {
     uint64_t submit_events[URING_API_SUBMIT_KIND_COUNT];
     uint64_t submit_sqes[URING_API_SUBMIT_KIND_COUNT];
     _Atomic uint64_t cqe;
-    /* one reap that returned a CQE, plus how many CQEs that drain consumed.
-     * empty timeout / peek is not an event. unique waiter only.
-     * wait_calls counts every Ring.wait() that reached the reap, empty or
-     * not. poll() and serve_completions are not included. */
+    /* wait_calls counts every Ring.wait() that reached the reap, empty or
+     * not. poll() and serve_completions are not included.
+     * reap_* is one reap that returned a CQE, plus how many CQEs that
+     * drain consumed. empty timeout / peek is not an event. the unique
+     * waiter writes both, whether that waiter is wait() or a service
+     * thread. */
     _Atomic uint64_t wait_calls;
-    _Atomic uint64_t wait_front_events;
-    _Atomic uint64_t wait_front_cqes;
-    _Atomic uint64_t wait_back_events;
-    _Atomic uint64_t wait_back_cqes;
+    _Atomic uint64_t reap_events;
+    _Atomic uint64_t reap_cqes;
 } UringApiStatCounters;
 
 struct UringApiRing {

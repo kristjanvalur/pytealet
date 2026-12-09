@@ -99,13 +99,11 @@ typedef struct UringApiRingStats {
     /* Every Ring.wait() that reached the reap, including an empty return.
      * Not poll() and not serve_completions. */
     uint64_t wait_calls;
-    /* Ring.wait() harvests: one event per reap that returned a CQE, plus
-     * how many CQEs that drain consumed. Empty waits are not events. */
-    uint64_t wait_front_events;
-    uint64_t wait_front_cqes;
-    /* serve_completions reaper, same shape. poll() is neither. */
-    uint64_t wait_back_events;
-    uint64_t wait_back_cqes;
+    /* One event per reap that returned a CQE, plus how many CQEs that
+     * drain consumed. The waiter may be wait() or serve_completions.
+     * Empty waits are not events. poll() is neither. */
+    uint64_t reap_events;
+    uint64_t reap_cqes;
     /* Kernel cq.koverflow at the query. 0 after close (the mapping is gone). */
     uint64_t cq_overflow;
 } UringApiRingStats;

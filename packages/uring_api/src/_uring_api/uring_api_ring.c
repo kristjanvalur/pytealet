@@ -529,10 +529,8 @@ PyObject *UringApiRing_stats(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
         stats_dict_put(dict, "submit_sq_full_events", stats.submit_sq_full_events) < 0 ||
         stats_dict_put(dict, "submit_sq_full_sqes", stats.submit_sq_full_sqes) < 0 ||
         stats_dict_put(dict, "wait_calls", stats.wait_calls) < 0 ||
-        stats_dict_put(dict, "wait_front_events", stats.wait_front_events) < 0 ||
-        stats_dict_put(dict, "wait_front_cqes", stats.wait_front_cqes) < 0 ||
-        stats_dict_put(dict, "wait_back_events", stats.wait_back_events) < 0 ||
-        stats_dict_put(dict, "wait_back_cqes", stats.wait_back_cqes) < 0 ||
+        stats_dict_put(dict, "reap_events", stats.reap_events) < 0 ||
+        stats_dict_put(dict, "reap_cqes", stats.reap_cqes) < 0 ||
         stats_dict_put(dict, "cq_overflow", stats.cq_overflow) < 0) {
         Py_DECREF(dict);
         return NULL;
@@ -663,17 +661,15 @@ static PyMethodDef UringApiRing_methods[] = {
      "sqes/events is the average batch. sqe is not the sum of submit_*_sqes:\n"
      "the difference is SQEs not yet published.\n\n"
      "wait_calls is every wait() that reached the reap. Empty calls count.\n"
-     "poll() and serve_completions are not included. wait_front_* is a\n"
-     "reap by that wait when it was the reaper and got a CQE.\n"
-     "wait_back_* is the serve_completions reaper. One event is a reap that\n"
-     "returned a CQE, and *_cqes is how many that drain consumed (following\n"
-     "peeks are not extra events). An empty wait is not an event. cqe equals\n"
-     "wait_front_cqes +\n"
-     "wait_back_cqes, apart from sampling skew. cq_overflow is the kernel\n"
-     "overflow count at this call, or 0 after close.\n\n"
+     "poll() and serve_completions are not included. reap_events is one\n"
+     "reap that returned a CQE, whoever held the kernel waiter. reap_cqes\n"
+     "is how many that drain consumed (following peeks are not extra\n"
+     "events). An empty reap is not an event. cqe equals reap_cqes, apart\n"
+     "from sampling skew. cq_overflow is the kernel overflow count at this\n"
+     "call, or 0 after close.\n\n"
      "Counters only increase. Subtract two snapshots; there is no reset.\n"
-     "cqe and the wait_* fields are sampled from the unique waiter and may be\n"
-     "one completion off the submission-side fields."},
+     "cqe and the reap_* fields are sampled from the unique waiter and may\n"
+     "be one completion off the submission-side fields."},
     {"submit", (PyCFunction)UringApiRing_submit, METH_NOARGS,
      "Flush prepared SQEs to the kernel. Returns the number of SQEs submitted "
      "(may be 0). With IORING_SETUP_SQPOLL the call is unconditional and the "
@@ -966,10 +962,11 @@ static PyMethodDef UringApiRing_methods[] = {
      "as a sole wait(), so the two cannot run together. A peek that does not "
      "enter does not fail a setup flag. An enter the kernel rejects is OSError."},
     {"wait", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS,
-     "Host entry into the same reap loop as serve_completions(). While workers "
-     "are running, this thread competes for the kernel harvest and runs callbacks. "
-     "With no service thread it is the sole reaper: the receive slot stays "
-     "WAITING until this call returns, so a service thread cannot start. "
+     "Host entry into the same reap loop as serve_completions(). The kernel "
+     "waiter copies every ready completion, then every participant pulls "
+     "one copy and runs the callback. With no service thread this call is "
+     "the only participant: the receive slot stays WAITING until it "
+     "returns, so a service thread cannot start. "
      "It leaves on break_wait or when timeout elapses. Blocking sleeps "
      "are sliced to 100ms so a signal can be checked between them. SIGINT raises "
      "KeyboardInterrupt. A handler that returns does not end the call. "
