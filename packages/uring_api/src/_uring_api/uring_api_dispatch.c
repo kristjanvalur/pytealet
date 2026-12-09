@@ -1726,8 +1726,9 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
  * The driving-thread slot is the initial cqe_unblocked and is not
  * added again. A blocking call drops min_sleeping to 0 before the
  * first sleep. A zero timeout does not. Sleeps inside the loop
- * publish when they land on that floor. Returns 0, or -1 with an
- * exception. break_wait and the timeout are the same return. */
+ * publish when they land on that floor. A positive timeout is the
+ * longest the call may block. It may return sooner. Returns 0, or -1
+ * with an exception. break_wait and the timeout are the same return. */
 int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     UringApiCompletionCallback c_callback = NULL;
     void *c_callback_user_data = NULL;
@@ -1863,7 +1864,9 @@ int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallb
 static int cq_is_ready(UringApiRing *self) { return io_uring_cq_ready(&self->ring) != 0; }
 
 /*
- * Park until the CQ has an entry. Does not harvest and does not submit.
+ * Report whether the CQ has an entry. A positive timeout is the longest
+ * the call may block. It may return sooner. Does not harvest and does
+ * not submit.
  * Prepared SQEs stay queued until submit() or a sleep that lands on
  * min_sleeping. io_uring_wait_cqe / peek_cqe, no cqe_seen — a later
  * wait() packages the CQE. A peek that does not enter does not fail a

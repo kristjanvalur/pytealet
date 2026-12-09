@@ -953,10 +953,11 @@ static PyMethodDef UringApiRing_methods[] = {
      "the tail while the host is awake. False without a matching True raises "
      "ValueError. False does not clear the latch."},
     {"poll", _PyCFunction_CAST(UringApiRing_poll), URING_API_METH_KEYWORDS,
-     "Park until the CQ has an entry. Does not harvest and does not submit. "
+     "Report whether the CQ has an entry. Does not harvest and does not submit. "
      "Prepared SQEs stay queued until submit() or a sleep that lands on the "
      "publish floor. A driver that only polls, and has no workers, calls submit(). "
-     "timeout None blocks, 0 peeks, >0 is seconds. Uses the same receive slot "
+     "timeout None has no deadline, 0 peeks, and a positive value is the longest "
+     "the call may block. It may return sooner. Uses the same receive slot "
      "as a sole wait(), so the two cannot run together. A peek that does not "
      "enter does not fail a setup flag. An enter the kernel rejects is OSError."},
     {"wait", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,
@@ -965,7 +966,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "one copy and runs the callback. With no service thread this call is "
      "the only participant: the receive slot stays WAITING until it "
      "returns, so a service thread cannot start. "
-     "It leaves on break_wait or when timeout elapses. Blocking sleeps "
+     "A positive timeout is the longest the call may block. It may "
+     "return sooner. Blocking sleeps "
      "are sliced to 100ms so a signal can be checked between them. SIGINT raises "
      "KeyboardInterrupt. A handler that returns does not end the call. "
      "Returns None. break_wait and the timeout are the same return. "

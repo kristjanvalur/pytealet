@@ -203,9 +203,10 @@ typedef struct UringApi_CAPI {
     /*
      * Host wait. Requires a Python or C delivery callback and returns
      * None. Invokes that callback for each user-visible CQE. With no
-     * callback this raises RuntimeError. timeout < 0 blocks, timeout == 0
-     * peeks, and timeout > 0 waits for at most that many seconds. A
-     * blocking call publishes when its sleep lands on the publish floor.
+     * callback this raises RuntimeError. timeout < 0 has no deadline,
+     * timeout == 0 peeks, and timeout > 0 is the longest the call may
+     * block, in seconds. The call may return sooner. A blocking call
+     * publishes when its sleep lands on the publish floor.
      * A peek does not submit. break_wait and the timeout both return
      * None. Returns NULL with an exception set on error.
      */
@@ -256,9 +257,11 @@ typedef struct UringApi_CAPI {
     int (*completion_skip_all)(PyObject *completion, int *value);
     int (*completion_set_skip_all)(PyObject *completion, int value);
     /*
-     * Park until the CQ has an entry (same timeouts as ring_wait: <0 block,
-     * 0 peek, >0 seconds). Does not harvest, does not cqe_seen, and does
-     * not submit. Stores 1 if the CQ has an entry, 0 on timeout/empty.
+     * Report whether the CQ has an entry. Same timeouts as ring_wait:
+     * <0 has no deadline, 0 peeks, and >0 is the longest the call may
+     * block, in seconds. The call may return sooner. Does not harvest,
+     * does not cqe_seen, and does not submit. Stores 1 if the CQ has an
+     * entry, and 0 otherwise.
      * Uses the same receive slot as a sole ring_wait, so the two cannot
      * run together. Does not join the reap loop. A peek that does not
      * enter does not fail a setup flag. An enter the kernel rejects is

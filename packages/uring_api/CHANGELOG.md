@@ -29,8 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slot, so a full-SQ next leg still enters.
 - ``wait()`` competes with ``serve_completions()`` for the harvest
   and runs callbacks. With no service thread it is the sole reaper, and
-  ``serve_completions()`` cannot start until the call returns. It
-  returns ``None`` on ``break_wait`` or the timeout. A ``break_wait()`` from the
+  ``serve_completions()`` cannot start until the call returns. A positive
+  timeout on ``wait()`` or ``poll()`` is the longest that call may block.
+  Either may return sooner. ``wait()`` returns ``None`` either way. A ``break_wait()`` from the
   creating thread sets that leave flag when the thread is already inside
   ``wait()``. Before the call, and while another thread is the
   waiter, it still does nothing. A call from any other thread sets the

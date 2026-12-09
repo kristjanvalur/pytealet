@@ -27,7 +27,8 @@ PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS);
 /* wait() entry. Same reap loop with or without service threads.
  * With none, this thread is the sole reaper. timeout is set only for
- * URING_API_WAIT_TIMEOUT. Returns 0, or -1 on error.
+ * URING_API_WAIT_TIMEOUT. A positive timeout is the longest the call
+ * may block. It may return sooner. Returns 0, or -1 on error.
  * break_wait and the timeout both return 0. */
 int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
 PyObject *UringApiRing_note_driver_waiting(UringApiRing *self, PyObject *arg);
@@ -39,8 +40,9 @@ PyObject *UringApiRing_reset_serving(UringApiRing *self, PyObject *ignored);
 void cqe_fifo_clear(UringApiCqeFifo *fifo);
 PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *ignored);
 int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallback callback, void *user_data);
-/* Park until the CQ has an entry, without harvest (no cqe_seen). 0 success (*ready is 1 if
- * the CQ has an entry, 0 on timeout/empty), -1 exception. */
+/* Whether the CQ has an entry, without harvest (no cqe_seen). A positive
+ * timeout is the longest the call may block. It may return sooner.
+ * 0 success (*ready is 1 if the CQ has an entry, 0 otherwise), -1 exception. */
 int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout, int *ready);
 PyObject *UringApiRing_poll(UringApiRing *self, URING_API_PARSE_ARGS);
 /* 1 skip wait()/callback (skip_all: report nowait_error_handler when res < 0;

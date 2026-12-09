@@ -493,9 +493,11 @@ get_sqe_try/re-validate protocol across prepare).
   same queue either way. `poll()` does not
   enter the loop. While workers are running, `wait()` joins as another
   participant (a deadline and a leave flag, not a service worker). It
-  competes for the harvest, runs callbacks, and returns `None` on
-  `break_wait` or its timeout. Its condvar and kernel sleeps are 100ms
-  slices so `SIGINT` can raise between them. `pthread_cond_wait` does not
+  competes for the harvest and runs callbacks. A positive timeout on
+  `wait()` or `poll()` is the longest that call may block. Either may
+  return sooner. `wait()` returns `None` either way. Its condvar and
+  kernel sleeps are 100ms slices so `SIGINT` can raise between them.
+  `pthread_cond_wait` does not
   return `EINTR`; `io_uring_wait_cqe` does, and a service thread checks
   signals on that return. Off the main thread the check does nothing. A
   service thread does not slice: a 100ms return would publish again

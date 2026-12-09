@@ -36,7 +36,7 @@ Need to drive socket work through a ring without building a full event loop?
 - lifecycle: `prepare_shutdown()`, `prepare_close()`, nowait
   `prepare_*_nowait()` for close/shutdown/cancel/poll_remove, send helpers
   `prepare_send()` / `prepare_send_zc()`, `wait()` for completion reaping, and
-  `poll()` to wait until the CQ is non-empty without harvesting.
+  `poll()` to report whether the CQ is non-empty without harvesting.
 
 Each submitted operation carries a Python `user_data` object which comes back
 with its completion. `completion.take_user_data()` returns that payload and
@@ -904,10 +904,11 @@ does not.
 `serve_completions()`. While workers are running the caller competes
 for the harvest and runs callbacks. With no service thread it is the
 sole reaper, and the receive slot stays held so a service thread
-cannot start until the call returns. It returns `None` on `break_wait`
-or the timeout. Blocking sleeps are 100ms slices, so `SIGINT` raises
-`KeyboardInterrupt` without one long kernel wait, including when
-`timeout` is `None`. A handler that returns does not end the call.
+cannot start until the call returns. A positive timeout is the longest
+the call may block. It may return sooner, and it returns `None` either
+way. `poll()` uses that same bound. Blocking sleeps are 100ms slices,
+so `SIGINT` raises `KeyboardInterrupt` without one long kernel wait,
+including when `timeout` is `None`. A handler that returns does not end the call.
 Many threads may call `break_wait()`, but only one host may be in
 `wait()` at a time. Concurrent `wait()` calls are not supported.
 
