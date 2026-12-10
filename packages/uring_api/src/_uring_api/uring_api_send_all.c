@@ -5,7 +5,6 @@
 #include "uring_api_send_all.h"
 #include "uring_api_completion.h"
 #include "uring_api_core.h"
-#include "uring_api_dispatch.h"
 #include "uring_api_fd_table.h"
 #include "uring_api_park.h"
 #include "uring_api_prepare.h"
@@ -141,6 +140,9 @@ static int send_all_try_next_leg(UringApiRing *self, UringApiCompletion *complet
     return 0;
 }
 
+/* 0: the drain finished. completion->res is the value skip_success
+ * should see, including a synthesised -ECANCELED. 1: a later leg was
+ * armed, so this CQE is not delivered. -1: error. */
 int send_all_on_cqe(UringApiRing *self, UringApiCompletion *completion, int res, unsigned int flags) {
     UringApiCompletionViewState *view_state;
     Py_ssize_t remaining;
@@ -214,9 +216,6 @@ int send_all_on_cqe(UringApiRing *self, UringApiCompletion *completion, int res,
     }
     if (send_all_release_active(self, completion) < 0) {
         return -1;
-    }
-    if (skip_success_omit_delivery(self, completion, complete_res, flags)) {
-        return 1;
     }
     return 0;
 

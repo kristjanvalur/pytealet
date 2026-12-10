@@ -606,10 +606,15 @@ static PyObject *build_completion_result(UringApiRing *ring, UringApiCompletion 
             return NULL;
         }
         if (completion_result > 0) {
+            /* a later leg was armed. this CQE is not a user delivery. */
             Py_RETURN_NONE;
         }
-        /* send_all may synthesise -ECANCELED after a partial success CQE.
-         * it is not recv_multishot, so no_deliver_multi does not apply. */
+        /* completion->res is the drain result. a partial success that
+         * was abandoned is -ECANCELED, not the kernel res. send_all is
+         * not recv_multishot, so no_deliver_multi does not apply. */
+        if (skip_success_omit_delivery(ring, completion, completion->res, flags)) {
+            Py_RETURN_NONE;
+        }
         return Py_NewRef((PyObject *)completion);
     }
     completion_result = UringApiCompletion_complete(completion, res, flags);
