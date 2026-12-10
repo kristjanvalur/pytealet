@@ -13,7 +13,7 @@ int send_all_on_cqe(UringApiRing *self, UringApiCompletion *completion, int res,
  * Does not attach the completion.
  * later_leg selects POLL_FIRST; it does not count the leg. */
 int send_all_fill_sqe(UringApiRing *self, UringApiCompletion *completion, struct io_uring_sqe *sqe, int later_leg);
-/* After the SQE pair is filled: count a later leg and leave the park. */
+/* After the SQE is attached. Counts a later leg. A first leg passes later_leg 0. */
 void send_all_commit_leg(UringApiRing *self, UringApiCompletion *completion, int later_leg);
 
 #endif

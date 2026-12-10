@@ -20,9 +20,8 @@ only. Zero-copy legs are a different CQE machine; see **Still open**.
 ## Shape
 
 A ring-wide userspace list in front of the submission queue was tried and
-dropped. It duplicated the kernel queue, changed `auto_submit=False`, and
-bought nothing send-all needs. **SQ size (`Ring(entries=…)`) is what controls
-lazy batching.**
+dropped. It duplicated the kernel queue and bought nothing send-all needs.
+**SQ size (`Ring(entries=…)`) is what controls lazy batching.**
 
 ### Where a prepared Completion sits
 
@@ -245,12 +244,10 @@ On a partial send CQE (`res > 0`, bytes remain):
    A full-queue enter counts as `submit_sq_full`. An enter the kernel
    rejects fails the send-all.
    Prep the next `IORING_OP_SEND` (same Completion pointer, `POLL_FIRST`
-   on later legs). The leg waits with the other SQEs from this completion.
-   A service thread publishes that tail when its sleep lands on the
-   publish floor. Inline `wait()` submits a continuation this thread filled during
-   the burst, on that same call, when this thread's waitable count moved.
-   The harvest flush and host `submit()` publish a leg this thread did
-   not prepare, or one an earlier publish left queued.
+   on later legs). The leg sits on the unpublished tail with the other
+   SQEs from this completion. It goes out on `submit()`, on that
+   full-queue enter, or when a sleep lands on the publish floor.
+   `wait(0)` does not publish it. See [Auto-submit](AUTO_SUBMIT.md).
 4. If the flush cannot take a slot, or that submit fails, fail the
    send-all. `res` is `-ENOMEM` when the error is `MemoryError`,
    otherwise `-EIO`. The Python exception is what `wait()` raises, and
@@ -270,8 +267,8 @@ library does not complete the ones left behind. See
 A new prepare may take a free slot. A two-slot op that does not fit
 does not take the first slot.
 
-The issuer submits from `submit()` and from inline `wait()`. A service
-thread submits when its sleep lands on the publish floor.
+The owning thread publishes from `submit()` and from a blocking `wait()`
+sleep. A service thread publishes when its sleep lands on the publish floor.
 
 ### A second send-all queues
 
@@ -412,27 +409,16 @@ v1 always uses ordinary send. tealetio can keep zc for one-shot `sendto` /
 
 Prepare, the fd table, and both queues run under the ring critical section.
 
-`wait()` and `serve_completions` take one kernel CQE at a time. There is no
-harvest-then-package buffer. A send-all partial is re-armed before that CQE
-is delivered, so Python sees one completion for the drain.
+The kernel waiter peeks every ready CQE and pushes a copy. A participant
+packages that copy later. A send-all partial is re-armed during packaging,
+before any callback, so Python sees one completion for the drain.
 
-A next leg calls `get_sqe_try`. A full queue enters: return 1 fills the
-SQE, and return -1 fails the send-all. The FIFO copy uses the same call.
-A failure leaves the head queued and stops the worker. A worker
-submits the continuation with the rest of the tail when its sleep would
-leave nobody awake. `wait()` drops that count on each sleep. With
-no service thread it is the only participant, so the sleep publishes.
-It does not enter just because the leg was filled. A full SQ on that
-sole `wait()` still enters. A lone `wait()` submits
-a continuation this thread filled during the burst before it returns.
-A lone `wait()` publishes a caller prepare when the queue is waitable,
-and it publishes a next leg and a copy off a per-fd queue with that
-same enter. That publish can take an application SQE already on the
-tail with it. `wait()` then keeps
-reaping if that publish armed a leg and the burst delivered nothing. An
-enter the kernel rejects is `OSError`.
-The harvest flush and host `submit()` publish a waitable SQE this thread
-did not prepare, or one an earlier publish left queued.
+A next leg calls `get_sqe_try`. A full queue enters and fills the SQE, and
+a failure fails the send-all. The FIFO copy uses the same call. A failure
+leaves the head queued and stops the worker. The new SQE is ordinary
+unpublished tail. It goes out on `submit()`, on a full-queue enter, or
+when a sleep lands on the publish floor. `wait(0)` does not publish it.
+See [Auto-submit](AUTO_SUBMIT.md).
 
 Do not set `IORING_SETUP_SINGLE_ISSUER` without `SQPOLL` when a worker
 must enter. A worker can fill a free slot. The following publish is

@@ -641,8 +641,9 @@ experiment, not the default `UringProactor` shape.
 
 `Ring.fd` is the composition handle for asyncio-hosted `tealetio.UringProactor`:
 `bind_loop` can `add_reader(ring.fd)` (or `prepare_poll` that fd on an outer
-ring) and harvest with `wait(0)` on the loop thread. `Ring.poll()` is the
-same park as `wait()` without harvest, for hosts that cannot watch an fd.
+ring) and harvest with `wait(0)` on the loop thread. `Ring.poll()` runs the
+same loop. When it holds the kernel waiter it copies ready completions onto
+the queue, then returns without a callback, for hosts that cannot watch an fd.
 Neither is implemented in tealetio yet. `DEFER_TASKRUN` still will not mark
 the fd readable until the owner enters. See
 `packages/tealetio/docs/ASYNCIO_COEXISTENCE.md` (native uring under an asyncio

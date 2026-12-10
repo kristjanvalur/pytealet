@@ -108,10 +108,10 @@ drain. Each submitted send is linked to a new relative timer of that full
 duration. Time spent parked, or between a partial completion and the next
 submit, does not count, and a peer that keeps accepting data can outlast
 `timeout`. A leg that stalls finishes the drain with `-ECANCELED` or
-`-EINTR`. If a later leg cannot allocate its timer, the bytes already
-accepted stay parked and `wait()` does not fail. A later drain that still
-cannot allocate leaves that leg queued, and neither `wait()` nor `submit()`
-fails. The drain fails only when that park cannot be queued. Success `res`
+`-EINTR`. A later leg that cannot take its slots, including a link-timeout
+allocation failure, fails the drain. `res` is `-ENOMEM` when the error is
+`MemoryError`, otherwise `-EIO`, and `wait()` raises. The operation is not
+left queued. Success `res`
 is the total byte count, clamped to `INT_MAX`;
 `result` is the full unsigned count. Zero-byte send on a non-empty remainder fails
 with `-EAGAIN`. `skip_success` keeps successful
@@ -119,10 +119,9 @@ drains off `wait()` / `callback` and delivers the handle on failure.
 `skip_all` skips user delivery entirely (errors use
 `nowait_error_handler`). Unlike tagged nowait helpers, `send_all` still
 holds the prepare in-flight ref and is included in `pending_count()` until the
-drain terminals. `prepare_cancel` of the handle abandons further legs. A
-continuation already waiting for a submission slot is still sent, and the
-cancel waits behind it when the queue is full. The leg completion reads
-abandon under the ring lock before it arms another send. The drain finishes
+drain terminals. `prepare_cancel` of the handle sets an abandon bit before
+the cancel is queued. There is no parked next leg. The leg completion reads
+that bit under the ring lock and does not arm another send. The drain finishes
 with `-ECANCELED`, unless the leg already emptied the buffer. A `send_all`
 still queued, with no leg submitted, is filled as a NOP when the drain
 reaches it. That CQE is what `wait()` and a callback deliver, and abandon
