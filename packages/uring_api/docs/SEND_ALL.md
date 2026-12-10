@@ -28,8 +28,9 @@ The submission queue cannot serialise a drain by itself. Anything already in
 it is published on the next enter, including a close sitting behind a
 send-all that still has remaining legs. The one userspace queue is the
 per-fd conflict FIFO. It holds `Completion`s, not SQEs. When the fd is free
-again, the send-all completion copies them with `prepare_one_constructed`,
-the same fill a normal `prepare()` uses.
+again, the send-all completion copies them through
+`prepare_one_constructed_ex` with `from_parked=1` (never `later_leg`).
+That shared function is the same fill a normal `prepare()` uses.
 
 | Place | What | Role |
 | --- | --- | --- |

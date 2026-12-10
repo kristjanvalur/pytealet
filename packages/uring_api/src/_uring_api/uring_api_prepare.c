@@ -402,8 +402,9 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
         stage_a_copy_abortive(self, completion, &poisoned_here);
     }
 
-    /* the active drain already owns the slot. looking it up again would
-     * try_free that slot if this leg cannot take an SQE. */
+    /* a later leg skips the first-leg slot acquire. a shortfall there
+     * try_frees a slot whose active pointer is not stored yet. the live
+     * drain's slot stays: try_free returns while active is set. */
     if (!later_leg && completion->kind == URING_API_PENDING_SEND_ALL) {
         view_state = UringApiCompletion_get_view_state(completion);
         assert(view_state != NULL);
