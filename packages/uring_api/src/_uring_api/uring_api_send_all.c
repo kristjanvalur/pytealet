@@ -11,19 +11,7 @@
 #include "uring_api_prepare.h"
 #include "uring_api_probe.h"
 
-#ifndef IORING_RECVSEND_POLL_FIRST
-#define IORING_RECVSEND_POLL_FIRST (1U << 0)
-#endif
-
 #include <assert.h>
-
-static unsigned int recvsend_msg_flags(unsigned int flags) { return flags & ~(unsigned int)IORING_RECVSEND_POLL_FIRST; }
-
-static void recvsend_apply_ioprio(struct io_uring_sqe *sqe, unsigned int flags) {
-    if (flags & IORING_RECVSEND_POLL_FIRST) {
-        sqe->ioprio |= IORING_RECVSEND_POLL_FIRST;
-    }
-}
 
 static Py_ssize_t send_all_remaining(const UringApiCompletionViewState *view_state) {
     if (view_state->offset >= (unsigned long long)view_state->view.len) {
@@ -131,67 +119,26 @@ static int send_all_abort_unparked(UringApiRing *self, UringApiCompletion *compl
 }
 
 /* 0: next leg filled. 1: abandon is set, nothing armed.
- * -1: error, and a filled leg may still be in flight. -2: error,
- * nothing filled. the caller completes the op.
- * a full SQ enters. there is no caller to retry a shortfall. a free
- * slot is filled either way. a setup flag the kernel rejects fails
- * that enter. the service publish still submits the leg with the
- * rest of the tail. */
+ * -2: error, nothing filled. the caller completes the op.
+ * the fill is prepare_one_constructed_ex in later-leg mode, under the
+ * same section prepare_cancel holds while it sets abandon. a full SQ
+ * enters. there is no caller to retry a shortfall. a free slot is
+ * filled either way. the service publish still submits the leg with
+ * the rest of the tail. */
 static int send_all_try_next_leg(UringApiRing *self, UringApiCompletion *completion) {
-    struct io_uring_sqe *sqe;
-    int failed = 0;
-    int unparked = 0;
-    int abandoned = 0;
+    int rc;
 
     Py_BEGIN_CRITICAL_SECTION(self);
-    /* same section prepare_cancel holds while it sets abandon.
-     * a check before this section can lose that store and then arm
-     * a leg the cancel is not aimed at. */
-    if (ring_check_open(self) < 0) {
-        failed = 1;
-        unparked = 1;
-    } else if (completion_has_bit(completion, URING_API_C_SEND_ALL_ABANDON)) {
-        abandoned = 1;
-    } else {
-        /* a timeout must not take one slot unless the timer slot is
-         * reserved too. a full SQ enters. */
-        int got;
-
-        if (completion->has_link_timeout) {
-            int reserved = reserve_link_timeout_sqes(self, NULL);
-
-            if (reserved < 0) {
-                got = -1;
-            } else {
-                got = get_sqe_try(self, NULL, &sqe);
-            }
-        } else {
-            got = get_sqe_try(self, NULL, &sqe);
-        }
-        if (got < 0) {
-            failed = 1;
-            unparked = 1;
-        } else if (send_all_fill_sqe(self, completion, sqe, 1) < 0) {
-            self->ring.sq.sqe_tail--;
-            failed = 1;
-            unparked = 1;
-        } else if (completion->has_link_timeout && fill_link_timeout(self, completion, sqe) < 0) {
-            /* op slot is already rolled back and the completion was not attached. */
-            failed = 1;
-            unparked = 1;
-        } else {
-            sqe_set_completion(self, sqe, (PyObject *)completion);
-            send_all_commit_leg(self, completion, 1);
-        }
-    }
+    rc = prepare_one_constructed_ex(self, completion, 0, 1, NULL);
     Py_END_CRITICAL_SECTION();
-    if (abandoned) {
+    if (rc > 0) {
         return 1;
     }
-    if (unparked) {
+    /* a failure here did not attach an SQE. */
+    if (rc < 0) {
         return -2;
     }
-    return failed ? -1 : 0;
+    return 0;
 }
 
 int send_all_on_cqe(UringApiRing *self, UringApiCompletion *completion, int res, unsigned int flags) {

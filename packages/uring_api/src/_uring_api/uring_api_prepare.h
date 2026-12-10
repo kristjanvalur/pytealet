@@ -5,15 +5,34 @@
 
 #include "uring_api_common.h"
 
+#ifndef IORING_RECVSEND_POLL_FIRST
+#define IORING_RECVSEND_POLL_FIRST (1U << 0)
+#endif
+
+/* POLL_FIRST is sqe->ioprio, not MSG_* msg_flags.
+ * Bit 0 is also MSG_OOB: that value is poll-first, not OOB. */
+static inline unsigned int recvsend_msg_flags(unsigned int flags) {
+    return flags & ~(unsigned int)IORING_RECVSEND_POLL_FIRST;
+}
+
+static inline void recvsend_apply_ioprio(struct io_uring_sqe *sqe, unsigned int flags) {
+    if (flags & IORING_RECVSEND_POLL_FIRST) {
+        sqe->ioprio |= IORING_RECVSEND_POLL_FIRST;
+    }
+}
+
 int nowait_advisory_fd(UringApiCompletion *completion);
 /* Prepare constructed completions (get_sqe_try + fill). On error the prefix
  * of *completions* is already prepared (and may have been flushed). */
 int UringApiRing_prepare_impl(UringApiRing *self, PyObject *completions, int *prepared_out);
 /* Fill one constructed handle (caller holds the ring CS). */
 int prepare_one_constructed(UringApiRing *self, UringApiCompletion *completion);
-/* 0 filled or parked. -1 error. A full SQ enters. A parked copy does
- * too, so a shortfall there is an error and the head stays queued. */
-int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completion, int from_parked, int *submitted_out);
+/* 0 filled or parked. 1: a later leg saw abandon and armed nothing.
+ * -1 error. A full SQ enters. A parked copy does too, so a shortfall
+ * there is an error and the head stays queued. later_leg re-arms an
+ * in-flight send_all and is not combined with from_parked. */
+int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completion, int from_parked, int later_leg,
+                               int *submitted_out);
 void take_in_flight_ref(UringApiRing *self, UringApiCompletion *completion);
 /* The list owned the ring's one reference. Drop it, and the pending count
  * when this op took one. Not for a move onto an SQE. */
