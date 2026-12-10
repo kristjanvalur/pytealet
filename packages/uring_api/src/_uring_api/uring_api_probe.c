@@ -241,10 +241,8 @@ static const UringApi_CAPI uring_api_capi_table = {
     UringApiCapi_CompletionSetUserData,
     UringApiCapi_RingSetNowaitErrorHandler,
     UringApiCapi_RingSubmit,
-    UringApiCapi_RingAutoSubmit,
     UringApiCapi_RingPendingCount,
     UringApiCapi_CompletionSetSequence,
-    UringApiCapi_RingWaitIdle,
     UringApiCapi_RingConstructSendAll,
     UringApiCapi_CompletionTakeUserData,
     UringApiCapi_CompletionSkipAll,
@@ -252,7 +250,6 @@ static const UringApi_CAPI uring_api_capi_table = {
     UringApiCapi_RingPoll,
     UringApiCapi_RingStats,
     UringApiCapi_CompletionArmLinkTimeout,
-    UringApiCapi_RingMakeRoom,
     UringApiCapi_RingAbortQueue,
 };
 

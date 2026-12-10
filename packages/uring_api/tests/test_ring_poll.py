@@ -7,6 +7,7 @@ import pytest
 import uring_api
 
 from helpers import (
+    wait_batch,
     wait_one,
 )
 from conftest import require_uring, require_uring_capability
@@ -112,10 +113,11 @@ def test_ring_poll_remove_stops_multishot_poll_when_available():
 
             remove_handle = ring.prepare_poll_remove(handle)
             assert remove_handle.kind == uring_api.COMPLETION_KIND_POLL_REMOVE
+            assert ring.submit() >= 1
             removed = False
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                for completion in ring.wait(0.0):
+                for completion in wait_batch(ring, 0.0):
                     if completion is remove_handle:
                         removed = True
                         break
@@ -144,8 +146,8 @@ def test_ring_poll_remove_nowait_no_completion():
             handle = ring.prepare_poll_multishot(reader.fileno(), select.POLLIN, object())
             assert ring.prepare_poll_remove_nowait(handle) is None
             writer.send(b"z")
-            ring.wait(0.5)
-            ring.wait(0.1)
+            wait_batch(ring, 0.5)
+            wait_batch(ring, 0.1)
         assert all(getattr(c, "kind", None) != uring_api.COMPLETION_KIND_POLL_REMOVE for c in delivered)
     finally:
         reader.close()

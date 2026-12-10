@@ -60,7 +60,6 @@ try:
     from _uring_api import BufView as BufView
     from _uring_api import Completion as Completion
     from _uring_api import Ring as Ring
-    from _uring_api import SubmissionQueueFull as SubmissionQueueFull
     from _uring_api import __compiled_liburing_version__ as __compiled_liburing_version__
     from _uring_api import __compiled_liburing_version_info__ as __compiled_liburing_version_info__
     from _uring_api import __liburing_version__ as __liburing_version__
@@ -126,13 +125,9 @@ except ImportError as exc:
         from _uring_api import BufView as BufView
         from _uring_api import Completion as Completion
         from _uring_api import Ring as Ring
-        from _uring_api import SubmissionQueueFull as SubmissionQueueFull
         from _uring_api import probe as _probe
         from _uring_api import statx_st_size as statx_st_size
     else:
-
-        class SubmissionQueueFull(RuntimeError):
-            """Raised when prepare needs an SQE and make_room is off."""
 
         class Completion:
             """Name-only stand-in. Type checkers use ``_uring_api.pyi``."""
@@ -270,7 +265,6 @@ __all__ = [
     "Completion",
     "CompletionKind",
     "Ring",
-    "SubmissionQueueFull",
     "__compiled_liburing_version__",
     "__compiled_liburing_version_info__",
     "__liburing_version__",

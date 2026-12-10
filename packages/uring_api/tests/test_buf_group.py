@@ -7,9 +7,10 @@ import pytest
 import uring_api
 
 from helpers import (
+    collect_until_stable,
+    wait_batch,
     wait_one,
     wait_one_data,
-    collect_until_stable,
 )
 from conftest import require_uring
 
@@ -426,9 +427,10 @@ def test_ring_recv_multishot_completion_when_available():
                 assert completion.flags & uring_api.IORING_CQE_F_MORE
 
             ring.prepare_cancel(handle)
+            assert ring.submit() >= 1
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                for completion in ring.wait(0.0):
+                for completion in wait_batch(ring, 0.0):
                     if completion is handle:
                         break
                 else:

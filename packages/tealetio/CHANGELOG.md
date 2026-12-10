@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An inline ``UringProactor.wait(0)`` submits prepared SQEs before
+  ``ring.wait(0)``. A zero timeout on the ring does not publish, so the
+  peek alone left a recv or a nowait cancel on the submission queue.
 - ``run_until_complete`` / ``arun_until_complete`` call ``stop()`` when the
   target finishes and then call ``run_forever`` / ``arun_forever``. A
   target that is already done returns its result without entering the loop.

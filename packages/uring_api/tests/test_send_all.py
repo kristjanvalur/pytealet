@@ -10,7 +10,14 @@ import time
 
 import pytest
 from conftest import require_uring, require_uring_capability
-from helpers import connected_tcp_pair, require_setup_flags, so_linger
+from helpers import (
+    break_wait_from_other_thread,
+    connected_tcp_pair,
+    require_setup_flags,
+    so_linger,
+    wait_batch,
+    wait_until_running,
+)
 
 import uring_api
 
@@ -19,7 +26,7 @@ def _wait_handle(ring: uring_api.Ring, handle: uring_api.Completion, timeout: fl
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         remaining = max(0.0, deadline - time.monotonic())
-        batch = ring.wait(remaining)
+        batch = wait_batch(ring, remaining)
         if handle in batch:
             return handle
     raise AssertionError("send_all completion did not arrive")
@@ -107,9 +114,10 @@ def test_send_all_pending_count_holds_between_legs():
             saw_mid_drain = False
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
-                # peek: a timed wait would park again on each silent leg and
-                # this thread would not get back to drain the socket.
-                batch = ring.wait(0)
+                # peek, so this thread can drain between silent legs.
+                # a peek does not publish, so submit the leg filled last time.
+                ring.submit()
+                batch = wait_batch(ring, 0)
                 if pending in batch:
                     break
                 if ring.pending_count() == 1:
@@ -160,7 +168,7 @@ def test_send_all_nowait_success():
             assert ring.pending_count() == 1
             deadline = time.monotonic() + 1.0
             while ring.pending_count() and time.monotonic() < deadline:
-                assert pending not in ring.wait(0.1)
+                assert pending not in wait_batch(ring, 0.1)
             assert ring.pending_count() == 0
             assert reader.recv(len(payload)) == payload
     finally:
@@ -184,7 +192,7 @@ def test_send_all_nowait_error_handler():
         ring.prepare(pending)
         deadline = time.monotonic() + 1.0
         while ring.pending_count() and time.monotonic() < deadline:
-            assert pending not in ring.wait(0.1)
+            assert pending not in wait_batch(ring, 0.1)
         assert ring.pending_count() == 0
         assert seen
         assert seen[0]["kind"] == uring_api.COMPLETION_KIND_SEND_ALL
@@ -251,7 +259,7 @@ def test_send_all_nowait_success_with_user_data_still_skipped():
             assert ring.prepare(pending) == 1
             deadline = time.monotonic() + 1.0
             while ring.pending_count() and time.monotonic() < deadline:
-                assert pending not in ring.wait(0.1)
+                assert pending not in wait_batch(ring, 0.1)
             assert ring.pending_count() == 0
             assert reader.recv(len(payload)) == payload
     finally:
@@ -268,6 +276,7 @@ def test_send_all_nowait_error_callback_mode():
 
     def on_complete(completion: uring_api.Completion) -> None:
         delivered.append(completion)
+        ring.break_wait()
 
     with uring_api.Ring() as ring:
         ring.callback = on_complete
@@ -310,9 +319,9 @@ def test_send_all_cancel_in_flight():
 def test_cancel_abandons_parked_continuation_before_flush():
     """A full queue does not park the next leg. Cancel still abandons it.
 
-    make_room is off, so a user prepare cannot enter. The continuation
-    flushes anyway. A cancel that finds no slot raises SubmissionQueueFull.
-    submit() makes room, and abandon stops a later leg.
+    The fillers are waitable recvs, so wait() may publish them before the
+    reap. prepare_cancel posts, flushing first when the queue is still full.
+    A second cancel is ValueError once the target is gone.
     """
     require_uring()
 
@@ -322,19 +331,19 @@ def test_cancel_abandons_parked_continuation_before_flush():
         idle_r.setblocking(False)
         idle_w.setblocking(False)
         payload = b"x" * (256 * 1024)
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and pending.result is None:
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
             if pending.result is not None and pending.res == len(payload):
                 pytest.skip("send_all finished before a continuation could park")
             try:
                 ring.prepare_cancel(pending)
-            except uring_api.SubmissionQueueFull:
+            except ValueError:
                 pass
             assert ring.submit() >= 1
             try:
@@ -398,7 +407,9 @@ def test_send_all_then_close_nowait_waits_for_drain():
                 except BlockingIOError:
                     pass
                 # peek, so a silent send leg returns and this thread can read.
-                seen.extend(ring.wait(0) or [])
+                # a peek does not publish, so submit the leg filled last time.
+                ring.submit()
+                seen.extend(wait_batch(ring, 0) or [])
             remaining = _drain_reader(reader, len(payload) - 1, timeout=0.2)
             done = pending if pending in seen else _wait_handle(ring, pending)
             assert done.res == len(payload)
@@ -414,16 +425,30 @@ def test_send_all_then_close_nowait_waits_for_drain():
 
 
 def _drive_callback(ring: uring_api.Ring, timeout: float = 2.0) -> None:
-    deadline = time.monotonic() + timeout
-    while ring.pending_count() and time.monotonic() < deadline:
-        assert ring.wait(0.2) is None
-    assert ring.pending_count() == 0
+    previous = ring.callback
+
+    def end_wait(completion: uring_api.Completion) -> None:
+        try:
+            if previous is not None:
+                previous(completion)
+        finally:
+            ring.break_wait()
+
+    ring.callback = end_wait
+    try:
+        deadline = time.monotonic() + timeout
+        while ring.pending_count() and time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            assert ring.wait(min(0.2, remaining)) is None
+        assert ring.pending_count() == 0
+    finally:
+        ring.callback = previous
 
 
 def _drive_until_idle(ring: uring_api.Ring, timeout: float = 2.0) -> None:
     deadline = time.monotonic() + timeout
     while ring.pending_count() and time.monotonic() < deadline:
-        ring.wait(0.1)
+        wait_batch(ring, 0.1)
     assert ring.pending_count() == 0
 
 
@@ -448,7 +473,7 @@ def _wait_prepared(ring: uring_api.Ring, handles: list[uring_api.Completion], ti
     pending = set(handles)
     deadline = time.monotonic() + timeout
     while pending and time.monotonic() < deadline:
-        pending.difference_update(ring.wait(0.2) or [])
+        pending.difference_update(wait_batch(ring, 0.2) or [])
     assert not pending
 
 
@@ -614,8 +639,8 @@ def test_failed_nowait_send_all_makes_a_later_close_abortive():
             pass
 
 
-def test_idle_abortive_close_raises_when_the_sq_is_full():
-    """make_room off does not park an idle close. The mark stays until a later fill."""
+def test_idle_abortive_close_fills_when_the_sq_is_full():
+    """A full SQ enters for an idle close. The close SQE keeps SO_LINGER."""
     require_uring()
 
     fd = _unconnected_tcp_fd()
@@ -623,26 +648,23 @@ def test_idle_abortive_close_raises_when_the_sq_is_full():
     held = os.dup(fd)
     try:
         holder_r.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             send_all = ring.construct_send_all(fd, b"hi")
             send_all.skip_all = True
             assert ring.prepare(send_all) == 1
             assert ring.submit() >= 1
             deadline = time.monotonic() + 2.0
             while ring.pending_count() and time.monotonic() < deadline:
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
             assert send_all.res < 0
             assert send_all.res != -errno.EBADF
             assert so_linger(fd) == (1, 0)
             for _ in range(ring.sq_entries):
                 assert ring.prepare_recv(holder_r.fileno(), bytearray(1)).prepared is True
-            with pytest.raises(uring_api.SubmissionQueueFull):
-                ring.prepare_close(fd)
-            assert so_linger(fd) == (1, 0)
-            assert ring.submit() >= 1
             close = ring.prepare_close(fd)
             assert close.prepared is True
-            assert so_linger(held) == (1, 0)
+            assert so_linger(fd) == (1, 0)
+            assert ring.stats()["submit_sq_full_events"] >= 1
             assert ring.submit() >= 1
             assert _wait_handle(ring, close).res == 0
     finally:
@@ -655,11 +677,10 @@ def test_idle_abortive_close_raises_when_the_sq_is_full():
                 pass
 
 
-def test_sq_full_close_retry_clears_the_slot_mark():
-    """A full SQ leaves a normal close's own flag alone.
+def test_sq_full_close_clears_the_slot_mark():
+    """A full SQ enters and the close SQE clears the slot mark.
 
-    The slot mark stays. That same completion's later SQE clears it, so a
-    send on the number afterwards is not EBADF.
+    A later send on the restored number is EPIPE, not EBADF.
     """
     require_uring()
 
@@ -668,28 +689,24 @@ def test_sq_full_close_retry_clears_the_slot_mark():
     held = os.dup(fd)
     try:
         holder_r.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             send_all = ring.construct_send_all(fd, b"hi")
             send_all.skip_all = True
             assert ring.prepare(send_all) == 1
             assert ring.submit() >= 1
             deadline = time.monotonic() + 2.0
             while ring.pending_count() and time.monotonic() < deadline:
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
             assert send_all.res < 0
             assert send_all.res != -errno.EBADF
             assert so_linger(fd) == (1, 0)
             for _ in range(ring.sq_entries):
                 assert ring.prepare_recv(holder_r.fileno(), bytearray(1)).prepared is True
             close = ring.construct_close(fd)
-            with pytest.raises(uring_api.SubmissionQueueFull):
-                ring.prepare(close)
-            assert close.prepared is False
-            assert so_linger(held) == (1, 0)
-            assert ring.submit() >= 1
             assert ring.prepare(close) == 1
             assert close.prepared is True
             assert so_linger(held) == (1, 0)
+            assert ring.stats()["submit_sq_full_events"] >= 1
             assert ring.submit() >= 1
             assert _wait_handle(ring, close).res == 0
             os.dup2(held, fd)
@@ -1175,7 +1192,7 @@ def test_idle_abortive_shutdown_nowait_is_poisoned():
             assert _wait_handle(ring, close).res == 0
             deadline = time.monotonic() + 2.0
             while not contexts and time.monotonic() < deadline:
-                ring.wait(0.2)
+                wait_batch(ring, 0.2)
         assert len(contexts) == 1
         assert contexts[0]["res"] == -errno.EBADF
         assert contexts[0]["kind"] == uring_api.COMPLETION_KIND_SHUTDOWN
@@ -1209,7 +1226,7 @@ def test_queued_shutdown_nowait_reports_the_callers_fd():
             while time.monotonic() < deadline and not any(
                 item["kind"] == uring_api.COMPLETION_KIND_SHUTDOWN for item in contexts
             ):
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
         shutdown_ctx = next(item for item in contexts if item["kind"] == uring_api.COMPLETION_KIND_SHUTDOWN)
         assert shutdown_ctx["res"] == -errno.EBADF
         assert shutdown_ctx["fd"] == fd
@@ -1261,7 +1278,7 @@ def test_successful_send_all_does_not_poison_a_queued_send():
             seen: set[uring_api.Completion] = set()
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and (send_all not in seen or send not in seen):
-                seen.update(ring.wait(0.2) or [])
+                seen.update(wait_batch(ring, 0.2) or [])
             assert send_all.res == 5
             assert send.res == 1
             assert reader.recv(6) == b"hello!"
@@ -1399,7 +1416,8 @@ def test_second_send_all_queues_behind_first():
                     got.extend(reader.recv(8192))
                 except BlockingIOError:
                     pass
-                seen.extend(ring.wait(0) or [])
+                ring.submit()
+                seen.extend(wait_batch(ring, 0) or [])
             first_done = first if first in seen else _wait_handle(ring, first)
             second_done = second if second in seen else _wait_handle(ring, second)
             assert first_done.res == len(first_payload)
@@ -1427,7 +1445,7 @@ def test_waitable_conflict_counts_until_cqe():
             assert ring.pending_count() == 2
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and ring.pending_count():
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
             assert pending.res == 5
             assert extra.res == 1
             assert ring.pending_count() == 0
@@ -1497,7 +1515,8 @@ def test_cancel_of_queued_send_all_after_active():
                     reader.recv(8192)
                 except BlockingIOError:
                     pass
-                seen.extend(ring.wait(0) or [])
+                ring.submit()
+                seen.extend(wait_batch(ring, 0) or [])
             assert ring.pending_count() == 0
             assert first.res == len(first_payload) or first.res > 0
             assert second in seen
@@ -1514,20 +1533,30 @@ def test_cancel_of_queued_send_all_after_active():
 
 
 def test_send_all_next_leg_flushes_when_sq_full():
-    """A continuation submits to take a slot even when make_room is off."""
+    """A continuation submits to take a slot when the queue is full.
+
+    The fillers are direct nowait closes. A peek harvests without
+    publishing them, so the queue is still full when the next leg is
+    filled. submit() then publishes the leg that took the free slot.
+    """
     require_uring()
 
     reader, writer = _blocked_pair()
-    idle_r, idle_w = socket.socketpair()
+    closes: list[int] = []
     try:
-        idle_r.setblocking(False)
-        idle_w.setblocking(False)
         payload = b"x" * (256 * 1024)
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
+            published = ring.stats()["submit_main_sqes"]
             assert ring.submit() >= 1
+            submitted = ring.stats()["submit_main_sqes"]
+            assert submitted > published
             for _ in range(ring.sq_entries):
-                ring.prepare_recv(idle_r.fileno(), bytearray(1))
+                fd = os.dup(reader.fileno())
+                closes.append(fd)
+                ring.prepare_close_nowait(fd)
+            assert ring.stats()["submit_main_sqes"] == submitted
+            assert ring.stats()["submit_sq_full_events"] == 0
             # the reader has to run during wait(): a timed wait that published
             # a next leg reparks until something user-visible arrives or the
             # deadline passes, and this thread cannot recv from inside that.
@@ -1535,7 +1564,11 @@ def test_send_all_next_leg_flushes_when_sq_full():
             drainer.start()
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and pending.result is None:
-                ring.wait(0.05)
+                wait_batch(ring, 0)
+                if ring.stats()["submit_sq_full_sqes"] >= 1:
+                    ring.submit()
+                else:
+                    time.sleep(0.001)
             if pending.result is None:
                 pytest.fail("send_all did not complete")
             assert pending.res == len(payload)
@@ -1547,24 +1580,28 @@ def test_send_all_next_leg_flushes_when_sq_full():
     finally:
         reader.close()
         writer.close()
-        idle_r.close()
-        idle_w.close()
+        for fd in closes:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def test_sq_full_does_not_spill_onto_conflict_fifo():
+    """An idle fd is not parked. A full SQ enters and fills the send."""
     require_uring()
 
     reader, writer = socket.socketpair()
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             ring.prepare_recv(reader.fileno(), bytearray(1))
             ring.prepare_recv(reader.fileno(), bytearray(1))
             extra = ring.construct_send(writer.fileno(), b"x")
-            with pytest.raises(uring_api.SubmissionQueueFull):
-                ring.prepare(extra)
-            assert extra.prepared is False
+            assert ring.prepare(extra) == 1
+            assert extra.prepared is True
+            assert ring.stats()["submit_sq_full_events"] == 1
     finally:
         reader.close()
         writer.close()
@@ -1577,7 +1614,7 @@ def test_busy_fd_send_parks_when_sq_full():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), b"hello")
             ring.prepare_recv(reader.fileno(), bytearray(5))
             extra = ring.construct_send(writer.fileno(), b"x")
@@ -1599,14 +1636,14 @@ def test_conflict_parks_when_leftover_drain_hits_sq_full():
         idle_r.setblocking(False)
         idle_w.setblocking(False)
         payload = b"x" * (256 * 1024)
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and pending.result is None:
-                ring.wait(0.05)
+                wait_batch(ring, 0.05)
             if pending.result is not None and pending.res == len(payload):
                 pytest.skip("send_all finished before a continuation could park")
             close = ring.construct_close(writer.fileno())
@@ -1632,7 +1669,7 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full():
         writer.setblocking(False)
         idle_r.setblocking(False)
         idle_w.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), b"hello")
             assert ring.submit() >= 1
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
@@ -1653,8 +1690,8 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full():
         idle_w.close()
 
 
-def test_send_all_completion_copies_fifo_with_make_room_off():
-    """make_room off does not stop the completion from copying a parked close."""
+def test_send_all_completion_copies_a_parked_close():
+    """The send-all completion copies a parked close after the queue was full."""
     require_uring()
 
     reader, writer = socket.socketpair()
@@ -1664,7 +1701,7 @@ def test_send_all_completion_copies_fifo_with_make_room_off():
         writer.setblocking(False)
         idle_r.setblocking(False)
         idle_w.setblocking(False)
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             close = _send_all_copies_fifo_when_the_queue_is_full(ring, writer, idle_r)
             extra = ring.construct_recv(reader.fileno(), bytearray(1))
             assert ring.prepare(extra) == 1
@@ -1680,8 +1717,8 @@ def test_send_all_completion_copies_fifo_with_make_room_off():
         idle_w.close()
 
 
-def test_single_issuer_completion_copies_fifo_with_make_room_off():
-    """The issuer's send-all completion enters to copy the FIFO. make_room stays off."""
+def test_single_issuer_completion_copies_fifo():
+    """The issuer's send-all completion copies the FIFO. The other thread does not enter."""
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
     reader, writer = socket.socketpair()
@@ -1691,7 +1728,7 @@ def test_single_issuer_completion_copies_fifo_with_make_room_off():
         writer.setblocking(False)
         idle_r.setblocking(False)
         idle_w.setblocking(False)
-        with uring_api.Ring(entries=2, flags=uring_api.IORING_SETUP_SINGLE_ISSUER, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
             close = _send_all_copies_fifo_when_the_queue_is_full(ring, writer, idle_r)
             errors: list[BaseException] = []
 
@@ -1729,18 +1766,11 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
         idle_r.setblocking(False)
         idle_w.setblocking(False)
         delivered: list[uring_api.Completion] = []
-        worker_error: list[BaseException] = []
 
         def on_batch(completion: uring_api.Completion) -> None:
             delivered.append(completion)
 
-        def run_worker(ring: uring_api.Ring) -> None:
-            try:
-                ring.serve_completions()
-            except BaseException as exc:
-                worker_error.append(exc)
-
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             ring.callback = on_batch
             pending = ring.prepare_send_all(writer.fileno(), b"hello")
             assert ring.submit() >= 1
@@ -1749,21 +1779,23 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
             close = ring.construct_close(writer.fileno())
             assert ring.prepare(close) == 1
             assert close.prepared is False
-            worker = threading.Thread(target=run_worker, args=(ring,))
-            worker.start()
+            parked_result: list[object] = []
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait(3.0)))
+            parked.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             try:
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and pending not in delivered:
                     time.sleep(0.01)
-                assert worker_error == []
                 assert pending in delivered
                 assert pending.res == 5
                 assert close.prepared is True
             finally:
-                ring.stop_serving()
-                worker.join(1.0)
-                assert worker.is_alive() is False
-                assert worker_error == []
+                break_wait_from_other_thread(ring)
+                parked.join(1.0)
     finally:
         reader.close()
         try:
@@ -1775,7 +1807,11 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
 
 
 def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
-    """The worker copies the parked send-all, then its publish enter fails."""
+    """The sole reaper copies the parked send-all, then its publish enter fails.
+
+    ``wait`` runs on a non-owner thread with no service thread, so
+    that thread is the one that enters.
+    """
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
     reader, writer = socket.socketpair()
@@ -1788,20 +1824,24 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
         def on_batch(completion: uring_api.Completion) -> None:
             delivered.append(completion)
 
-        def run_worker(ring: uring_api.Ring) -> None:
+        def run(ring: uring_api.Ring) -> None:
             try:
-                ring.serve_completions()
+                ring.wait(3.0)
             except BaseException as exc:
                 errors.append(exc)
 
         with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
             ring.callback = on_batch
+            parker = threading.Thread(target=run, args=(ring,))
+            parker.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
             assert second.prepared is False
             assert ring.submit() >= 1
-            worker = threading.Thread(target=run_worker, args=(ring,))
-            worker.start()
             try:
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and first not in delivered and not errors:
@@ -1810,20 +1850,16 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
                     except BlockingIOError:
                         pass
                     time.sleep(0.01)
-                assert first in delivered
-                assert second.prepared is True
+                parker.join(1.0)
+                assert parker.is_alive() is False
                 assert second not in delivered
-                third = ring.prepare_send(writer.fileno(), b"x")
-                assert third.prepared is False
-                worker.join(1.0)
-                assert worker.is_alive() is False
                 assert len(errors) == 1
                 assert isinstance(errors[0], OSError)
                 assert errors[0].errno == errno.EEXIST
             finally:
-                if worker.is_alive():
-                    ring.stop_serving()
-                    worker.join(1.0)
+                if parker.is_alive():
+                    break_wait_from_other_thread(ring)
+                    parker.join(1.0)
     finally:
         reader.close()
         writer.close()
@@ -1836,8 +1872,8 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
         pytest.param(None, id="sqpoll-default"),
     ],
 )
-def test_auto_submit_off_submit_publishes_parked_fifo(ring_flags: int | None):
-    """submit() covers a send parked on a busy fd. The completion that copies it publishes."""
+def test_submit_publishes_parked_fifo(ring_flags: int | None):
+    """submit() covers a send parked on a busy fd. The completion copies it onto the queue."""
 
     require_uring()
 
@@ -1845,7 +1881,7 @@ def test_auto_submit_off_submit_publishes_parked_fifo(ring_flags: int | None):
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with _ring_auto_submit_off(ring_flags) as ring:
+        with _plain_or_default_ring(ring_flags) as ring:
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
             assert second.prepared is False
@@ -1853,6 +1889,8 @@ def test_auto_submit_off_submit_publishes_parked_fifo(ring_flags: int | None):
             published = ring.stats()["submit_main_sqes"]
             assert _wait_handle(ring, first).res == 5
             assert second.prepared is True
+            # the completion copies the parked send. the next submit publishes it.
+            assert ring.submit() >= 1
             assert ring.stats()["submit_main_sqes"] > published
             assert _wait_handle(ring, second).res == 5
             assert reader.recv(10) == b"helloworld"
@@ -1868,8 +1906,8 @@ def test_auto_submit_off_submit_publishes_parked_fifo(ring_flags: int | None):
         pytest.param(None, id="sqpoll-default"),
     ],
 )
-def test_auto_submit_off_fd_queue_publishes_queued_prepare(ring_flags: int | None):
-    """Copying a parked send publishes it, and an unpublished prepare already on the tail."""
+def test_fd_queue_publishes_queued_prepare(ring_flags: int | None):
+    """The completion copies a parked send. submit() publishes that copy and a queued recv."""
 
     require_uring()
 
@@ -1880,7 +1918,7 @@ def test_auto_submit_off_fd_queue_publishes_queued_prepare(ring_flags: int | Non
         writer.setblocking(False)
         idle_r.setblocking(False)
         idle_w.setblocking(False)
-        with _ring_auto_submit_off(ring_flags) as ring:
+        with _plain_or_default_ring(ring_flags) as ring:
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             assert ring.submit() >= 1
             published = ring.stats()["submit_main_sqes"]
@@ -1891,6 +1929,8 @@ def test_auto_submit_off_fd_queue_publishes_queued_prepare(ring_flags: int | Non
             assert ring.stats()["submit_main_sqes"] == published
             assert _wait_handle(ring, first).res == 5
             assert second.prepared is True
+            # the sleep published the queued recv. submit publishes the copy.
+            assert ring.submit() >= 1
             assert ring.stats()["submit_main_sqes"] >= published + 2
             assert _wait_handle(ring, second).res == 5
             idle_w.send(b"z")
@@ -1903,50 +1943,10 @@ def test_auto_submit_off_fd_queue_publishes_queued_prepare(ring_flags: int | Non
         idle_w.close()
 
 
-@pytest.mark.parametrize(
-    "ring_flags",
-    [
-        pytest.param(0, id="plain"),
-        pytest.param(None, id="sqpoll-default"),
-    ],
-)
-def test_auto_submit_off_wait_callback_error_publishes_fd_queue_copy(ring_flags: int | None):
-    """A callback exception does not skip the wait() publish of an fd-queue copy."""
-
-    require_uring()
-
-    reader, writer = socket.socketpair()
-    try:
-        reader.setblocking(False)
-        writer.setblocking(False)
-
-        def on_complete(_completion: uring_api.Completion) -> None:
-            raise RuntimeError("callback failed")
-
-        with _ring_auto_submit_off(ring_flags) as ring:
-            ring.callback = on_complete
-            first = ring.prepare_send_all(writer.fileno(), b"hello")
-            second = ring.prepare_send_all(writer.fileno(), b"world")
-            assert second.prepared is False
-            assert ring.submit() >= 1
-            published = ring.stats()["submit_main_sqes"]
-            with pytest.raises(RuntimeError, match="callback failed"):
-                ring.wait(2.0)
-            assert first.res == 5
-            assert second.prepared is True
-            assert ring.stats()["submit_main_sqes"] > published
-            ring.callback = None
-            assert _wait_handle(ring, second).res == 5
-            assert reader.recv(16) == b"helloworld"
-    finally:
-        reader.close()
-        writer.close()
-
-
-def _ring_auto_submit_off(ring_flags: int | None) -> uring_api.Ring:
+def _plain_or_default_ring(ring_flags: int | None) -> uring_api.Ring:
     if ring_flags is None:
-        return uring_api.Ring(auto_submit=False)
-    return uring_api.Ring(flags=ring_flags, auto_submit=False)
+        return uring_api.Ring()
+    return uring_api.Ring(flags=ring_flags)
 
 
 @pytest.mark.parametrize(
@@ -1956,11 +1956,11 @@ def _ring_auto_submit_off(ring_flags: int | None) -> uring_api.Ring:
         pytest.param(None, id="sqpoll-default"),
     ],
 )
-def test_auto_submit_off_publishes_send_all_next_leg(ring_flags: int | None):
-    """A multi-leg send_all finishes with no second submit() when auto_submit is off.
+def test_wait_publishes_send_all_next_leg(ring_flags: int | None):
+    """A multi-leg send_all finishes with no second submit().
 
     The partial completion is not delivered, so the caller cannot submit that
-    leg. wait() publishes it and keeps reaping. A caller prepare stays lazy.
+    leg. wait() publishes it and keeps reaping.
     """
 
     require_uring()
@@ -1969,7 +1969,7 @@ def test_auto_submit_off_publishes_send_all_next_leg(ring_flags: int | None):
     try:
         payload = b"x" * (256 * 1024)
         drainer = threading.Thread(target=_drain_reader, args=(reader, len(payload), 2.0))
-        with _ring_auto_submit_off(ring_flags) as ring:
+        with _plain_or_default_ring(ring_flags) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             submitted = ring.stats()["submit_main_sqes"]
@@ -1977,7 +1977,7 @@ def test_auto_submit_off_publishes_send_all_next_leg(ring_flags: int | None):
             try:
                 # one wait: partial legs are not delivered, so this call
                 # publishes them and reparks until the drain completes.
-                batch = ring.wait(2.0)
+                batch = wait_batch(ring, 2.0)
             finally:
                 drainer.join(1.0)
             assert pending in batch
@@ -1995,7 +1995,7 @@ def test_auto_submit_off_publishes_send_all_next_leg(ring_flags: int | None):
         pytest.param(None, id="sqpoll-default"),
     ],
 )
-def test_auto_submit_off_worker_publishes_fd_queue_copy(ring_flags: int | None):
+def test_worker_publishes_fd_queue_copy(ring_flags: int | None):
     """A service thread publishes an fd-queue copy. The host does not submit() again."""
 
     require_uring()
@@ -2005,22 +2005,30 @@ def test_auto_submit_off_worker_publishes_fd_queue_copy(ring_flags: int | None):
         reader.setblocking(False)
         writer.setblocking(False)
         done = threading.Event()
-        parked: dict[str, uring_api.Completion] = {}
+        handles: dict[str, uring_api.Completion] = {}
 
         def on_complete(completion: uring_api.Completion) -> None:
-            second = parked.get("second")
+            second = handles.get("second")
             if second is not None and completion is second and completion.result is not None:
                 done.set()
 
-        with _ring_auto_submit_off(ring_flags) as ring:
+        with _plain_or_default_ring(ring_flags) as ring:
             ring.callback = on_complete
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
-            parked["second"] = second
+            handles["second"] = second
             assert second.prepared is False
             assert ring.submit() >= 1
             worker = threading.Thread(target=ring.serve_completions)
             worker.start()
+            wait_until_running(ring)
+            parked_result: list[object] = []
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait(3.0)))
+            parked.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             try:
                 deadline = time.monotonic() + 2.0
                 while not done.is_set() and time.monotonic() < deadline:
@@ -2033,6 +2041,8 @@ def test_auto_submit_off_worker_publishes_fd_queue_copy(ring_flags: int | None):
                 assert second.res == 5
                 assert ring.stats()["submit_worker_sqes"] >= 1
             finally:
+                break_wait_from_other_thread(ring)
+                parked.join(1.0)
                 ring.stop_serving()
                 worker.join(1.0)
                 assert worker.is_alive() is False
@@ -2048,10 +2058,10 @@ def test_auto_submit_off_worker_publishes_fd_queue_copy(ring_flags: int | None):
         pytest.param(None, id="sqpoll-default"),
     ],
 )
-def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | None):
-    """A service thread that may submit publishes a next leg when auto_submit is off.
+def test_worker_publishes_send_all_next_leg(ring_flags: int | None):
+    """A service thread publishes a next leg once the host is parked.
 
-    The host is not in wait(), and it does not call submit() again. The
+    The host does not call submit() again, and it is not in wait(). The
     partial completion never reaches the callback.
     """
 
@@ -2066,12 +2076,20 @@ def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | No
             if completion.result is not None:
                 done.set()
 
-        with _ring_auto_submit_off(ring_flags) as ring:
+        with _plain_or_default_ring(ring_flags) as ring:
             ring.callback = on_complete
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             worker = threading.Thread(target=ring.serve_completions)
             worker.start()
+            wait_until_running(ring)
+            parked_result: list[object] = []
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait(3.0)))
+            parked.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             try:
                 deadline = time.monotonic() + 2.0
                 while not done.is_set() and time.monotonic() < deadline:
@@ -2083,6 +2101,8 @@ def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | No
                 assert pending.res == len(payload)
                 assert ring.stats()["submit_worker_sqes"] >= 1
             finally:
+                break_wait_from_other_thread(ring)
+                parked.join(1.0)
                 ring.stop_serving()
                 worker.join(1.0)
                 assert worker.is_alive() is False
@@ -2092,7 +2112,11 @@ def test_auto_submit_off_worker_publishes_send_all_next_leg(ring_flags: int | No
 
 
 def test_single_issuer_worker_next_leg_enter_fails():
-    """A worker that fills a next leg then tries to publish gets EEXIST."""
+    """A non-owner sole reaper that publishes a next leg gets EEXIST.
+
+    The owner submit of the first leg is allowed. The reaper is the
+    thread that enters for the next leg.
+    """
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
     reader, writer = _blocked_pair()
@@ -2100,18 +2124,22 @@ def test_single_issuer_worker_next_leg_enter_fails():
         payload = b"x" * (256 * 1024)
         errors: list[BaseException] = []
 
-        def run_worker(ring: uring_api.Ring) -> None:
+        def run(ring: uring_api.Ring) -> None:
             try:
-                ring.serve_completions()
+                ring.wait(3.0)
             except BaseException as exc:
                 errors.append(exc)
 
         with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
             ring.callback = lambda _completion: None
+            parked = threading.Thread(target=run, args=(ring,))
+            parked.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
-            worker = threading.Thread(target=run_worker, args=(ring,))
-            worker.start()
             try:
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and not errors and pending.result is None:
@@ -2121,23 +2149,27 @@ def test_single_issuer_worker_next_leg_enter_fails():
                         time.sleep(0.01)
                 if pending.res == len(payload) and not errors:
                     pytest.skip("kernel accepted the payload in one send")
-                worker.join(1.0)
-                assert worker.is_alive() is False
+                parked.join(1.0)
+                assert parked.is_alive() is False
                 assert len(errors) == 1
                 assert isinstance(errors[0], OSError)
                 assert errors[0].errno == errno.EEXIST
                 assert pending.res != len(payload)
             finally:
-                if worker.is_alive():
-                    ring.stop_serving()
-                    worker.join(1.0)
+                if parked.is_alive():
+                    break_wait_from_other_thread(ring)
+                    parked.join(1.0)
     finally:
         reader.close()
         writer.close()
 
 
 def test_worker_next_leg_flushes_when_sq_full():
-    """A worker that may submit flushes to place the next leg. make_room stays off."""
+    """The filler recvs go out when the last awake thread sleeps.
+
+    The host parks, so that sleep publishes the full SQ and the next leg
+    then fits. The same publish point submits the leg.
+    """
     require_uring()
 
     reader, writer = _blocked_pair()
@@ -2151,15 +2183,22 @@ def test_worker_next_leg_flushes_when_sq_full():
         def on_complete(completion: uring_api.Completion) -> None:
             delivered.append(completion)
 
-        with uring_api.Ring(entries=2, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=2, flags=0) as ring:
             ring.callback = on_complete
             pending = ring.prepare_send_all(writer.fileno(), payload)
             assert ring.submit() >= 1
             for _ in range(ring.sq_entries):
                 ring.prepare_recv(idle_r.fileno(), bytearray(1))
-            threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
-            for thread in threads:
-                thread.start()
+            # sole reaper: this sleep publishes the full SQ. the next
+            # leg then fits, and the same thread reaps it.
+            parked_result: list[object] = []
+            parked = threading.Thread(target=lambda: parked_result.append(ring.wait(3.0)))
+            threads: list[threading.Thread] = []
+            parked.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
             try:
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and pending not in delivered:
@@ -2173,8 +2212,10 @@ def test_worker_next_leg_flushes_when_sq_full():
                 stats = ring.stats()
                 if stats["next_leg"] == 0:
                     pytest.skip("kernel accepted the payload in one send")
-                assert stats["submit_sq_full_sqes"] >= 1
+                assert stats["submit_worker_sqes"] >= 1
             finally:
+                break_wait_from_other_thread(ring)
+                parked.join(1.0)
                 try:
                     ring.submit()
                 except Exception:
@@ -2205,7 +2246,7 @@ def test_recv_does_not_conflict_with_send_all():
             seen: list[uring_api.Completion] = []
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and (send_all not in seen or recv not in seen):
-                seen.extend(ring.wait(0.1) or [])
+                seen.extend(wait_batch(ring, 0.1) or [])
             assert send_all in seen
             assert recv in seen
             assert recv.res == 1

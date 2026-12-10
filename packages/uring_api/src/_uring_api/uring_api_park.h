@@ -22,7 +22,7 @@ void stage_a_copy_abortive(UringApiRing *self, UringApiCompletion *completion, i
  * An idle slot is freed. Caller holds the ring CS. */
 void stage_a_discharge_close(UringApiRing *self, UringApiCompletion *completion);
 /* Copy until the next send_all is active or the FIFO is empty. A full SQ
- * enters. make_room is not consulted. 0 drained, -1 making room failed. */
+ * always enters. 0 drained, -1 making room failed. */
 int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot);
 
 #endif

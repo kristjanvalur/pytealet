@@ -2708,7 +2708,7 @@ class UringProactor(ProactorBase):
 
     Default mode starts Python completion service threads that call
     ``ring.serve_completions()`` and deliver via ``Ring.callback``. Sync
-    ``wait()`` parks on ``ring.wait_idle()`` until workers deliver and
+    ``wait()`` parks on ``ring.wait()`` until workers deliver and
     ``wake_wait()`` → ``ring.break_wait()`` opens that park. Async
     ``wait_async()`` parks on an ``EventWakeupManager`` (same shape as
     ``ThreadedSelectorProactor``) — workers already own CQ reaping, so the
@@ -2774,7 +2774,7 @@ class UringProactor(ProactorBase):
         self._provided_buffers_supported = bool(self._capabilities.get("IORING_BUF_RING", False))
         # inline: driver thread reaps via ring.wait() (callback delivers in-process).
         # threaded: workers serve_completions() → same callback off the driver;
-        # driver parks on ring.wait_idle() until wake_wait → break_wait.
+        # driver parks on ring.wait() until wake_wait → break_wait.
         self._inline_completions = completion_threads == 0
         # threaded async wait only: workers own CQ; EventWakeupManager mirrors
         # ThreadedSelectorProactor (no ring.wait on an executor thread).
@@ -3042,7 +3042,7 @@ class UringProactor(ProactorBase):
     def wake_wait(self) -> None:
         """Unblock sync ``wait`` and threaded async ``wait_async``.
 
-        Always calls ``ring.break_wait()``: opens ``wait_idle`` (threaded sync)
+        Always calls ``ring.break_wait()``: opens the threaded ``ring.wait()``
         or submits an internal NOP when completion service is idle (inline
         ``ring.wait()`` on an empty CQ). With service workers the NOP is
         skipped. Threaded mode also signals ``EventWakeupManager`` for
@@ -3060,21 +3060,23 @@ class UringProactor(ProactorBase):
     def _wait_inline(self, deadline: float | None = None) -> None:
         """Block in ``ring.wait``; delivery runs via the registered ring callback.
 
-        ``ring.wait`` flushes prepared SQEs itself when this thread may submit
-        and ``sq_waitable`` is set. A cancel sets that bit unless it is nowait
-        and the target is a ``recv_multishot`` with ``no_deliver_multi``.
-        No separate ``ring.submit()`` before wait.
+        A blocking ``ring.wait`` publishes prepared SQEs when it sleeps.
+        ``ring.wait(0)`` does not. A zero deadline submits first, then peeks,
+        so a prepared recv or cancel enters without a caller ``submit()``.
 
         Wait after ``close()`` is undefined (misuse), not a recovery path.
         Submit methods likewise skip ``_check_open()``; the closed ring fails.
         """
 
-        # deadline==0: one non-blocking harvest (selector wait(0) analogue)
-        # callback mode: wait delivers non-empty batches and returns None
-        self._ring.wait(self._timeout_until_deadline(deadline))
+        # deadline==0: one non-blocking harvest (selector wait(0) analogue).
+        # the ring peek does not publish, so flush before it.
+        timeout = self._timeout_until_deadline(deadline)
+        if timeout == 0:
+            self._ring.submit()
+        self._ring.wait(timeout)
 
     def _wait_workers(self, deadline: float | None = None) -> None:
-        """Park on ``ring.wait_idle`` while completion workers own CQ reaping.
+        """Park on ``ring.wait`` while completion workers own CQ reaping.
 
         The ring idle park allows many ``wake_wait`` / ``break_wait`` signallers
         but only one concurrent waiter — the proactor driver. Do not park a
@@ -3103,7 +3105,7 @@ class UringProactor(ProactorBase):
         self._ring.note_driver_waiting(True)
         try:
             self._ring.submit()
-            self._ring.wait_idle(timeout)
+            self._ring.wait(timeout)
         finally:
             self._ring.note_driver_waiting(False)
 
@@ -3115,7 +3117,7 @@ class UringProactor(ProactorBase):
 
         When wait runs on an executor under SINGLE_ISSUER, that thread cannot
         flush — publish on the issuer here before hopping. Same-thread
-        ``wait(0)`` relies on ``ring.wait``'s own flush.
+        ``wait(0)`` submits in ``_wait_inline`` before the peek.
         """
 
         if deadline == 0:
@@ -3734,7 +3736,7 @@ class UringProactor(ProactorBase):
             assert type(op) is tuple
             _run_cqe_handler(completion, op)
             delivered = True
-        # threaded mode: workers deliver off the driver; open wait_idle via break_wait.
+        # threaded mode: workers deliver off the driver; open wait via break_wait.
         # inline mode: the driver is already inside wait() processing this CQE.
         if not self._inline_completions and not delivered and not self.has_pending_operations():
             self.wake_wait()

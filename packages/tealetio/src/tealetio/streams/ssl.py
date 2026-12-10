@@ -621,8 +621,12 @@ class SSLStream:
                 self._read_cond.notify_all()
 
     def _read_some(self, n: int) -> bytes:
+        def read_bytes(size: int) -> bytes:
+            # one int argument selects the bytes overload of SSLObject.read
+            return self._sslobj.read(size)
+
         try:
-            data = self._retry(self._sslobj.read, n)
+            data = self._retry(read_bytes, n)
         except ssl.SSLZeroReturnError:
             self._tls_eof = True
             self._flush_outgoing()

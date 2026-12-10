@@ -8,7 +8,6 @@
 #include "uring_api_construct.h"
 #include "uring_api_core.h"
 #include "uring_api_dispatch.h"
-#include "uring_api_idle.h"
 #include "uring_api_prepare.h"
 #include "uring_api_ring.h"
 
@@ -153,53 +152,9 @@ int UringApiCapi_RingPoll(PyObject *ring, double timeout, int *ready) {
         PyErr_SetString(PyExc_ValueError, "ready must not be NULL");
         return -1;
     }
-    if (timeout < 0.0) {
-        timeout_kind = URING_API_WAIT_BLOCKING;
-    } else if (timeout == 0.0) {
-        timeout_kind = URING_API_WAIT_PEEK;
-    } else {
-        timeout_value.tv_sec = (long long)timeout;
-        timeout_value.tv_nsec = (long long)((timeout - (double)timeout_value.tv_sec) * 1000000000.0);
-        if (timeout_value.tv_nsec < 0) {
-            timeout_value.tv_nsec = 0;
-        }
-        if (timeout_value.tv_nsec > 999999999) {
-            timeout_value.tv_nsec = 999999999;
-        }
-        timeout_kind = URING_API_WAIT_TIMEOUT;
-    }
+    timeout_kind = uring_api_timeout_kind_from_seconds(timeout, &timeout_value);
     return UringApiRing_poll_impl((UringApiRing *)ring, timeout_kind,
                                   timeout_kind == URING_API_WAIT_TIMEOUT ? &timeout_value : NULL, ready);
-}
-
-int UringApiCapi_RingWaitIdle(PyObject *ring, double timeout, int *signaled) {
-    UringApiRing *self;
-    const double *timeout_ptr;
-
-    if (!ring_type_check(ring)) {
-        return -1;
-    }
-    if (!signaled) {
-        PyErr_SetString(PyExc_ValueError, "signaled must not be NULL");
-        return -1;
-    }
-    self = (UringApiRing *)ring;
-    if (!self->initialized) {
-        PyErr_SetString(PyExc_RuntimeError, "ring is closed");
-        return -1;
-    }
-    if (timeout < 0.0) {
-        timeout_ptr = NULL;
-    } else {
-        timeout_ptr = &timeout;
-    }
-    int waited = UringApiIdlePark_wait(&self->idle, timeout_ptr);
-
-    if (waited < 0) {
-        return -1;
-    }
-    *signaled = waited;
-    return 0;
 }
 
 int UringApiCapi_RingRunning(PyObject *ring) {
@@ -217,28 +172,24 @@ int UringApiCapi_RingBreakWait(PyObject *ring) {
 }
 
 PyObject *UringApiCapi_RingWait(PyObject *ring, double timeout) {
+    UringApiRing *self;
     struct __kernel_timespec timeout_value;
-    PyObject *ready;
+    int timeout_kind;
 
     if (!ring_type_check(ring)) {
         return NULL;
     }
-    if (timeout < 0.0) {
-        ready = UringApiRing_wait_impl((UringApiRing *)ring, URING_API_WAIT_BLOCKING, NULL);
-    } else if (timeout == 0.0) {
-        ready = UringApiRing_wait_impl((UringApiRing *)ring, URING_API_WAIT_PEEK, NULL);
-    } else {
-        timeout_value.tv_sec = (long long)timeout;
-        timeout_value.tv_nsec = (long long)((timeout - (double)timeout_value.tv_sec) * 1000000000.0);
-        if (timeout_value.tv_nsec < 0) {
-            timeout_value.tv_nsec = 0;
-        }
-        if (timeout_value.tv_nsec > 999999999) {
-            timeout_value.tv_nsec = 999999999;
-        }
-        ready = UringApiRing_wait_impl((UringApiRing *)ring, URING_API_WAIT_TIMEOUT, &timeout_value);
+    self = (UringApiRing *)ring;
+    if (!self->initialized) {
+        PyErr_SetString(PyExc_RuntimeError, "ring is closed");
+        return NULL;
     }
-    return UringApiRing_wait_finish_with_optional_delivery((UringApiRing *)ring, ready);
+    timeout_kind = uring_api_timeout_kind_from_seconds(timeout, &timeout_value);
+    if (UringApiRing_wait_impl(self, timeout_kind, timeout_kind == URING_API_WAIT_TIMEOUT ? &timeout_value : NULL) <
+        0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
 }
 
 int UringApiCapi_RingSetCallback(PyObject *ring, PyObject *callback) {
@@ -330,30 +281,6 @@ int UringApiCapi_RingSubmit(PyObject *ring, int *submitted) {
     if (submitted) {
         *submitted = count;
     }
-    return 0;
-}
-
-int UringApiCapi_RingAutoSubmit(PyObject *ring, int *value) {
-    if (!ring_type_check(ring)) {
-        return -1;
-    }
-    if (!value) {
-        PyErr_SetString(PyExc_ValueError, "value output pointer is required");
-        return -1;
-    }
-    *value = ((UringApiRing *)ring)->submission_policy.auto_submit ? 1 : 0;
-    return 0;
-}
-
-int UringApiCapi_RingMakeRoom(PyObject *ring, int *value) {
-    if (!ring_type_check(ring)) {
-        return -1;
-    }
-    if (!value) {
-        PyErr_SetString(PyExc_ValueError, "value output pointer is required");
-        return -1;
-    }
-    *value = ((UringApiRing *)ring)->submission_policy.make_room ? 1 : 0;
     return 0;
 }
 

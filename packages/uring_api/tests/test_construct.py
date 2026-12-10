@@ -10,7 +10,7 @@ import tempfile
 
 import pytest
 from conftest import require_uring_capability
-from helpers import connect_to_listener, require_uring, wait_one, wait_one_data
+from helpers import connect_to_listener, require_uring, wait_batch, wait_one, wait_one_data
 
 import uring_api
 
@@ -30,7 +30,7 @@ def test_construct_send_is_not_kernel_visible_until_prepare():
             assert pending.prepared is False
 
             # no SQE yet: wait times out and the peer has nothing
-            assert ring.wait(0.05) == []
+            assert wait_batch(ring, 0.05) == []
             with pytest.raises(BlockingIOError):
                 reader.recv(2)
 
@@ -73,7 +73,7 @@ def test_prepare_batch_and_reverse_link_before_sqe():
 
             seen = []
             for _ in range(10):
-                seen.extend(ring.wait(0.2))
+                seen.extend(wait_batch(ring, 0.2))
                 if first in seen and second in seen:
                     break
             assert first in seen and second in seen
@@ -94,7 +94,7 @@ def test_construct_send_all_is_not_kernel_visible_until_prepare():
             pending = ring.construct_send_all(writer.fileno(), b"hi", 0, object())
             assert pending.kind == uring_api.COMPLETION_KIND_SEND_ALL
             assert pending.prepared is False
-            assert ring.wait(0.05) == []
+            assert wait_batch(ring, 0.05) == []
             assert ring.prepare(pending) == 1
             assert pending.prepared is True
             completion = wait_one(ring, 1.0)
@@ -178,7 +178,7 @@ def test_unprepared_completion_can_be_dropped():
         with uring_api.Ring() as ring:
             pending = ring.construct_send(writer.fileno(), b"nope")
             del pending
-            assert ring.wait(0.05) == []
+            assert wait_batch(ring, 0.05) == []
             with pytest.raises(BlockingIOError):
                 reader.recv(4)
     finally:
@@ -210,7 +210,7 @@ def test_construct_recv_is_not_kernel_visible_until_prepare():
             assert pending.user_data is token
             assert pending.prepared is False
 
-            assert ring.wait(0.05) == []
+            assert wait_batch(ring, 0.05) == []
             assert bytes(buf) == b"\x00\x00"
 
             n = ring.prepare(pending)
@@ -302,7 +302,7 @@ def test_prepare_mixed_view_kinds():
             assert ring.prepare([send, recv]) == 2
             seen = []
             for _ in range(10):
-                seen.extend(ring.wait(0.2))
+                seen.extend(wait_batch(ring, 0.2))
                 if send in seen and recv in seen:
                     break
             assert send in seen and recv in seen
@@ -332,7 +332,7 @@ def test_construct_sendto_recvmsg():
             assert ring.prepare([send, recv]) == 2
             seen = []
             for _ in range(10):
-                seen.extend(ring.wait(0.2))
+                seen.extend(wait_batch(ring, 0.2))
                 if send in seen and recv in seen:
                     break
             assert send in seen and recv in seen
@@ -408,7 +408,7 @@ def test_construct_recv_buf():
             assert pending.kind == uring_api.COMPLETION_KIND_RECV_BUF
             assert pending.prepared is False
             writer.send(b"hello")
-            assert ring.wait(0.05) == []
+            assert wait_batch(ring, 0.05) == []
             assert ring.prepare(pending) == 1
             completion = wait_one(ring, 1.0)
             if completion.res < 0:
@@ -504,12 +504,12 @@ def test_construct_cancel_of_unprepared_target():
             assert cancel.kind == uring_api.COMPLETION_KIND_CANCEL
             assert cancel.user_data is None
             assert cancel.cancel_target is recv
-            assert ring.wait(0.05) == []
+            assert wait_batch(ring, 0.05) == []
 
             assert ring.prepare([recv, cancel]) == 2
             seen = []
             for _ in range(10):
-                seen.extend(ring.wait(0.2))
+                seen.extend(wait_batch(ring, 0.2))
                 if recv in seen and cancel in seen:
                     break
             assert recv in seen and cancel in seen
@@ -535,12 +535,12 @@ def test_construct_poll_remove_of_unprepared_target():
             assert remove.kind == uring_api.COMPLETION_KIND_POLL_REMOVE
             assert remove.user_data is None
             assert remove.cancel_target is poll
-            assert ring.wait(0.05) == []
+            assert wait_batch(ring, 0.05) == []
 
             assert ring.prepare([poll, remove]) == 2
             seen = []
             for _ in range(10):
-                seen.extend(ring.wait(0.2))
+                seen.extend(wait_batch(ring, 0.2))
                 if poll in seen and remove in seen:
                     break
             assert poll in seen and remove in seen

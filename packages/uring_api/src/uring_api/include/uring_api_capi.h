@@ -32,6 +32,8 @@
  *   - A C completion callback receives one Completion per call.
  *   - completion_take_user_data returns and clears user_data.
  *     completion_set_user_data(None) clears it without returning the payload.
+ *   - ring_make_room is gone. A full SQ always enters. Removing that slot
+ *     shifts every later pointer. ABI stays 1; rebuild in-repo clients.
  * Clients must check abi_version, struct_size, and null-check pointers they use.
  */
 #define URING_API_CAPI_ABI_VERSION 1u
@@ -82,12 +84,13 @@ typedef struct UringApiRingStats {
     uint64_t cqe;
     uint64_t sq_full;
     uint64_t next_leg;
-    /* submit(), ring.wait() flush, and the submit() a host does before wait_idle. */
+    /* Owning thread: submit(), and a blocking wait() sleep that publishes. */
     uint64_t submit_main_events;
     uint64_t submit_main_sqes;
-    /* serve_completions harvest flush, a non-owner break_wait NOP, and the
-     * enter after that thread handles a completion and prepared a waitable
-     * SQE. A send-all continuation filled there is part of that enter. */
+    /* Non-owner publish when that sleep lands on the floor: a
+     * serve_completions thread, a non-owner wait(), and a non-owner
+     * break_wait NOP. A send-all continuation filled while handling
+     * the completion is part of that enter. */
     uint64_t submit_worker_events;
     uint64_t submit_worker_sqes;
     /* a fill flushed because the SQ had no free slot. One bucket for every thread. */
@@ -96,13 +99,11 @@ typedef struct UringApiRingStats {
     /* Every Ring.wait() that reached the reap, including an empty return.
      * Not poll() and not serve_completions. */
     uint64_t wait_calls;
-    /* Ring.wait() harvests: one event per reap that returned a CQE, plus
-     * how many CQEs that drain consumed. Empty waits are not events. */
-    uint64_t wait_front_events;
-    uint64_t wait_front_cqes;
-    /* serve_completions reaper, same shape. poll() is neither. */
-    uint64_t wait_back_events;
-    uint64_t wait_back_cqes;
+    /* One event per reap that returned a CQE, plus how many CQEs that
+     * drain consumed. The waiter may be wait() or serve_completions.
+     * Empty waits are not events. poll() is neither. */
+    uint64_t reap_events;
+    uint64_t reap_cqes;
     /* Kernel cq.koverflow at the query. 0 after close (the mapping is gone). */
     uint64_t cq_overflow;
 } UringApiRingStats;
@@ -182,8 +183,9 @@ typedef struct UringApi_CAPI {
     /*
      * Accept constructed Completions: fill SQEs, or park on a per-fd conflict FIFO
      * when that fd is send-all-busy (send/close/shutdown/further send-all).
-     * A full SQ follows make_room. make_room off raises SubmissionQueueFull.
-     * A free slot is still filled. An enter the kernel rejects is OSError.
+     * A full SQ enters to take the slots. A ring that cannot hold them
+     * raises RuntimeError before any enter. A free slot is still filled.
+     * An enter the kernel rejects is OSError. A stuck poller is RuntimeError.
      * completions is a Completion or a sequence. On success stores the number
      * accepted in *prepared (SQE fills and conflict parks) and returns 0. On error
      * returns -1; the prefix may already be accepted (and may have been flushed).
@@ -199,20 +201,19 @@ typedef struct UringApi_CAPI {
 
     int (*ring_break_wait)(PyObject *ring);
     /*
-     * Wait for ready completions.
-     * With no delivery callback: returns a new list reference (empty on timeout
-     * or break_wait). With a Python or C delivery callback: invokes the callback
-     * once per user-visible CQE and returns None; empty drains skip the
-     * callback and still return None.
-     * The first wait uses the requested timeout; once one completion is ready,
-     * additional CQEs are drained with zero wait before return/delivery.
-     * timeout < 0 blocks indefinitely, timeout == 0 performs a non-blocking peek,
-     * and timeout > 0 waits for at most that many seconds.
-     * When auto_submit is on, flushes prepared SQEs first. When off, caller
-     * prepares stay unpublished unless a housekeeping publish copies a
-     * tail they are already on. A send-all next leg, or a copy off a
-     * per-fd FIFO, is still published. An enter the kernel rejects is
-     * OSError.
+     * Host wait. Requires a Python or C delivery callback and returns
+     * None. Invokes that callback for each user-visible CQE. With no
+     * callback this raises RuntimeError. timeout < 0 has no deadline.
+     * timeout > 0 is the longest the call may block waiting, in seconds.
+     * Callback delivery is outside that bound, so the call can run
+     * longer. It may also return sooner. timeout == 0 does not block:
+     * it peeks while the CQ has entries and returns when a peek finds
+     * none. A peek that returns EINTR checks signals and peeks again.
+     * That retry does not block. SIGINT on the main thread raises
+     * KeyboardInterrupt. A blocking call publishes when its sleep lands on the
+     * publish floor. A peek does not submit. break_wait and the timeout
+     * both return
+     * None. Returns NULL with an exception set on error.
      */
     PyObject *(*ring_wait)(PyObject *ring, double timeout);
 
@@ -243,13 +244,6 @@ typedef struct UringApi_CAPI {
      */
     int (*ring_submit)(PyObject *ring, int *submitted);
 
-    /* Read the value fixed at Ring construction. ring_new leaves it on.
-     * Independent of make_room. When false, wait/serve do not publish a
-     * caller prepare on their own. A send-all next leg, and a copy off
-     * a per-fd FIFO, are still published from any thread. An application SQE already queued can go
-     * out with that publish, and with a make_room flush. */
-    int (*ring_auto_submit)(PyObject *ring, int *value);
-
     /* Waitable Completions still in flight, plus one per link-timeout CQE
      * not yet consumed (same as Ring.pending_count()). Includes waitable
      * conflict-FIFO parks and nowait send_all until terminal.
@@ -258,10 +252,6 @@ typedef struct UringApi_CAPI {
 
     /* Seed completion.sequence (first multishot leg). Same as Completion.sequence = n. */
     int (*completion_set_sequence)(PyObject *completion, unsigned long long value);
-    /* Park until break_wait/close. timeout < 0 blocks, 0 polls, > 0 is seconds.
-     * Stores 1 if signalled, 0 on timeout. Returns -1 when a Python signal
-     * handler raises; *signaled is unchanged then. */
-    int (*ring_wait_idle)(PyObject *ring, double timeout, int *signaled);
     /* Synthetic drain: kernel sees IORING_OP_SEND legs. Later prepare of
      * send/close/shutdown/send_all on the same fd parks on the conflict FIFO. */
     PyObject *(*ring_construct_send_all)(PyObject *ring, int fd, PyObject *data, unsigned int flags,
@@ -272,10 +262,13 @@ typedef struct UringApi_CAPI {
     int (*completion_skip_all)(PyObject *completion, int *value);
     int (*completion_set_skip_all)(PyObject *completion, int value);
     /*
-     * Same park as ring_wait without harvest (same timeouts: <0 block, 0 peek,
-     * >0 seconds). Does not cqe_seen. Stores 1 if the CQ has an entry, 0 on
-     * timeout/empty. Same unique-waiter slot as ring_wait. A peek that
-     * does not enter does not fail a setup flag. An enter the kernel
+     * wait() that leaves when a copy is queued, without running a
+     * callback. Same timeouts as ring_wait. The copy stays queued and
+     * the exit wakes a worker. A later ring_wait delivers it. Does not
+     * submit. Stores 1 when a copy was left queued, and 0 otherwise.
+     * Uses the same reap loop as ring_wait, so the two cannot run
+     * together. It can run beside serve_completions. A peek that does
+     * not enter does not fail a setup flag. An enter the kernel
      * rejects is an OSError.
      */
     int (*ring_poll)(PyObject *ring, double timeout, int *ready);
@@ -285,13 +278,6 @@ typedef struct UringApi_CAPI {
     /* Before ring_prepare, any completion. Copies *timeout onto it.
      * prepare links a timeout SQE. Returns 0, or -1 with an exception. */
     int (*completion_arm_link_timeout)(PyObject *completion, const UringApiTimespec *timeout);
-    /* Read the value fixed at Ring construction. ring_new leaves it on.
-     * Independent of auto_submit. When true, prepare submits and waits
-     * until it can take a slot. When false, a full SQ raises
-     * SubmissionQueueFull and does not enter. A send-all next leg, and the
-     * FIFO copy that completion starts, still flush. An enter the kernel
-     * rejects is OSError. */
-    int (*ring_make_room)(PyObject *ring, int *value);
     /* Mark the pipeline this completion belongs to and set SO_LINGER
      * {1, 0}. Then cancel the in-progress send_all. Stores 1 in
      * *cancelled when that cancel was posted, 0 when the completion was

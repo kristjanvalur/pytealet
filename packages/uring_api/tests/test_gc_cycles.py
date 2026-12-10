@@ -11,9 +11,10 @@ import uring_api
 
 from helpers import (
     collect_until_stable,
-    require_setup_flags,
-    wait_one,
     connected_tcp_pair,
+    require_setup_flags,
+    wait_batch,
+    wait_one,
     wait_until_running,
 )
 from conftest import require_uring
@@ -421,7 +422,7 @@ def test_parked_conflict_completion_is_collected_with_the_ring():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        ring = uring_api.Ring(entries=8, flags=0, auto_submit=False)
+        ring = uring_api.Ring(entries=8, flags=0)
         marker = Marker()
         marker_ref = weakref.ref(marker)
         # unpublished send_all makes the fd busy. the second send stays on the fifo.
@@ -451,7 +452,7 @@ def test_parked_nowait_close_is_collected_with_the_ring():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        ring = uring_api.Ring(entries=8, flags=0, auto_submit=False)
+        ring = uring_api.Ring(entries=8, flags=0)
         ring.prepare_send_all(writer.fileno(), b"hello")
         marker = Marker()
         marker_ref = weakref.ref(marker)
@@ -480,7 +481,7 @@ def test_conflict_park_ref_drops_when_the_send_completes():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        ring = uring_api.Ring(entries=8, flags=0, auto_submit=False)
+        ring = uring_api.Ring(entries=8, flags=0)
         first_marker = Marker()
         parked_marker = Marker()
         first_ref = weakref.ref(first_marker)
@@ -492,13 +493,14 @@ def test_conflict_park_ref_drops_when_the_send_completes():
         got = bytearray()
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and (first.result is None or parked.result is None):
+            ring.submit()
             try:
                 chunk = reader.recv(64)
             except BlockingIOError:
                 chunk = b""
             if chunk:
                 got.extend(chunk)
-            ring.wait(0.05)
+            wait_batch(ring, 0.05)
         assert bytes(got) == b"hello!"
         assert first.res == 5
         assert parked.res == 1

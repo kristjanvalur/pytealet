@@ -9,6 +9,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Highlights
 
+- ``Ring.wait()`` always returns ``None``. Completions are delivered through
+  the callback, including a lone ``wait()`` with no service workers. A
+  ``wait()`` with no callback raises ``RuntimeError``.
+- A completion worker publishes the unpublished tail when its sleep
+  lands on the publish floor. The floor starts at 1 and drops to 0
+  on the first blocking ``wait()``. After that, a sleep publishes
+  only when it would leave nobody awake. ``wait()`` drops the awake
+  count for each sleep. With no service thread it
+  is the only participant, so those sleeps publish. A zero timeout
+  does not count, and a callback that is still running does not
+  either. Another thread publishes later. A full submission queue
+  always enters to take a slot.
+  One enter submits the whole tail, including a
+  nowait-only queue and a send-all next leg, and an empty queue does
+  not enter on a plain ring. A sole ``wait()`` publishes when it
+  sleeps. A peek does not. A next leg
+  enters when the queue is full. A sole ``wait()`` holds the wait
+  slot, so a full-SQ next leg still enters.
+- ``poll()`` is ``wait()`` that leaves when a copy is queued, without
+  running a callback. The copy stays queued and the exit wakes a worker.
+  A later ``wait()`` delivers it. ``poll()`` can run beside
+  ``serve_completions()``. A blocking ``poll()`` may sleep in the
+  kernel and stays in the awake count, so that sleep does not publish.
+  One ``break_wait()`` latch covers ``wait()`` and ``poll()``. The call
+  that sees it clears the latch on the way out, including a zero timeout.
+- ``wait()`` competes with ``serve_completions()`` for the harvest
+  and runs callbacks. With no service thread it is the sole reaper, and
+  ``serve_completions()`` cannot start until the call returns. A positive
+  timeout on ``wait()`` or ``poll()`` is the longest that call may block
+  waiting. Callback delivery sits outside that bound, so ``wait()`` can
+  run longer than the timeout. Either call may return sooner. ``wait(0)``
+  does not block. It peeks while the completion queue has entries, runs
+  those callbacks, and returns when a peek finds none. ``wait()`` returns
+  ``None`` either way. A ``break_wait()`` from the
+  creating thread sets that leave flag when the thread is already inside
+  ``wait()``. Before the call, and while another thread is the
+  waiter, it still does nothing. A call from any other thread sets the
+  same flag. ``stop_serving()`` stops workers only. Blocking sleeps are 100ms
+  slices, so ``SIGINT`` raises ``KeyboardInterrupt``. A handler that
+  returns does not end the call.
+
+### Changed
+
+- The kernel waiter peeks every completion already sitting in the
+  completion queue, copies each one, and every participant then pulls
+  a copy and runs the callback. A lone ``wait()`` uses that same queue.
+  ``stop_serving()`` takes effect after the copies from that reap have
+  been delivered, with any number of workers. ``wait_front_*`` and
+  ``wait_back_*`` are gone. ``reap_events`` and ``reap_cqes`` count
+  every harvest that returned a completion, whoever held the kernel
+  waiter. An empty harvest is not an event. A service thread can reap
+  with no ``wait()`` in the loop, so ``reap_events`` can pass
+  ``wait_calls``. ``UringApiRingStats`` drops those four fields and
+  adds the two. The ABI stays 1.
+- ``Ring.wait()`` is the only public wait. ``wait_idle()`` is gone, and
+  so is the C slot ``ring_wait_idle``. ``ring_wait`` is that wait and
+  still returns ``None``. Removing the slot shifts later capsule
+  pointers. The ABI stays 1. ``wait_sync()`` and the per-thread publish
+  count that only that drain read are gone too.
+- The publish floor starts at 1. A worker publishes when its sleep
+  lands on that floor, so the last worker publishes until the host
+  calls a blocking ``wait()``. That call drops the floor to 0 and
+  leaves it there. A zero timeout does not. ``poll()`` does not
+  submit. A driver that only polls, and has no workers, calls
+  ``submit()``.
+- ``publish_threshold`` and ``publish_interval`` are gone, including
+  ``URING_API_PUBLISH_THRESHOLD`` and ``URING_API_PUBLISH_INTERVAL``.
+  They were stored and never read.
+- ``make_room`` and ``SubmissionQueueFull`` are gone. A full submission
+  queue always enters: a caller ``prepare()``, a send-all next leg, and
+  a copy off a conflict FIFO. A ring that cannot hold the operation
+  raises ``RuntimeError`` before that enter. A rejected enter is
+  ``OSError``. A stuck poller is ``RuntimeError``. The C slot
+  ``ring_make_room`` is gone. Removing it shifts later capsule
+  pointers. The ABI stays 1.
+- ``auto_submit`` is gone. Publishing is ``submit()``, a full submission
+  queue, or a sleep that lands on the publish floor. The C slot
+  ``ring_auto_submit`` is gone. The capsule ABI stays 1.
+- ``wait()`` returns ``None``. ``break_wait`` and the timeout are the
+  same return. A signal handler that raises still propagates.
+- ``wait()`` is the service reap loop even when no worker is
+  running. The caller is then the sole reaper and holds the receive
+  slot until it returns. Sleeps are capped at 100ms so a signal can
+  be checked between them. ``break_wait()`` from the creating thread
+  sets the leave flag once that thread is inside ``wait()``.
+  ``stop_serving()`` does not end that call.
+- ``serve_completions()`` checks pending signals when a kernel wait
+  returns without a completion. On a worker thread that does nothing.
+  On the main thread ``SIGINT`` raises ``KeyboardInterrupt``. A service
+  thread blocks in one ``io_uring_wait_cqe``, which returns ``EINTR``.
+  The host still wakes its own sleeps every 100ms.
+
 ### Added
 
 - ``ACCEPT_TCP_NODELAY`` in the ``prepare_accept`` / ``prepare_accept_multishot``
@@ -37,9 +129,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- ``wait_idle()`` delivers ``KeyboardInterrupt`` when ``SIGINT`` interrupts
-  the park, including a park with no timeout. Any other interrupt returns
-  false and leaves the gate closed.
+- ``wait(0)`` checks signals when a peek returns ``EINTR``. On the main
+  thread ``SIGINT`` raises ``KeyboardInterrupt``. When that check does
+  not raise, the call peeks again, and that retry does not block.
+- ``wait()`` delivers ``KeyboardInterrupt`` when ``SIGINT`` interrupts
+  a blocking sleep, including a wait with no timeout. A handler that
+  returns does not end the call.
 - Cancelling an in-flight ``send_all`` sets abandon before the cancel
   is queued. The leg completion reads that bit under the ring lock
   before it arms another send, so a cancel from another thread is not

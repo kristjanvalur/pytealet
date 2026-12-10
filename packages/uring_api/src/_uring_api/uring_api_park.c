@@ -229,10 +229,9 @@ void stage_a_discharge_close(UringApiRing *self, UringApiCompletion *completion)
 void clear_parked(UringApiRing *self) { fd_table_clear(self); }
 
 static int fill_queued_completion(UringApiRing *self, UringApiCompletion *completion) {
-    /* always enter on a full SQ. the send-all completion is the only
-     * caller. a failed enter leaves the head queued. that error already
-     * stops wait() or the worker, and nothing retries the copy. */
-    return prepare_one_constructed_ex(self, completion, 1, 1, NULL);
+    /* the send-all completion is the only caller. a full SQ enters.
+     * a failure leaves the head queued. nothing retries it. */
+    return prepare_one_constructed_ex(self, completion, 1, NULL);
 }
 
 int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot) {
@@ -248,9 +247,8 @@ int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot) {
             if (fill_ret != 0) {
                 return -1;
             }
-            /* a copy off this FIFO is housekeeping. a next leg notes
-             * itself in send_all_commit_leg and is not queued here. */
-            ring_note_housekeeping_sqe();
+            /* a next leg notes itself in send_all_commit_leg and is
+             * not queued here. */
         }
         completion = fd_table_fifo_pop(slot);
         completion_clear_bit(completion, URING_API_C_CONFLICT_QUEUED);

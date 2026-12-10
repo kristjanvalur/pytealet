@@ -203,20 +203,18 @@ with uring_api.Ring(
 
 `auto_resize` off (default) keeps today's behaviour. When on:
 
-- **SQ full** (after the usual `make_room` flush / SQPOLL wait): the
+- **SQ full** (after the usual flush / SQPOLL wait): the
   **issuer** grows SQ to the next power of two, not past `max_entries`, then
   retries `get_sqe_try`. If already at the cap, existing backpressure applies
-  (`SubmissionQueueFull` with `make_room` off; `RuntimeError` if SQPOLL
-  still cannot free a slot).
+  (`RuntimeError` if the queue still cannot free a slot).
 - **CQ pressure:** grow CQ the same way, keeping it at least as large as the
   default ~2× SQ (or the `CQSIZE` ratio used at create). Grow **before**
   overflow: the kernel will not resize an already-overflowed CQ.
 - Grow SQ and CQ together when SQ grows, so a larger batch does not overflow
   a leftover-small CQ.
 - Non-issuer `prepare` still does **not** resize. Growing the ring
-  enters, and a forbidden enter is `OSError`. A full SQ is that error
-  when `make_room` is on, or `SubmissionQueueFull` when it is off. The
-  issuer's next `submit()` / `wait()` can grow, then retry.
+  enters, and a forbidden enter is `OSError`. A full SQ is that error.
+  The issuer's next `submit()` / `wait()` can grow, then retry.
 
 This is not an SQ-full FIFO. The send-all conflict FIFO stays as it is;
 auto-resize only raises the kernel rings' ceiling. Create-time
@@ -254,7 +252,10 @@ null pointers; no need to bump pre-release `abi_version` solely for appends.
 ```python
 buf_group = ring.create_buf_group(buffer_size=16384, buffer_count=256)
 pending = ring.prepare_recv_buf(fd, buf_group, user_data=token)
-completion = ring.wait()
+seen = []
+ring.callback = seen.append
+ring.wait()
+completion = seen[0]
 view = memoryview(completion.result)
 try:
     process(view)
@@ -267,7 +268,10 @@ views until EOF, cancellation, or `-ENOBUFS`:
 
 ```python
 handle = ring.prepare_recv_multishot(fd, buf_group, 0, token)
-completion = ring.wait()
+seen = []
+ring.callback = seen.append
+ring.wait()
+completion = seen[0]
 view = memoryview(completion.result)
 try:
     process(view)
@@ -362,11 +366,17 @@ The low-level API is implemented and keeps the surface close to `poll(2)`:
 
 ```python
 handle = ring.prepare_poll(fd, mask, user_data)
-completion = ring.wait()
+seen = []
+ring.callback = seen.append
+ring.wait()
+completion = seen[0]
 assert completion.result == completion.res  # event mask
 
 handle = ring.prepare_poll_multishot(fd, mask, user_data)
-completion = ring.wait()
+seen = []
+ring.callback = seen.append
+ring.wait()
+completion = seen[0]
 ring.prepare_poll_remove(handle)
 ```
 
@@ -518,8 +528,8 @@ overflow the CQ.
 
 Two different problems:
 
-- **SQ too small:** a full SQ flushes (`make_room`, default on) or the
-  prepare raises `SubmissionQueueFull`. Concurrent in-flight waitables
+- **SQ too small:** a full SQ flushes, then the prepare takes a slot.
+  Concurrent in-flight waitables
   are the real limit; tealetio does not defer failed prepares onto an
   SQ-full FIFO. The per-fd
   send-all **conflict** FIFO is fd-busy serialisation, not SQ backpressure
@@ -564,23 +574,19 @@ There are two different queue-pressure failure modes:
 - no submission queue entry is currently available;
 - the completion queue is too small and completions can overflow.
 
-The current native prepare path (`get_sqe_try`) handles the first case according
-to `Ring.make_room` (default true, independent of `auto_submit`): flush
-already-prepared SQEs when the SQ is full, then retry. With
+The current native prepare path (`get_sqe_try`) flushes
+already-prepared SQEs when the SQ is full, then retries. With
 `IORING_SETUP_SQPOLL`, if a slot is still unavailable it waits for the
 poller (with a timeout). If a slot still cannot be obtained after that, it
-raises `RuntimeError` — a stuck queue / dead poller. When `make_room` is
-false, a full SQ raises `SubmissionQueueFull` so the caller can `submit()`
-and retry.
+raises `RuntimeError` — a stuck queue / dead poller.
 
 Queue resizing can still help if the application needs more concurrent
 in-flight prepares. That is **not** an SQ-full FIFO: `tealetio` does not
 defer failed prepares onto a library list and retry after CQEs. Auto-resize
 (item 1) grows the kernel SQ/CQ up to `max_entries` on a single-issuer /
 single-consumer ring. The send-all conflict FIFO stays fd-busy
-serialisation, not an SQ-full queue. A full SQ with `make_room` off
-raises `SubmissionQueueFull` and does not enter. With `make_room` on
-the prepare enters, and a rejected enter is `OSError`. Normal producer
+serialisation, not an SQ-full queue. A full SQ enters, and a rejected
+enter is `OSError`. Normal producer
 flow is already limited by waitables parked on incomplete operations.
 
 ### `UringProactor` submission threading and `IORING_SETUP_SINGLE_ISSUER`
@@ -600,8 +606,8 @@ thread (`-EEXIST`, surfaced as `OSError`). Filling an SQE is not that:
 a send-all completion fills the next leg and copies that fd’s FIFO, and a
 full queue enters (`get_sqe_try`). User `prepare` from another thread fills a
 free slot the same way. The following publish enters. Without `SQPOLL`
-that enter is `OSError` and the worker stops. A full SQ with `make_room`
-on is the same error. A next leg that cannot be submitted fails the
+that enter is `OSError` and the worker stops. A full SQ is the same
+error. A next leg that cannot be submitted fails the
 send-all. With `SQPOLL` the kernel thread is the issuer and any thread
 may publish. Do not set `DEFER_TASKRUN` when a worker must enter. A
 blocking `wait()`, `poll()`, or `serve_completions()` from another thread

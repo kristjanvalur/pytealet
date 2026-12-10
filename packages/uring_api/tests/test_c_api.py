@@ -11,12 +11,13 @@ import pytest
 import uring_api
 
 from helpers import (
-    collect_completions,
-    wait_one,
     assert_fd_nonblocking_cloexec,
     build_c_api_client,
+    collect_completions,
     connect_to_listener,
     connected_tcp_pair,
+    wait_batch,
+    wait_one,
 )
 from conftest import require_uring, require_uring_capability
 
@@ -34,7 +35,7 @@ def test_c_api_client_can_import_capsule_and_probe():
     assert probe == uring_api.probe()
 
 
-def test_c_api_ring_poll_does_not_harvest():
+def test_c_api_ring_poll_leaves_the_copy_for_wait():
     require_uring()
 
     client = build_c_api_client()
@@ -370,10 +371,11 @@ def test_c_api_poll_remove_operation_when_available():
             assert first.kind == uring_api.COMPLETION_KIND_POLL_MULTISHOT
 
             client.prepare_poll_remove(ring, handle)
+            assert ring.submit() >= 1
             removed = False
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                for completion in ring.wait(0.0):
+                for completion in wait_batch(ring, 0.0):
                     if completion.kind == uring_api.COMPLETION_KIND_POLL_REMOVE:
                         removed = True
                         assert completion.user_data is None
@@ -1017,7 +1019,7 @@ def test_c_api_arm_link_timeout_cancels_empty_recv():
             assert completion.res in (-errno.ECANCELED, -errno.EINTR)
             deadline = time.monotonic() + 1.0
             while ring.pending_count() and time.monotonic() < deadline:
-                assert not ring.wait(0.05)
+                assert not wait_batch(ring, 0.05)
             assert ring.pending_count() == 0
             assert buf == bytearray(4)
     finally:
@@ -1075,7 +1077,7 @@ def test_c_api_construct_sendto_and_recvmsg():
             assert client.prepare(ring, [send, recv]) == 2
             seen = []
             for _ in range(10):
-                seen.extend(ring.wait(0.2))
+                seen.extend(wait_batch(ring, 0.2))
                 if send in seen and recv in seen:
                     break
             assert send in seen and recv in seen
@@ -1104,7 +1106,7 @@ def test_c_api_construct_cancel_of_unprepared_recv():
             assert client.prepare(ring, [recv, cancel]) == 2
             seen = []
             for _ in range(10):
-                seen.extend(ring.wait(0.2))
+                seen.extend(wait_batch(ring, 0.2))
                 if recv in seen and cancel in seen:
                     break
             assert recv in seen and cancel in seen

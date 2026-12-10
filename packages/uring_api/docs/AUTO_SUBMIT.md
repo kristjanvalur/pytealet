@@ -1,15 +1,15 @@
-# Auto-submit
+# Publishing prepared SQEs
 
-`Ring(auto_submit=False)` means the application calls `submit()` for the
-SQEs it prepares. That is the normal rule, not a guarantee that a queued
-SQE stays invisible. Housekeeping the library arms later is published on
-its own, and that publish copies the whole unpublished tail, so an
-application SQE already sitting there can go out with it.
+`prepare()` fills a free submission-queue slot and does not enter. The
+kernel sees that work when something publishes the unpublished tail.
+There is no switch for that. A full queue always enters so the new SQE
+can be filled.
 
-`True` (the default) publishes application SQEs at a few fixed points.
-It does not decide what happens when the submission queue is full. That
-is `make_room`, also fixed at construction and also on by default. The
-two flags are independent. `ring_new` leaves both on.
+`Ring.submit()` publishes the unpublished tail. An enter the kernel
+rejects is `OSError`.
+
+`wait()` and `serve_completions()` publish that same tail when a sleep
+lands on the publish floor.
 
 Setup flags are not stored on this policy. `IORING_SETUP_SINGLE_ISSUER`
 and `IORING_SETUP_DEFER_TASKRUN` are the caller's contract with the
@@ -17,67 +17,82 @@ kernel. A thread that must not `io_uring_enter` finds out when it does:
 the call raises `OSError` with `errno` `EEXIST`. A path that does not
 enter does not raise. Filling a free SQ slot is not an enter.
 
-## Application SQEs
+## What `wait()` publishes
 
-An application SQE is one `prepare()` filled, on the driving thread or
-inside a completion callback.
+`wait()` is the host's entry into the same reap loop as
+`serve_completions()`. It publishes by sleeping onto the publish floor.
+A zero timeout peeks: it does not sleep, and it does not publish.
 
-With `auto_submit` off:
+A blocking `wait()` with no service thread is the only participant, so
+each of its sleeps publishes. That includes the sleep before the first
+reap when the completion queue is empty. A burst that delivered nothing
+user-visible, and was not a `break_wait`, parks again. A timed wait
+keeps its original deadline. `wait(0)` peeks while the completion queue
+still has entries and returns when a peek finds none.
 
-- `wait()`, `serve_completions`, and `poll()` do not publish it on
-  their own.
-- The SQE stays unpublished until `Ring.submit()`, until `make_room`
-  submits a tail it is already on, or until a housekeeping publish
-  copies that tail.
+While workers are running, a blocking `wait()` joins that loop. After
+the floor has dropped to 0, a worker leaves the tail queued while this
+thread is awake. Call `submit()` when that tail has to run before the
+next sleep.
 
-With `auto_submit` on, the same SQE is published:
+One enter copies the whole unpublished tail, so a send-all next leg or
+a parked copy goes out with any application SQE already queued.
 
-- before `wait()` or `serve_completions` reaps, when the queue holds a
-  waitable SQE (under `SQPOLL`, whenever the tail is unpublished);
-- after a `wait()` burst in which this thread prepared one;
-- when a `serve_completions` callback returns, under the waiter rule, or
-  at end of turn under `SQPOLL`.
+## The awake count
 
-`Ring.submit()` publishes either way. It does not read `auto_submit`
-or `make_room`. An enter the kernel rejects is `OSError` on every one
-of these paths.
+A `serve_completions` thread publishes the unpublished tail when its
+sleep lands on the publish floor. The count, `cqe_unblocked`, lives under
+the same mutex as the completion condvar. It starts at 1 for the driving
+thread. Each service thread adds one on entry and drops it on the way
+out. A thread drops it while blocked in that condvar or in the kernel
+reap, and puts it back when it wakes.
 
-## Make-room
+The floor, `min_sleeping`, starts at 1. The driving thread is counted,
+and it is not a sleeper yet, so the last worker publishes. The first
+blocking `wait()` drops the floor to 0 before that call sleeps, and
+leaves it there. After that, a sleep publishes only when it would leave
+nobody awake. A zero timeout does not drop the floor. `poll()` does not
+either, and `poll()` does not submit. `note_driver_waiting` does not
+move the floor.
 
-`make_room` is what `prepare()` does when the submission queue has no
-free slot. It is not a signal that the kernel is behind on socket
-buffers. The wait is the issuer catching up: inside `submit()` on a
+While workers are running, a blocking `wait()` is one of those threads.
+With no service thread that call is the only participant, so the drop
+publishes. A thread inside a callback is still awake.
+
+One enter covers that tail, including a nowait-only queue and a send-all
+next leg. An empty publish does not enter on a plain ring. After the
+floor has dropped, a worker leaves the tail queued while the driving
+thread is awake. The host's `submit()`, or the sleep that lands on the
+floor, publishes it.
+
+A blocking `poll()` may sleep in the kernel or on the condvar. It
+stays in the awake count and does not publish. A driver that only
+polls calls `submit()`. With workers, and before any blocking
+`wait()`, the last worker publishes. SQEs the host prepares after
+those workers are already asleep still wait for `submit()`, or for
+a later sleep.
+
+## A full queue
+
+A full submission queue is not a signal that the kernel is behind on
+socket buffers. `prepare()` publishes the unpublished tail and waits for
+a slot. The wait is the issuer catching up: inside `submit()` on a
 plain ring, and after the publish under `SQPOLL`, until the kernel
-thread has consumed a slot. Both look the same to the caller.
-`prepare()` blocks until the new SQE is queued, or the stuck-queue
-timeout fires.
+thread has consumed a slot.
 
-With `make_room` on (the default):
-
-- `prepare()` publishes the unpublished tail and waits for a slot. The
-  SQE that did not fit is queued after that publish, so it starts the
-  next unpublished batch. An enter the kernel rejects is `OSError`.
-- A send-all next leg uses a stricter rule. A full queue submits that
-  tail and then takes a slot, even when `make_room` is off. There is no
-  caller to retry the leg. That enter is `OSError` when the kernel
-  rejects it, and the send-all fails.
+- `prepare()` publishes that tail and then queues the SQE that did not
+  fit. An enter the kernel rejects is `OSError`.
+- A send-all next leg and a copy off a conflict FIFO do the same. There
+  is no caller to retry the leg.
 - A free slot is filled with no enter, from any thread.
+- A ring that cannot hold the operation raises `RuntimeError` before
+  any enter. A stuck poller is the same error.
 
-With `make_room` off:
+A blocking `wait()` publishes when it sleeps onto the floor. A peek
+does not. A linked operation and its timeout still reserve both slots
+together. A shortfall does not take the first slot.
 
-- A full queue raises `SubmissionQueueFull`. That path does not enter,
-  so a setup flag the kernel would reject does not show up here.
-- A send-all next leg, and the FIFO copy that completion starts, still
-  flush. Any other failure of that submit fails the handling. `make_room`
-  is not consulted on either path.
-
-`auto_submit=True` with `make_room=False` still publishes at the points
-above and raises when `prepare()` cannot fit. `auto_submit=False` with
-`make_room` left on still requires `submit()` for a normal batch, and
-submits on its own when that batch has filled the queue. A linked
-operation and its timeout still reserve both slots together.
-
-## Housekeeping SQEs
+## Library SQEs
 
 Some SQEs are filled by the library, not by a `prepare()` the application
 can submit at that moment:
@@ -85,51 +100,26 @@ can submit at that moment:
 - a send-all next leg, including one filled after the drain was abandoned;
 - a copy off a per-fd conflict FIFO.
 
-Every thread tries to publish those, even if `auto_submit` is off. The
-application is not in a call that can `submit()` when the SQE appears.
-Leaving it unpublished stalls a driver inside `wait_idle`: the driver
-will not `submit()` again until some completion wakes it, and the
-completion is the one that was never published. An enter the kernel
-rejects is `OSError` and stops that worker. A next leg that cannot be
-submitted also fails the send-all.
+Both go out with the publish that covers the rest of the tail:
+`submit()`, a full queue, or a sleep that lands on the floor. A lone
+`wait()` publishes them when it sleeps. The application is inside that
+wait, so it will not call `submit()` for a leg the wait itself just
+armed. While `serve_completions` is running those SQEs get no separate
+publish. They go out when the last awake thread is about to sleep. A
+full queue enters on that path too.
 
-On a single-threaded ring that work is mostly send-all next legs and the
-per-fd queue. A multi-threaded ring does the same publish from the thread
-that filled the SQE. Use `SQPOLL` with `SINGLE_ISSUER` when that thread
-must enter. Do not set `DEFER_TASKRUN` for a worker that enters, and do
-not set `SINGLE_ISSUER` without `SQPOLL` when it must.
-
-`io_uring_submit` publishes the whole unpublished tail. A housekeeping
-publish therefore includes any application SQE already queued, ahead of
-the housekeeping SQE or behind it, including one a callback `prepare()`
-added before that publish. SQEs prepared after that
-publish are not included. They wait for `submit()`, or for a later
-housekeeping publish. An application that needs a batch to stay invisible
-should not leave those SQEs queued across a completion that will arm
-housekeeping.
-
-There is no separate mark for "this parked op was already covered by
-`submit()`". A `prepare()` that parked because the fd was busy is
-copied when that send-all completes. The copy runs until the next
-send-all is active or the FIFO is empty, and a full queue enters.
-`make_room` is not read. `prepare()`, `submit()`, and `wait()` do not
-walk the FIFO again.
-
-If that copy cannot take a slot, the head stays on the FIFO. Operations
-already copied in the same walk are ordinary SQEs. Nothing walks the
-rest later. `wait()` raises with the submit error. A
-`serve_completions` worker stops. A next leg that cannot be submitted
-is a different failure: that send-all finishes with `res` `-EIO`, or
-`-ENOMEM` for `MemoryError`, and the same exception propagates.
+`io_uring_submit` publishes the whole unpublished tail. An application
+SQE already queued, ahead of the library SQE or behind it, goes out with
+it. SQEs prepared after that publish wait for `submit()`, or for a later
+publish.
 
 ## A failed submit is not recoverable
 
-The only submission-queue condition a caller can handle is a full queue
-on their own `prepare()`, and only when `make_room` is off. That raises
-`SubmissionQueueFull` and does not enter. The caller submits and tries
-again.
+A full queue is not a caller error. `prepare()` enters and takes the
+slot. A ring that cannot hold the operation raises `RuntimeError`
+before that enter.
 
-Any other failure to submit is fatal for the ring. `io_uring_submit`
+Any failure to submit is fatal for the ring. `io_uring_submit`
 returning an error is `OSError`, including `EEXIST` when the setup flags
 do not allow this thread to enter. Under `SQPOLL`, a publish that
 returns success while the slot is still taken is retried for a few
@@ -137,83 +127,18 @@ seconds and then raises `RuntimeError`. On a plain ring a stuck queue
 raises `RuntimeError` immediately. `MemoryError` while arming a link
 timeout is the same class of failure.
 
-The library is not designed to handle that. It does not complete the
-operations still parked on a conflict FIFO, and it does not wait until
-`pending_count` reaches 0. Those completions keep their in-flight
-references until the ring is cleared. `close()` drops them without
-delivering a result. `UringProactor.close()` does not wait for in-flight
-work either.
+The library does not complete the operations still parked on a conflict
+FIFO, and it does not wait until `pending_count` reaches 0. `close()`
+drops them without delivering a result.
 
-An application that sees the exception exits. On the driving thread it
-leaves `wait()`. A `serve_completions` worker stops, and the process
-has to notice that and exit. Waiting for idle after this error hangs:
-the parked head never completes, and a dead worker is no longer reaping
-operations already in the kernel.
+## SQPOLL and a plain ring
 
-## No service thread
+`submit()` and the sleep publish both call `io_uring_submit`. Under
+`SQPOLL` that call is unconditional. liburing copies the tail when its
+userspace head is behind, and an empty copy does not enter. On a plain
+ring an empty queue does not enter. The recorded batch is that copy
+(`sqe_tail - sqe_head`), not SQEs the kernel thread has not issued.
 
-The driving thread is the only reaper. `wait()` publishes housekeeping
-filled while handling that burst, then keeps reaping when the burst
-delivered nothing user-visible and that publish armed another leg. A
-callback that raises, or packaging that fails after a copy is already
-queued, still gets that publish. The callback or packaging error is the
-one `wait()` raises. A flush error beside it is reported separately.
-One `wait()` can finish a multi-leg send while another thread reads the
-socket. The same thread cannot `recv` during that repark. `wait(0)` does
-not repark.
-
-An application prepare made before `wait()` stays unpublished when
-`auto_submit` is off, unless that wait publishes housekeeping and the
-prepare is already on the tail. Otherwise the driving thread calls
-`submit()`.
-
-## Service threads
-
-The classes are the same. Who is awake is not.
-
-Every thread tries the housekeeping publish. The host may already be
-inside `wait_idle`. The serve waiter also publishes a copy it places
-before it blocks in the kernel, so a slot that frees between
-completions does not leave the SQE in userspace.
-
-An application `prepare()` on that worker still follows `auto_submit`
-for the strategic points, and `make_room` for a full queue. Off for
-`auto_submit` means the prepare does not publish by itself. Off for
-`make_room` means a full queue raises `SubmissionQueueFull` and does
-not enter. If the same turn fills housekeeping, that prepare can ride
-along when the housekeeping publish enters. Otherwise the callback
-calls `submit()`, or those SQEs wait until the driving thread next
-submits. When `make_room` is on, a full queue submits instead of
-raising.
-
-A free slot is still filled from any thread, with no enter.
-`SINGLE_ISSUER` without `SQPOLL` then fails the following publish: the
-worker stops with `OSError` (`EEXIST`), and the filled SQE stays
-unpublished. With `SQPOLL` the kernel thread is the issuer, so any
-thread may publish. `DEFER_TASKRUN` rejects an enter from another
-thread, including a blocking `wait()`, `poll()`, or
-`serve_completions()`. A peek (`wait(0)` / `poll(0)`) that does not
-enter does not raise. `break_wait()` does not pre-check. With nobody
-inside `io_uring_enter` it returns without entering. A NOP it cannot
-submit is dropped, and the call does not raise.
-
-The housekeeping count is per thread, shared by every ring that thread
-touches. Housekeeping filled on one ring during a handler can publish
-another ring's unpublished tail on the same thread.
-
-## Policy fields
-
-`ring_submission_policy_apply` fills `UringApiSubmissionPolicy` from
-`auto_submit`, `make_room`, and `IORING_SETUP_SQPOLL`. Flags that
-restrict which thread may enter are not stored. The same fields apply
-on every thread.
-
-| Field | Follows |
-| --- | --- |
-| `auto_submit` | The constructor. On by default. `ring_policy_before_reap` and `ring_policy_callback_sqes`. |
-| `make_room` | The constructor. On by default. `ring_policy_on_sq_full`. |
-| `callback_submit` | Off when `auto_submit` is off. `END_OF_TURN` under `SQPOLL`. Otherwise the waiter rule. |
-
-`submit()` and a send-all next leg do not read `auto_submit`.
-Housekeeping is always attempted. A forbidden enter is `OSError` from
-the kernel.
+Setup flags are not a stored policy. A forbidden enter is `OSError`
+from the kernel. With `SQPOLL` any thread may publish, including the
+enter that frees a full SQ.

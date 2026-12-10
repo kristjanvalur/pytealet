@@ -8,12 +8,13 @@ import pytest
 import uring_api
 
 from helpers import (
-    collect_completions,
-    wait_one,
     assert_fd_nonblocking_cloexec,
+    collect_completions,
     connect_to_listener,
     connected_tcp_pair,
     so_linger,
+    wait_batch,
+    wait_one,
 )
 from conftest import require_uring, require_uring_capability
 
@@ -38,6 +39,7 @@ def test_recv_callback_releases_slice_while_completion_is_live():
         def on_complete(completion: uring_api.Completion) -> None:
             target.release()
             seen.append(completion.res)
+            ring.break_wait()
 
         with uring_api.Ring() as ring:
             ring.callback = on_complete
@@ -74,6 +76,7 @@ def test_send_zc_callback_keeps_the_buffer_until_notif():
             with pytest.raises(BufferError):
                 view.release()
             released = True
+            ring.break_wait()
 
         with uring_api.Ring() as ring:
             ring.callback = on_complete
@@ -318,10 +321,11 @@ def test_ring_accept_multishot_tcp_nodelay_when_available():
             accepted = _accepted_socket(completion)
             assert accepted.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
             ring.prepare_cancel(handle)
+            assert ring.submit() >= 1
             cancelled = False
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                for item in ring.wait(0.0):
+                for item in wait_batch(ring, 0.0):
                     if item is handle:
                         cancelled = True
                         break
@@ -476,10 +480,11 @@ def test_ring_accept_multishot_completion_when_available():
                 assert accepted_sock.getpeername() == client.getsockname()
 
             ring.prepare_cancel(handle)
+            assert ring.submit() >= 1
             cancelled = False
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                for completion in ring.wait(0.0):
+                for completion in wait_batch(ring, 0.0):
                     if completion is handle:
                         cancelled = True
                         break
@@ -674,7 +679,7 @@ def test_ring_close_abortive_is_keyword_only():
                 except OSError as exc:
                     assert exc.errno == errno.EBADF
                     break
-                ring.wait(0)
+                wait_batch(ring, 0)
             else:
                 raise AssertionError("abortive nowait close did not close the fd")
     finally:
@@ -684,8 +689,8 @@ def test_ring_close_abortive_is_keyword_only():
             pass
 
 
-def test_abortive_nowait_close_leaves_linger_unset_when_the_sq_is_full():
-    """A nowait close that cannot take a slot must not arm SO_LINGER."""
+def test_abortive_nowait_close_arms_linger_when_the_sq_is_full():
+    """A full SQ enters, so the close SQE arms SO_LINGER before submit."""
     require_uring()
 
     reader, _writer = socket.socketpair()
@@ -693,12 +698,12 @@ def test_abortive_nowait_close_leaves_linger_unset_when_the_sq_is_full():
     fd = sock.detach()
     try:
         reader.setblocking(False)
-        with uring_api.Ring(entries=8, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=8, flags=0) as ring:
             for _ in range(ring.sq_entries):
                 ring.prepare_recv(reader.fileno(), bytearray(1))
-            with pytest.raises(uring_api.SubmissionQueueFull):
-                ring.prepare_close_nowait(fd, abortive=True)
-            assert so_linger(fd) == (0, 0)
+            ring.prepare_close_nowait(fd, abortive=True)
+            assert so_linger(fd) == (1, 0)
+            assert ring.stats()["submit_sq_full_events"] >= 1
     finally:
         reader.close()
         os.close(fd)
@@ -711,7 +716,7 @@ def test_abortive_close_link_timeout_sets_linger_only_after_prepare():
     reader, writer = connected_tcp_pair()
     fd = writer.detach()
     try:
-        with uring_api.Ring(entries=1, flags=0, auto_submit=False, make_room=False) as ring:
+        with uring_api.Ring(entries=1, flags=0) as ring:
             pending = ring.construct_close(fd, abortive=True)
             pending.timeout = 1.0
             with pytest.raises(RuntimeError, match="sq_entries is 1"):
@@ -752,6 +757,7 @@ def test_ring_shutdown_nowait_no_completion():
 
     def on_complete(completion: object) -> None:
         delivered.append(completion)
+        ring.break_wait()
 
     reader, writer = socket.socketpair()
     try:
@@ -787,7 +793,7 @@ def test_ring_cancel_nowait_no_completion():
             pending = ring.prepare_recv(reader.fileno(), bytearray(4), 0, object())
             assert ring.prepare_cancel_nowait(pending) is None
             writer.send(b"xxxx")
-            ring.wait(1.0)
+            wait_batch(ring, 1.0)
         assert all(getattr(c, "kind", None) != uring_api.COMPLETION_KIND_CANCEL for c in delivered)
         assert pending in delivered or any(c is pending for c in delivered)
     finally:
@@ -846,7 +852,7 @@ def test_close_skip_success_error_delivers_when_user_data_set():
         deadline = time.monotonic() + 1.0
         done = None
         while time.monotonic() < deadline:
-            batch = ring.wait(0.1)
+            batch = wait_batch(ring, 0.1)
             if pending in batch:
                 done = pending
                 break
@@ -870,7 +876,7 @@ def test_close_skip_success_success_with_user_data_still_skipped():
         assert ring.pending_count() == 1
         deadline = time.monotonic() + 1.0
         while ring.pending_count() and time.monotonic() < deadline:
-            assert pending not in ring.wait(0.1)
+            assert pending not in wait_batch(ring, 0.1)
         assert ring.pending_count() == 0
 
 
@@ -890,7 +896,7 @@ def test_close_skip_success_error_delivers_without_user_data():
         deadline = time.monotonic() + 1.0
         done = None
         while time.monotonic() < deadline:
-            batch = ring.wait(0.1)
+            batch = wait_batch(ring, 0.1)
             if pending in batch:
                 done = pending
                 break
@@ -921,6 +927,7 @@ def test_ring_close_nowait_no_completion():
 
     def on_complete(completion: object) -> None:
         delivered.append(completion)
+        ring.break_wait()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     fd = sock.detach()
@@ -965,7 +972,7 @@ def test_ring_close_nowait_pull_mode_does_not_surface():
             buf = bytearray(1)
             pending = ring.prepare_recv(reader.fileno(), buf, 0, token)
             writer.send(b"z")
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
         finally:
             reader.close()
             writer.close()
@@ -1002,7 +1009,7 @@ def test_ring_nowait_error_handler_skips_successful_close():
             writer.setblocking(False)
             pending = ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
             writer.send(b"y")
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
         finally:
             reader.close()
             writer.close()
@@ -1034,7 +1041,7 @@ def test_ring_nowait_error_handler_on_failed_close():
             writer.setblocking(False)
             pending = ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
             writer.send(b"x")
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
         finally:
             reader.close()
             writer.close()
@@ -1073,7 +1080,7 @@ def test_ring_nowait_error_handler_raise_uses_exception_handler():
             writer.setblocking(False)
             pending = ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
             writer.send(b"x")
-            batch = ring.wait(1.0)
+            batch = wait_batch(ring, 1.0)
         finally:
             reader.close()
             writer.close()

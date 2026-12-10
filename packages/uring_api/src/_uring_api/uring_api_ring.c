@@ -4,7 +4,8 @@
 
 #include "uring_api_ring.h"
 
-#include <stdlib.h>
+#include <errno.h>
+#include <time.h>
 
 #include "uring_api_bufgroup.h"
 #include "uring_api_bufview.h"
@@ -14,6 +15,23 @@
 #include "uring_api_fd_table.h"
 #include "uring_api_park.h"
 #include "uring_api_prepare.h"
+
+/* deadlines are CLOCK_MONOTONIC. the condvar uses that clock so
+ * pthread_cond_timedwait takes one directly. */
+static int cqe_cond_init(pthread_cond_t *cond) {
+    pthread_condattr_t attr;
+    int rc;
+
+    if (pthread_condattr_init(&attr) != 0) {
+        return -1;
+    }
+    rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (rc == 0) {
+        rc = pthread_cond_init(cond, &attr);
+    }
+    pthread_condattr_destroy(&attr);
+    return rc == 0 ? 0 : -1;
+}
 
 PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs) {
     UringApiRing *self = (UringApiRing *)type->tp_alloc(type, 0);
@@ -41,7 +59,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         PyObject_GC_Del(self);
         return NULL;
     }
-    if (pthread_cond_init(&self->cqe_cv, NULL) != 0) {
+    if (cqe_cond_init(&self->cqe_cv) != 0) {
         pthread_mutex_destroy(&self->cqe_mu);
 #ifdef URING_API_USE_PYTHREAD_RING_LOCK
         PyThread_free_lock(self->ring_lock);
@@ -52,6 +70,8 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         return NULL;
     }
     self->cqe_waiting = 0;
+    self->cqe_unblocked = 1;
+    self->min_sleeping = 1;
 #ifdef URING_API_USE_PYTHREAD_MUTEX
     self->refcount_mutex = PyThread_allocate_lock();
     if (!self->refcount_mutex) {
@@ -66,39 +86,21 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         return NULL;
     }
 #endif
-    if (UringApiIdlePark_init(&self->idle) < 0) {
-#ifdef URING_API_USE_PYTHREAD_MUTEX
-        PyThread_free_lock(self->refcount_mutex);
-        self->refcount_mutex = NULL;
-#endif
-        pthread_cond_destroy(&self->cqe_cv);
-        pthread_mutex_destroy(&self->cqe_mu);
-#ifdef URING_API_USE_PYTHREAD_RING_LOCK
-        PyThread_free_lock(self->ring_lock);
-        self->ring_lock = NULL;
-#endif
-        PyObject_GC_Del(self);
-        return NULL;
-    }
+    UringApiHostWait_init(&self->host_wait);
     self->setup_flags = 0;
-    ring_submission_policy_apply(self, 1, 1);
-    self->sq_waitable = false;
     self->skip_owner_break_wait = true;
     return (PyObject *)self;
 }
 
 int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
-    static char *keywords[] = {"entries",   "flags", "auto_submit", "cq_entries", "skip_owner_break_wait",
-                               "make_room", NULL};
+    static char *keywords[] = {"entries", "flags", "cq_entries", "skip_owner_break_wait", NULL};
     struct io_uring_params params;
     unsigned long entries_value = 8;
     unsigned long flags_value = 0;
     unsigned long cq_entries_value;
     unsigned int entries;
     unsigned int flags;
-    int auto_submit = 1;
     int skip_owner_break_wait = 1;
-    int make_room = 1;
     PyObject *flags_obj = NULL;
     PyObject *cq_entries_obj = NULL;
     int ret;
@@ -107,8 +109,8 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     /* flags is an object so an omitted argument is distinct from flags=0.
      * omitted means IORING_SETUP_SQPOLL. an explicit integer is used as
      * given, including 0. the C API passes that integer positionally. */
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOpOpp", keywords, &entries_value, &flags_obj, &auto_submit,
-                                     &cq_entries_obj, &skip_owner_break_wait, &make_room)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOOp", keywords, &entries_value, &flags_obj, &cq_entries_obj,
+                                     &skip_owner_break_wait)) {
         return -1;
     }
     if (flags_obj == NULL) {
@@ -171,16 +173,18 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->next_buf_group = 1;
         self->setup_flags = flags;
         self->owner_thread_id = 0;
-        ring_submission_policy_apply(self, auto_submit, make_room);
-        self->sq_waitable = false;
         self->skip_owner_break_wait = skip_owner_break_wait != 0;
         self->cqe_queue.items = NULL;
         self->cqe_queue.head = 0;
         self->cqe_queue.count = 0;
         self->cqe_queue.cap = 0;
         self->cqe_waiting = 0;
-        self->cqe_wake_sticky = 0;
-        self->cqe_waiter_in_enter = 0;
+        self->cqe_unblocked = 1;
+        self->min_sleeping = 1;
+        self->wait_in_loop = 0;
+        self->owner_in_wait = 0;
+        self->wait_leave = 0;
+        self->wait_in_enter = 0;
 
         memset(&self->ring, 0, sizeof(self->ring));
         memset(&params, 0, sizeof(params));
@@ -239,7 +243,6 @@ void UringApiRing_dealloc(UringApiRing *self) {
         self->refcount_mutex = NULL;
     }
 #endif
-    UringApiIdlePark_fini(&self->idle);
 #ifdef URING_API_USE_PYTHREAD_RING_LOCK
     if (self->ring_lock) {
         PyThread_free_lock(self->ring_lock);
@@ -267,6 +270,15 @@ int UringApiRing_clear(UringApiRing *self) {
 PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     int failed = 0;
 
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->wait_in_loop) {
+        PyErr_SetString(PyExc_RuntimeError, "cannot close while a wait is active");
+        failed = 1;
+    }
+    Py_END_CRITICAL_SECTION();
+    if (failed) {
+        return NULL;
+    }
     if (delivery_check_not_running(self) < 0) {
         return NULL;
     }
@@ -295,8 +307,6 @@ PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     if (failed) {
         return NULL;
     }
-    /* wake any host-side idle park after the ring is no longer open. */
-    UringApiIdlePark_signal(&self->idle);
     Py_RETURN_NONE;
 }
 
@@ -351,32 +361,6 @@ static PyObject *UringApiRing_get_running(UringApiRing *self, void *closure) {
 
 static PyObject *UringApiRing_pending_count(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     return PyLong_FromUnsignedLong(ring_pending_count(self));
-}
-
-static PyObject *UringApiRing_get_auto_submit(UringApiRing *self, void *closure) {
-    int enabled;
-
-    (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
-    enabled = self->submission_policy.auto_submit;
-    Py_END_CRITICAL_SECTION();
-    if (enabled) {
-        Py_RETURN_TRUE;
-    }
-    Py_RETURN_FALSE;
-}
-
-static PyObject *UringApiRing_get_make_room(UringApiRing *self, void *closure) {
-    int enabled;
-
-    (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
-    enabled = self->submission_policy.make_room;
-    Py_END_CRITICAL_SECTION();
-    if (enabled) {
-        Py_RETURN_TRUE;
-    }
-    Py_RETURN_FALSE;
 }
 
 static PyObject *UringApiRing_get_skip_owner_break_wait(UringApiRing *self, void *closure) {
@@ -543,10 +527,8 @@ PyObject *UringApiRing_stats(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
         stats_dict_put(dict, "submit_sq_full_events", stats.submit_sq_full_events) < 0 ||
         stats_dict_put(dict, "submit_sq_full_sqes", stats.submit_sq_full_sqes) < 0 ||
         stats_dict_put(dict, "wait_calls", stats.wait_calls) < 0 ||
-        stats_dict_put(dict, "wait_front_events", stats.wait_front_events) < 0 ||
-        stats_dict_put(dict, "wait_front_cqes", stats.wait_front_cqes) < 0 ||
-        stats_dict_put(dict, "wait_back_events", stats.wait_back_events) < 0 ||
-        stats_dict_put(dict, "wait_back_cqes", stats.wait_back_cqes) < 0 ||
+        stats_dict_put(dict, "reap_events", stats.reap_events) < 0 ||
+        stats_dict_put(dict, "reap_cqes", stats.reap_cqes) < 0 ||
         stats_dict_put(dict, "cq_overflow", stats.cq_overflow) < 0) {
         Py_DECREF(dict);
         return NULL;
@@ -663,31 +645,29 @@ static PyMethodDef UringApiRing_methods[] = {
      "is how many SQEs liburing had not yet copied (sqe_tail minus its\n"
      "userspace head). A copy of nothing adds nothing, and the count is not\n"
      "how many the kernel thread has still not issued.\n"
-     "main is the owning thread: submit(), the\n"
-     "flush ring.wait() does before harvest (and after its callback), and the\n"
-     "submit() a host does before wait_idle. wait_idle itself does not enter.\n"
-     "poll() does not submit. worker is the serve_completions harvest flush,\n"
-     "and one enter after a serve_completions callback when that thread\n"
-     "prepared a waitable SQE and the unique waiter is already held. A handler\n"
-     "that prepared only non-waitable SQEs does not enter. Once the host\n"
-     "has blocked, the host must also be inside that wait. Before the first\n"
-     "block the sleep flag is ignored (on the owning thread that enter counts\n"
-     "as main). submit_sq_full is a\n"
-     "make-room flush because the submission queue had no free slot, on any thread.\n"
+     "main is the owning thread: submit(), and a blocking wait() sleep\n"
+     "that publishes because it lands on the publish floor. A zero\n"
+     "timeout does not enter. poll() does not submit. worker is a\n"
+     "non-owner publish when that sleep lands on the same floor: a\n"
+     "serve_completions thread, a non-owner wait(), and a non-owner\n"
+     "break_wait NOP. The floor starts at 1, so the last worker\n"
+     "publishes until a blocking wait() drops it to 0. The whole\n"
+     "tail goes out, including a\n"
+     "nowait-only queue and a send-all next leg. An empty queue does not\n"
+     "enter. submit_sq_full is a make-room flush because the submission\n"
+     "queue had no free slot, on any thread.\n"
      "sqes/events is the average batch. sqe is not the sum of submit_*_sqes:\n"
      "the difference is SQEs not yet published.\n\n"
-     "wait_calls is every Ring.wait() that reached the reap, empty or not\n"
-     "(the application loop count). poll() and serve_completions are not\n"
-     "included. wait_front_* is the subset of those calls that got a CQE;\n"
-     "wait_back_* is the serve_completions reaper. One event is a reap that\n"
-     "returned a CQE, and *_cqes is how many that drain consumed (following\n"
-     "peeks are not extra events). An empty wait is not an event. cqe equals\n"
-     "wait_front_cqes +\n"
-     "wait_back_cqes, apart from sampling skew. cq_overflow is the kernel\n"
-     "overflow count at this call, or 0 after close.\n\n"
+     "wait_calls is every wait() that reached the reap. Empty calls count.\n"
+     "poll() and serve_completions are not included. reap_events is one\n"
+     "reap that returned a CQE, whoever held the kernel waiter. reap_cqes\n"
+     "is how many that drain consumed (following peeks are not extra\n"
+     "events). An empty reap is not an event. cqe equals reap_cqes, apart\n"
+     "from sampling skew. cq_overflow is the kernel overflow count at this\n"
+     "call, or 0 after close.\n\n"
      "Counters only increase. Subtract two snapshots; there is no reset.\n"
-     "cqe and the wait_* fields are sampled from the unique waiter and may be\n"
-     "one completion off the submission-side fields."},
+     "cqe and the reap_* fields are sampled from the unique waiter and may\n"
+     "be one completion off the submission-side fields."},
     {"submit", (PyCFunction)UringApiRing_submit, METH_NOARGS,
      "Flush prepared SQEs to the kernel. Returns the number of SQEs submitted "
      "(may be 0). With IORING_SETUP_SQPOLL the call is unconditional and the "
@@ -695,33 +675,28 @@ static PyMethodDef UringApiRing_methods[] = {
      "kernel thread has not consumed. A copy of nothing returns 0. The count includes those flushed to make room while "
      "filling a parked "
      "send-all next-leg. prepare_* fills SQEs; call submit() when "
-     "you want them to run, or rely on wait() which flushes a caller prepare "
-     "first when auto_submit is true (default). A send-all next leg, and a "
-     "copy off a per-fd FIFO, are published from that wait "
-     "even when auto_submit is false. An application SQE already queued "
-     "can go out with that publish. A setup flag the kernel rejects is OSError. "
-     "The unique CQ waiter also flushes before "
-     "harvest. After a serve_completions callback returns, that thread submits "
-     "once when it prepared a waitable SQE and the unique waiter is already "
-     "held. The whole queue is entered, so a non-waitable already queued rides "
-     "along. A handler that prepared only non-waitables does not submit. Once "
-     "the host has blocked in wait_idle with a timeout other "
-     "than zero, or opened a note_driver_waiting span, the host must also be "
-     "inside that span. Before that first block the sleep flag is ignored. A "
-     "callback that queued nothing does not submit. After the latch, a callback "
-     "that runs while the host is outside that wait does not submit either: the "
-     "host publishes on the way into the next blocking wait. "
-     "prepare() only fills. When make_room is on and "
-     "the SQ is full, prepare also flushes to make room. A send-all next leg "
-     "flushes even when make_room is off. The send-all completion copies "
-     "its conflict FIFO the same way, until the next send-all or until the "
-     "FIFO is empty. A failed copy leaves the head queued and raises. "
-     "The library does not complete those parked operations or wait for "
-     "pending_count to reach 0. submit() "
-     "publishes SQEs already in the queue and never raises "
-     "SubmissionQueueFull."},
+     "you want them to run. A blocking wait() publishes the whole "
+     "tail when a sleep lands on the publish floor. A zero timeout does "
+     "not. A serve_completions thread publishes the same way. The floor "
+     "starts at 1, so the last worker publishes until a blocking wait "
+     "drops it to 0. With no service thread that wait is the only "
+     "participant, so those sleeps publish. A callback that is still "
+     "running stays awake. The tail includes a nowait-only queue and a "
+     "send-all next leg. An empty queue does not enter on a plain ring. "
+     "A setup flag the kernel rejects is OSError. "
+     "prepare() fills a free slot. A full SQ enters to take one. A ring "
+     "that cannot hold the op raises RuntimeError before that enter. A "
+     "stuck poller is the same error. A send-all next leg and the FIFO "
+     "copy that completion starts enter the same way. The copy runs until "
+     "the next send-all or until the FIFO is empty. A failed copy leaves "
+     "the head queued and raises. The library does not complete those "
+     "parked operations or wait for pending_count to reach 0. submit() "
+     "publishes SQEs already in the queue."},
     {"serve_completions", (PyCFunction)UringApiRing_serve_completions, METH_NOARGS,
-     "Serve completions until stop_serving is called."},
+     "Serve completions until stop_serving is called. A kernel wait that "
+     "returns without a completion checks pending signals. On a worker "
+     "thread that does nothing. On the main thread SIGINT raises "
+     "KeyboardInterrupt."},
     {"stop_serving", (PyCFunction)UringApiRing_stop_serving, METH_NOARGS, "Ask completion workers to stop."},
     {"reset_serving", (PyCFunction)UringApiRing_reset_serving, METH_NOARGS, "Clear the completion service stop flag."},
     {"create_buf_group", _PyCFunction_CAST(UringApiRing_create_buf_group), URING_API_METH_KEYWORDS,
@@ -748,8 +723,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "immediately. Otherwise making room uses the same stuck RuntimeError as\n"
      "one slot. An SQPOLL queue that is partly full sleeps until both slots\n"
      "are free; the poller wait runs only when the queue is completely full.\n"
-     "SubmissionQueueFull means this call was not allowed to enter and the\n"
-     "ring can hold the pair."},
+     "A full queue submits to free both slots, then both are filled. A\n"
+     "failed enter does not take either new slot and is OSError."},
     {"construct_recv_buf", _PyCFunction_CAST(UringApiRing_construct_recv_buf), URING_API_METH_KEYWORDS,
      "Construct a one-shot provided-buffer recv Completion without reserving an SQE."},
     {"prepare_recv_buf", _PyCFunction_CAST(UringApiRing_prepare_recv_buf), URING_API_METH_KEYWORDS,
@@ -790,13 +765,13 @@ static PyMethodDef UringApiRing_methods[] = {
      "Accepts any constructed Completion, including cancel and poll_remove.\n"
      "Completion.timeout, when set, links a timeout SQE to the filled op.\n"
      "send_all links that same relative timeout again on each later leg.\n"
-     "Both slots are reserved first; a shortfall leaves the queue unchanged.\n"
-     "Returns the number accepted (SQE fills and parks). Does not submit;\n"
-     "wait()/submit() flush (or a full queue flushes when make_room is on and\n"
-     "the SQ is full). Completion.prepared is true only after an SQE fill.\n"
-     "make_room off and a full SQ raises SubmissionQueueFull.\n"
-     "A free slot is still filled. An enter the kernel rejects is OSError.\n"
-     "On error the prefix of the sequence may already be accepted."},
+     "Both slots are reserved first. A ring that cannot hold two raises\n"
+     "RuntimeError before any flush. A full queue submits to free both,\n"
+     "then both are filled. A failed enter does not take either new slot\n"
+     "and is OSError. A stuck poller is RuntimeError. Returns the number\n"
+     "accepted (SQE fills and parks). A free slot is filled without an\n"
+     "enter. Completion.prepared is true only after an SQE fill. On error\n"
+     "the prefix of the sequence may already be accepted."},
     {"prepare_send", _PyCFunction_CAST(UringApiRing_prepare_send), METH_FASTCALL,
      "Construct and prepare a send operation (convenience for construct_send + prepare)."},
     {"prepare_send_all", _PyCFunction_CAST(UringApiRing_prepare_send_all), METH_FASTCALL,
@@ -958,55 +933,57 @@ static PyMethodDef UringApiRing_methods[] = {
     {"prepare_socket", _PyCFunction_CAST(UringApiRing_prepare_socket), URING_API_METH_KEYWORDS,
      "Construct and prepare a socket creation (convenience for construct_socket + prepare)."},
     {"break_wait", (PyCFunction)UringApiRing_break_wait, METH_NOARGS,
-     "Open the wait_idle park immediately. When completion service is idle, latch a sync "
-     "ring.wait()/poll() wake and post a NOP only if that wait is already inside io_uring_enter "
-     "(no Completion object; tagged wake user_data). Skipped while serve workers own reaping. "
-     "With skip_owner_break_wait (default, fixed at construction), a call from the thread that "
-     "created the ring does nothing: that thread looks at queued work before it parks. "
-     "Ring(skip_owner_break_wait=False) keeps the latch, including a call that arrives before "
-     "another thread parks in wait() or wait_idle(). stop_serving still posts a NOP "
-     "to kick the unique waiter. NOP failure still succeeds after signalling."},
-    {"wait_idle", _PyCFunction_CAST(UringApiRing_wait_idle), URING_API_METH_KEYWORDS,
-     "Host-side park until break_wait/close or timeout. Returns True if signalled, False on timeout. "
-     "SIGINT during a blocking park raises KeyboardInterrupt. Any other interrupt "
-     "returns False and leaves the gate closed. "
-     "At most one concurrent waiter; many break_wait callers may signal the same park. "
-     "Marks the host as inside its blocking wait for the duration of the acquire. "
-     "A timeout of None or greater than zero latches driver_blocks. A zero timeout "
-     "is a poll and does not."},
+     "Latch the one leave flag for the host park, wait() or poll(), including "
+     "a sole wait(). Broadcast, and post a NOP if that call is already inside "
+     "io_uring_enter (no Completion object; tagged wake user_data). The call "
+     "that sees the flag clears it on the way out, including a zero timeout. "
+     "A service worker is not NOP'd. With skip_owner_break_wait (default, "
+     "fixed at construction), a call from the thread that created the ring "
+     "does nothing unless that thread is already inside wait() or poll(). It "
+     "looks at queued work before it parks. A call from any other thread sets "
+     "the same leave flag. Ring(skip_owner_break_wait=False) keeps the latch, "
+     "including a call that arrives before another thread parks. stop_serving posts a "
+     "NOP to kick a worker blocked in the kernel. It does not end a sole "
+     "wait(). NOP failure still succeeds after signalling."},
     {"note_driver_waiting", (PyCFunction)UringApiRing_note_driver_waiting, METH_O,
      "True or False. The host calls True before the submit that precedes a blocking "
-     "wait_idle, and False after that wait returns. Nested with the mark wait_idle "
-     "itself takes around the acquire. True also latches driver_blocks. Once that "
-     "latch is set, a callback submits only while this span or wait_idle is held, "
-     "because the host will submit again on the next blocking wait. Before the "
-     "latch, the sleep flag is ignored. False without a matching True raises "
+     "wait(), and False after that wait returns. Nested with the mark wait() "
+     "itself takes around the call. True also latches driver_blocks. This does not "
+     "change the awake count or the publish floor. Before a blocking wait(), "
+     "the last worker publishes. After that call drops the floor, a worker leaves "
+     "the tail while the host is awake. False without a matching True raises "
      "ValueError. False does not clear the latch."},
     {"poll", _PyCFunction_CAST(UringApiRing_poll), URING_API_METH_KEYWORDS,
-     "Same park as wait() but does not harvest and does not submit. Prepared SQEs stay "
-     "queued until submit() or wait(). timeout None blocks, 0 peeks, >0 is seconds. Same "
-     "unique-waiter slot as wait(). A peek that does not enter does not fail a setup "
-     "flag. An enter the kernel rejects is OSError."},
+     "wait() that leaves when a copy is queued, without running a callback. "
+     "The copy stays queued and the exit wakes a worker. A later wait() delivers "
+     "it. Does not submit. Prepared SQEs stay queued until submit() or a wait() "
+     "sleep that lands on the publish floor. A driver that only polls, and has "
+     "no workers, calls submit(). timeout None has no deadline, 0 peeks, and a "
+     "positive value is the longest the call may block. It may return sooner. "
+     "Uses the same reap loop as wait(), so the two cannot run together. It can "
+     "run beside serve_completions(). A peek that does not enter does not fail a "
+     "setup flag. An enter the kernel rejects is OSError."},
     {"wait", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,
-     "If auto_submit is on, flush prepared SQEs, then wait for ready completions "
-     "with the given timeout. A plain ring flushes before the first reap only "
-     "when the queue holds a waitable SQE. A direct nowait stays queued until "
-     "submit(), a full SQ, or a later waitable flush. SQPOLL publishes an "
-     "unpublished tail before that reap, including a nowait-only queue. "
-     "With no callback, returns a list (possibly empty on timeout/break_wait). With a "
-     "delivery callback, invokes it once per user-visible CQE and returns None; empty "
-     "drains skip the callback. After the burst, submit when this thread's "
-     "publish count moved: a waitable SQE on a plain ring, and also a direct "
-     "nowait under SQPOLL. A burst that prepared nothing does not enter. A "
-     "blocking or timed wait that delivered nothing, and was not a break_wait, "
-     "parks again after that flush. "
-     "With auto_submit off that repark still happens when the burst filled "
-     "housekeeping (a send-all next leg, or a parked copy). A caller prepare "
-     "stays unpublished unless make_room or that housekeeping publish copies "
-     "a tail it is already on. wait() does not flush merely because the "
-     "queue is full. A timed "
-     "wait keeps its original deadline and parks again with the time still "
-     "left. A peek still returns."},
+     "Host entry into the same reap loop as serve_completions(). The kernel "
+     "waiter copies every ready completion, then every participant pulls "
+     "one copy and runs the callback. With no service thread this call is "
+     "the only participant: the receive slot stays WAITING until it "
+     "returns, so a service thread cannot start. "
+     "A positive timeout is the longest this call may block waiting. "
+     "Callback delivery is outside that bound, so the call can run "
+     "longer than the timeout. It may also return sooner. "
+     "A zero timeout does not block. It peeks while the CQ still has "
+     "completions, runs those callbacks, and returns when a peek finds "
+     "none. A peek that returns EINTR checks signals and peeks again. "
+     "That retry does not block. Blocking sleeps "
+     "are sliced to 100ms so a signal can be checked between them. SIGINT raises "
+     "KeyboardInterrupt. A handler that returns does not end the call. "
+     "Returns None. break_wait and the timeout are the same return. "
+     "Requires a delivery callback. "
+     "At most one host wait can be in the loop. "
+     "A timeout of None or greater than zero latches driver_blocks and drops "
+     "the publish floor to 0. That drop sticks. A zero timeout "
+     "does neither, and does not count as sleep."},
     {"__enter__", (PyCFunction)UringApiRing_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)UringApiRing_exit, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}};
@@ -1019,34 +996,17 @@ static PyGetSetDef UringApiRing_getset[] = {
     {"closed", (getter)UringApiRing_get_closed, NULL, NULL, NULL},
     {"running", (getter)UringApiRing_get_running, NULL, NULL, NULL},
     {"driver_waiting", (getter)UringApiRing_get_driver_waiting, NULL,
-     "True while the host is inside wait_idle or a note_driver_waiting span.", NULL},
+     "True while the host is inside wait() or a note_driver_waiting span.", NULL},
     {"driver_blocks", (getter)UringApiRing_get_driver_blocks, NULL,
-     "True after the host has blocked in wait_idle with a timeout other than zero, "
+     "True after the host has blocked in wait() with a timeout other than zero, "
      "or has called note_driver_waiting(True). Stays true. A zero timeout does not set it.",
-     NULL},
-    {"auto_submit", (getter)UringApiRing_get_auto_submit, NULL,
-     "Fixed at construction (default true). Independent of make_room. When "
-     "true, wait() and a completion handler publish a caller prepare at the "
-     "usual points. When false, a caller prepare stays unpublished until "
-     "submit(), unless make_room or a housekeeping publish copies a tail it "
-     "is already on. Housekeeping is a send-all next leg, or a copy off "
-     "a per-fd FIFO.",
-     NULL},
-    {"make_room", (getter)UringApiRing_get_make_room, NULL,
-     "Fixed at construction (default true). Independent of auto_submit. When "
-     "true, prepare submits and waits until it can take a slot. A plain ring "
-     "blocks inside that submit. SQPOLL publishes, then waits for the kernel "
-     "thread to consume a slot. When false, a full SQ raises "
-     "SubmissionQueueFull and does not enter. A send-all next leg, and the "
-     "FIFO copy that completion starts, still flush. "
-     "An enter the kernel rejects is OSError.",
      NULL},
     {"skip_owner_break_wait", (getter)UringApiRing_get_skip_owner_break_wait, NULL,
      "Fixed at construction (default true). When true, break_wait() from the thread that "
-     "created the ring does nothing. That thread looks at queued work before it parks, so a "
-     "wake from itself only adds an empty wait. Pass false when another thread will wait() "
-     "or wait_idle() and this thread must arm that wake before the other thread parks. The "
-     "latch sticks if it arrives first. stop_serving still posts a NOP.",
+     "created the ring does nothing unless that thread is already inside wait(). "
+     "It looks at queued work before it parks. Pass false when another thread will wait() "
+     "and this thread must arm that wake before the other thread parks. The "
+     "latch sticks if it arrives first. stop_serving still posts a NOP for a worker.",
      NULL},
     {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},
     {"exception_handler", (getter)UringApiRing_get_exception_handler, (setter)UringApiRing_set_exception_handler, NULL,

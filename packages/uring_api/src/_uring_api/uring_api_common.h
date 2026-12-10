@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #if !defined(IO_URING_VERSION_MAJOR) || !defined(IO_URING_VERSION_MINOR)
@@ -101,7 +102,7 @@ static inline PyObject *uring_api_xnewref_locked(UringApiMutex *mutex, PyObject 
     return value;
 }
 
-#include "uring_api_idle.h"
+#include "uring_api_host_wait.h"
 
 #ifndef _PyCFunction_CAST
 #define _PyCFunction_CAST(func) ((PyCFunction)(void (*)(void))(func))
@@ -204,7 +205,8 @@ typedef struct UringApiStagedCQE {
     unsigned long long leg_index;
 } UringApiStagedCQE;
 
-/* extra serve workers: copied CQEs, not the kernel CQ. */
+/* staged copies of ready CQEs. the unique waiter pushes; every participant
+ * pulls, including a lone reaper. not the kernel CQ. */
 typedef struct UringApiCqeFifo {
     UringApiStagedCQE *items;
     size_t head;
@@ -232,58 +234,8 @@ struct UringApiFdSlot {
     struct UringApiFdSlot *hash_next;
 };
 
-/* callback publish rule. auto_submit must also be on.
- * WHEN_WAITER_HELD: this thread committed a waitable SQE since the
- * snapshot, the unique waiter is held, and once the host has blocked it
- * is inside that park. before the first block the sleep flag is ignored.
- * a handler that prepared only non-waitables does not publish.
- * END_OF_TURN: this thread kept any SQE since the snapshot, including a
- * direct nowait. the unique waiter and the host park are not checked.
- * SQPOLL uses that rule. publishing the tail is not an io_uring_enter. */
-enum {
-    URING_API_CALLBACK_SUBMIT_OFF = 0,
-    URING_API_CALLBACK_SUBMIT_WHEN_WAITER_HELD = 1,
-    URING_API_CALLBACK_SUBMIT_END_OF_TURN = 2
-};
-
-/* automatic io_uring_enter decisions. ring_submission_policy_apply fills
- * this from auto_submit, make_room, and SQPOLL. the same flags apply on
- * every thread. setup flags such as SINGLE_ISSUER and DEFER_TASKRUN are
- * not read here: a thread that must not enter finds out from
- * io_uring_enter, as OSError. a path that does not enter does not raise.
- * before_reap and the callback publish follow auto_submit. on_sq_full
- * follows make_room. the two are independent and both default on.
- * SQPOLL uses the same points. io_uring_submit copies the tail and the
- * kernel thread issues. callback_submit is END_OF_TURN in that mode, so
- * a direct nowait counts and the waiter and host-park gates stay off.
- * a full SQ with make_room off returns
- * without entering and the caller raises SubmissionQueueFull. wait()
- * publishes before the first reap, and again after a burst when this
- * thread's publish count moved. under SQPOLL the before-reap publish
- * includes a nowait-only queue. liburing copies the
- * tail when its userspace head is behind and skips the enter when that
- * copy published nothing. sq_waitable, the unique waiter, and the
- * driver_blocks latch stay runtime checks for WHEN_WAITER_HELD. both
- * rules compare one per-thread count. a plain ring moves it for a
- * waitable SQE. SQPOLL also moves it for a direct nowait. submit stats
- * in that mode count sqe_tail minus liburing's userspace head, not SQEs
- * the kernel thread has not issued. housekeeping is a next leg, or a
- * copy off a per-fd FIFO. both always flush when the SQ is full.
- * make_room is not consulted. the send_all completion is the only FIFO
- * drain. a failed copy leaves the head queued and raises. the
- * library does not complete those parked ops. housekeeping
- * does not follow auto_submit. every thread tries to publish it.
- * the publish copies the whole unpublished tail, so an application SQE
- * already queued can ride along. see docs/AUTO_SUBMIT.md. */
-typedef struct UringApiSubmissionPolicy {
-    bool auto_submit;
-    /* prepare submits to free a slot. independent of auto_submit. */
-    bool make_room;
-    unsigned char callback_submit;
-} UringApiSubmissionPolicy;
-
 /* ring_flush_pending bucket. 0 is the owning thread so a zeroed ring needs
- * no init: submit(), the wait() flush, and the submit before wait_idle.
+ * no init: submit(), and a blocking wait() whose sleep publishes.
  * Nested flushes keep the pushed bucket. A full-SQ make-room flush pushes
  * SQ_FULL so it is not counted as that deliberate enter. poll() never submits. */
 enum {
@@ -304,15 +256,15 @@ typedef struct UringApiStatCounters {
     uint64_t submit_events[URING_API_SUBMIT_KIND_COUNT];
     uint64_t submit_sqes[URING_API_SUBMIT_KIND_COUNT];
     _Atomic uint64_t cqe;
-    /* one reap that returned a CQE, plus how many CQEs that drain consumed.
-     * empty timeout / peek is not an event. unique waiter only.
-     * wait_calls counts every Ring.wait() that reached the reap, empty or
-     * not. poll() and serve_completions are not included. */
+    /* wait_calls counts every Ring.wait() that reached the reap, empty or
+     * not. poll() and serve_completions are not included.
+     * reap_* is one reap that returned a CQE, plus how many CQEs that
+     * drain consumed. empty timeout / peek is not an event. the unique
+     * waiter writes both, whether that waiter is wait() or a service
+     * thread. */
     _Atomic uint64_t wait_calls;
-    _Atomic uint64_t wait_front_events;
-    _Atomic uint64_t wait_front_cqes;
-    _Atomic uint64_t wait_back_events;
-    _Atomic uint64_t wait_back_cqes;
+    _Atomic uint64_t reap_events;
+    _Atomic uint64_t reap_cqes;
 } UringApiStatCounters;
 
 struct UringApiRing {
@@ -326,18 +278,43 @@ struct UringApiRing {
 #ifdef URING_API_USE_PYTHREAD_RING_LOCK
     PyThread_type_lock ring_lock;
 #endif
-    /* completion workers: one kernel waiter dumps CQEs; the rest pack one each. */
+    /* cqe_mu and cqe_cv guard the copy queue and the unique waiter.
+     * cqe_cv is CLOCK_MONOTONIC, the same clock as the wait deadlines. */
     pthread_mutex_t cqe_mu;
     pthread_cond_t cqe_cv;
     UringApiCqeFifo cqe_queue;
     int cqe_waiting;
-    /* sync ring.wait/poll. break_wait sets the latch; the next blocking enter
-     * consumes it and returns. cqe_waiter_in_enter is 1 only inside
-     * io_uring_enter, so a same-thread callback does not post a wake NOP. */
-    int cqe_wake_sticky;
-    int cqe_waiter_in_enter;
+    /* threads that can still publish later. starts at 1 for the driving
+     * thread. each serve_completions thread adds one on entry and drops
+     * it on the way out. a thread drops it while blocked in cond_wait or
+     * in the kernel reap. wait() uses those same sleeps, including
+     * when it is the sole reaper. publish when the decrement lands on
+     * min_sleeping. that floor starts at 1: the owner is counted and is
+     * not yet a sleeper, so the last worker publishes. the first blocking
+     * wait() drops the floor to 0 and leaves it there. a zero timeout
+     * does not. poll() and note_driver_waiting do not. after the drop, a
+     * sleep publishes only when it would leave nobody awake. both fields
+     * are protected by cqe_mu. */
+    int cqe_unblocked;
+    int min_sleeping;
+    /* host participant in the shared reap loop: wait() or poll().
+     * not a service worker. with no other participant this thread is
+     * the reaper. wait_leave is the one break_wait latch. it ends
+     * whichever of those calls is in the loop, or the next one if that
+     * call has not entered yet. the call that sees it clears the latch
+     * on the way out, including a zero timeout. it does not stick for
+     * a later call. wait_in_enter is 1 while that call is inside
+     * io_uring_enter. break_wait posts a wake NOP for that enter. */
+    int wait_in_loop;
+    /* 1 while the creating thread is inside wait() or poll(). break_wait from
+     * that thread sets wait_leave even when skip_owner_break_wait is on.
+     * a call before the wait, or while another thread is the waiter,
+     * still heeds the flag. cleared with wait_in_loop. */
+    int owner_in_wait;
+    int wait_leave;
+    int wait_in_enter;
     UringApiMutex refcount_mutex;
-    UringApiIdlePark idle;
+    UringApiHostWait host_wait;
     unsigned int delivery_active_workers;
     unsigned int receive_state;
     unsigned short next_buf_group;
@@ -351,18 +328,6 @@ struct UringApiRing {
     unsigned long long owner_thread_id;
     bool delivery_stop_requested;
     bool initialized;
-    /* automatic enters. filled from auto_submit, make_room, and the setup flags. */
-    UringApiSubmissionPolicy submission_policy;
-    /* SQ holds an SQE the next wait() should submit. set when a Completion
-     * is attached to an SQE, and when a cancel is queued, except a nowait
-     * cancel of a recv_multishot with no_deliver_multi (nothing to wait for).
-     * a direct close, shutdown, or poll_remove does not set it. one that was
-     * parked on a conflict FIFO does, so the wait that releases
-     * the tail also submits it. cleared once a submit publishes the SQ.
-     * under SQPOLL that is the tail copy, not the kernel thread consuming
-     * the SQE. a non-waitable SQE already ahead of a waitable one still
-     * rides that submit: the SQ is ordered. */
-    bool sq_waitable;
     /* fixed at init (default true). break_wait from the creating thread
      * does nothing, so that thread does not latch an empty wait. false
      * when another thread waits: the owner's break_wait must stick even
@@ -477,7 +442,5 @@ static inline int completion_is_accepted(const UringApiCompletion *c) {
 }
 
 #define URING_API_CAPI_FEATURES (URING_API_CAPI_FEATURE_CORE)
-
-extern PyObject *UringApiSubmissionQueueFullError;
 
 #endif

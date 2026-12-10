@@ -29,11 +29,12 @@ def test_ring_construct_read_accepts_keywords():
         ring.prepare(completion)
 
 
-def test_ring_wait_idle_accepts_timeout_keyword():
+def test_ring_wait_accepts_timeout_keyword():
     require_uring()
 
     with uring_api.Ring() as ring:
-        assert ring.wait_idle(timeout=0) is False
+        ring.callback = lambda _completion: None
+        ring.wait(timeout=0)
 
 
 def test_ring_poll_accepts_timeout_keyword():
@@ -50,11 +51,7 @@ def test_ring_constructor_still_uses_tuple_keywords():
     with uring_api.Ring(
         entries=8,
         flags=0,
-        auto_submit=True,
         skip_owner_break_wait=False,
-        make_room=False,
     ) as ring:
         assert ring.closed is False
         assert ring.skip_owner_break_wait is False
-        assert ring.make_room is False
-        assert ring.auto_submit is True

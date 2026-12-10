@@ -475,23 +475,6 @@ class _FakeUringRing:
     def driver_blocks(self) -> bool:
         return self._driver_blocks
 
-    def wait_idle(self, timeout: float | None = None) -> bool:
-        """Park until ``break_wait`` (matches ``uring_api.Ring.wait_idle``)."""
-
-        if self.closed:
-            raise RuntimeError("ring is closed")
-        if timeout != 0:
-            self._driver_blocks = True
-        if timeout == 0:
-            if self._idle_event.is_set():
-                self._idle_event.clear()
-                return True
-            return False
-        woke = self._idle_event.wait(timeout=timeout)
-        if woke:
-            self._idle_event.clear()
-        return woke
-
     def submit(self) -> int:
         """Flush prepared SQEs (no-op for fakes that arm work at prepare_*)."""
 
@@ -1441,14 +1424,25 @@ class _FakeUringRing:
         return completion
 
     def wait(self, timeout: float | None = None) -> list[SimpleNamespace] | None:
-        """Harvest queued completions, matching ``uring_api.Ring.wait``.
+        """Harvest queued completions, or park while the driver is marked waiting.
 
-        With a callback: deliver each CQE and return None (empty skips
-        the callback). Without: return a list (possibly empty).
+        With no service thread and a callback: deliver each CQE and return
+        None. Without a callback: return a list. ``note_driver_waiting(True)``
+        is the threaded host: park until ``break_wait`` and leave the queue
+        for ``serve_completions``.
         """
 
         if self.closed:
             raise RuntimeError("ring is closed")
+        if self.driver_waiting:
+            if timeout != 0:
+                self._driver_blocks = True
+            if timeout == 0:
+                self._idle_event.clear()
+                return None
+            if self._idle_event.wait(timeout=timeout):
+                self._idle_event.clear()
+            return None
         batch: list[SimpleNamespace]
         completion = self._pop_completion()
         if completion is not None:

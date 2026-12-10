@@ -3743,7 +3743,7 @@ def _stop_from_other_thread(scheduler) -> None:
     """``stop`` via ``call_soon_threadsafe`` from a thread that did not create the ring.
 
     ``break_wait`` on the creating thread is a no-op, so a poster running on
-    the test thread never opens a parked ``wait_idle``.
+    the test thread never opens a parked ``wait``.
     """
 
     done = threading.Thread(target=lambda: scheduler.call_soon_threadsafe(scheduler.stop))
