@@ -159,4 +159,3 @@ static PyObject *demo(PyObject *self, PyObject *noargs) {
 
 For architecture and runtime context:
 - `docs/ARCHITECTURE.md`
-- `docs/ISSUES.md`
