@@ -3060,18 +3060,20 @@ class UringProactor(ProactorBase):
     def _wait_inline(self, deadline: float | None = None) -> None:
         """Block in ``ring.wait``; delivery runs via the registered ring callback.
 
-        ``ring.wait`` flushes prepared SQEs itself when this thread may submit
-        and ``sq_waitable`` is set. A cancel sets that bit unless it is nowait
-        and the target is a ``recv_multishot`` with ``no_deliver_multi``.
-        No separate ``ring.submit()`` before wait.
+        A blocking ``ring.wait`` publishes prepared SQEs when it sleeps.
+        ``ring.wait(0)`` does not. A zero deadline submits first, then peeks,
+        so a prepared recv or cancel enters without a caller ``submit()``.
 
         Wait after ``close()`` is undefined (misuse), not a recovery path.
         Submit methods likewise skip ``_check_open()``; the closed ring fails.
         """
 
-        # deadline==0: one non-blocking harvest (selector wait(0) analogue)
-        # callback mode: wait delivers non-empty batches and returns None
-        self._ring.wait(self._timeout_until_deadline(deadline))
+        # deadline==0: one non-blocking harvest (selector wait(0) analogue).
+        # the ring peek does not publish, so flush before it.
+        timeout = self._timeout_until_deadline(deadline)
+        if timeout == 0:
+            self._ring.submit()
+        self._ring.wait(timeout)
 
     def _wait_workers(self, deadline: float | None = None) -> None:
         """Park on ``ring.wait`` while completion workers own CQ reaping.
@@ -3115,7 +3117,7 @@ class UringProactor(ProactorBase):
 
         When wait runs on an executor under SINGLE_ISSUER, that thread cannot
         flush — publish on the issuer here before hopping. Same-thread
-        ``wait(0)`` relies on ``ring.wait``'s own flush.
+        ``wait(0)`` submits in ``_wait_inline`` before the peek.
         """
 
         if deadline == 0:

@@ -64,8 +64,9 @@ is the one that becomes ready.
 proactor the Qt thread is the only reaper, and that fd is readable when
 the completion queue has events. A `QSocketNotifier` for read puts the
 ring in Qt's poll. The slot disables the notifier, calls `wait(0)`
-(`ring.wait(0)`, which reaps and flushes submissions this thread may
-publish), then enables the notifier again while the proactor is open.
+(the inline proactor submits, then `ring.wait(0)` reaps; a zero
+timeout on the ring itself does not publish), then enables the
+notifier again while the proactor is open.
 
 That is the same wake qasync uses for a socket: readiness is a Qt event.
 
