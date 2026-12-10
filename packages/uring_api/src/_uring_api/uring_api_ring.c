@@ -953,13 +953,15 @@ static PyMethodDef UringApiRing_methods[] = {
      "the tail while the host is awake. False without a matching True raises "
      "ValueError. False does not clear the latch."},
     {"poll", _PyCFunction_CAST(UringApiRing_poll), URING_API_METH_KEYWORDS,
-     "Report whether the CQ has an entry. Does not harvest and does not submit. "
-     "Prepared SQEs stay queued until submit() or a sleep that lands on the "
-     "publish floor. A driver that only polls, and has no workers, calls submit(). "
-     "timeout None has no deadline, 0 peeks, and a positive value is the longest "
-     "the call may block. It may return sooner. Uses the same receive slot "
-     "as a sole wait(), so the two cannot run together. A peek that does not "
-     "enter does not fail a setup flag. An enter the kernel rejects is OSError."},
+     "wait() that leaves when a copy is queued, without running a callback. "
+     "The copy stays queued and the exit wakes a worker. A later wait() delivers "
+     "it. Does not submit. Prepared SQEs stay queued until submit() or a wait() "
+     "sleep that lands on the publish floor. A driver that only polls, and has "
+     "no workers, calls submit(). timeout None has no deadline, 0 peeks, and a "
+     "positive value is the longest the call may block. It may return sooner. "
+     "Uses the same reap loop as wait(), so the two cannot run together. It can "
+     "run beside serve_completions(). A peek that does not enter does not fail a "
+     "setup flag. An enter the kernel rejects is OSError."},
     {"wait", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,
      "Host entry into the same reap loop as serve_completions(). The kernel "
      "waiter copies every ready completion, then every participant pulls "

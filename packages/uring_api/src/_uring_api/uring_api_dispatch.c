@@ -23,7 +23,7 @@ static void report_nowait_error(UringApiRing *self, int res, unsigned int flags,
 
 static int delivery_invoke_one(UringApiRing *self, PyObject *completion, UringApiCompletionCallback c_callback,
                                void *c_callback_user_data, PyObject *py_callback);
-static int participant_service_loop(UringApiRing *self, int as_wait, int timeout_kind,
+static int participant_service_loop(UringApiRing *self, int as_wait, int reap_only, int timeout_kind,
                                     struct __kernel_timespec *timeout, UringApiCompletionCallback c_callback,
                                     void *c_callback_user_data, PyObject *py_callback);
 static int service_publish(UringApiRing *self);
@@ -56,52 +56,6 @@ static int reap_one_cqe(UringApiRing *self, int timeout_kind, struct __kernel_ti
     }
     errno = EINVAL;
     return -EINVAL;
-}
-
-/* poll() only. Does not join the reap loop and does not harvest.
- * Shares wait_leave and wait_in_enter with wait(). A leave flag
- * already set is consumed here: peek, and return -EAGAIN when the
- * CQ is empty. Otherwise wait_in_enter covers the enter, so
- * break_wait can NOP it, and the flag is cleared on the way out.
- * A peek does not touch the flag. serve_completions must not call
- * this: its waiter is woken by the copy queue. */
-static int reap_host_cqe(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout,
-                         struct io_uring_cqe **cqe_out) {
-    int skip;
-    int ret;
-
-    if (timeout_kind == URING_API_WAIT_PEEK) {
-        return reap_one_cqe(self, timeout_kind, timeout, cqe_out);
-    }
-
-    pthread_mutex_lock(&self->cqe_mu);
-    if (self->wait_leave) {
-        self->wait_leave = 0;
-        skip = 1;
-    } else {
-        self->wait_in_enter = 1;
-        skip = 0;
-    }
-    pthread_mutex_unlock(&self->cqe_mu);
-
-    if (skip) {
-        ret = io_uring_peek_cqe(&self->ring, cqe_out);
-        if (ret == 0 && cqe_out != NULL && *cqe_out != NULL) {
-            return 0;
-        }
-        if (cqe_out != NULL) {
-            *cqe_out = NULL;
-        }
-        return -EAGAIN;
-    }
-
-    ret = reap_one_cqe(self, timeout_kind, timeout, cqe_out);
-
-    pthread_mutex_lock(&self->cqe_mu);
-    self->wait_in_enter = 0;
-    self->wait_leave = 0;
-    pthread_mutex_unlock(&self->cqe_mu);
-    return ret;
 }
 
 int skip_success_omit_delivery(UringApiRing *self, UringApiCompletion *completion, int res, unsigned int flags) {
@@ -1060,6 +1014,8 @@ enum {
     CQE_CLAIM_STOP = 3,
     CQE_CLAIM_LEAVE = 4,
     CQE_CLAIM_FAIL = 5,
+    /* poll(): the queue has a copy. leave it there. */
+    CQE_CLAIM_READY = 6,
 };
 
 /* What the cond wait is waiting for. The host and a service thread
@@ -1067,6 +1023,7 @@ enum {
 struct cqe_claim_view {
     int as_wait;
     int peek;
+    int reap_only;
     const struct timespec *deadline;
 };
 
@@ -1075,6 +1032,10 @@ struct cqe_claim_view {
  * slot: the caller does that once, still holding the mutex. */
 static int claim_is_ready(UringApiRing *self, const struct cqe_claim_view *view) {
     if (self->cqe_queue.count > 0) {
+        /* poll leaves the copy for a worker or a later wait(). */
+        if (view->reap_only) {
+            return CQE_CLAIM_READY;
+        }
         return CQE_CLAIM_TAKE;
     }
     if (view->as_wait) {
@@ -1181,11 +1142,11 @@ static int claim_predicate(void *userdata) {
 /* cqe_mu held, GIL not held, both on return including -1.
  * claim_is_ready runs before the count drops, so a condition that is
  * already true does not publish. The drop then covers the whole
- * cond_wait_for, including its signal slices. A worker passes
- * check_signals 0 and blocks in one pthread_cond_wait. The predicate's
- * claim code is returned as-is. A deadline the predicate did not
- * report is LEAVE. -1 means a publish or a signal handler set an
- * exception. */
+ * cond_wait_for, including its signal slices. poll() stays in the
+ * awake count and does not publish. A worker passes check_signals 0
+ * and blocks in one pthread_cond_wait. The predicate's claim code is
+ * returned as-is. A deadline the predicate did not report is LEAVE.
+ * -1 means a publish or a signal handler set an exception. */
 static int cqe_cond_wait_for(UringApiRing *self, const struct cqe_claim_view *view, int check_signals) {
     struct cqe_wait_pred pred;
     int result;
@@ -1198,6 +1159,15 @@ static int cqe_cond_wait_for(UringApiRing *self, const struct cqe_claim_view *vi
 
         if (ready > 0) {
             return ready;
+        }
+        /* poll sleeps here without dropping cqe_unblocked. */
+        if (view->reap_only) {
+            result = uring_api_cond_wait_for(&self->cqe_cv, &self->cqe_mu, claim_predicate, &pred, view->deadline,
+                                             check_signals);
+            if (result == 0) {
+                return CQE_CLAIM_LEAVE;
+            }
+            return result;
         }
         prepared = claim_prepare_sleep(self, view);
         if (prepared < 0) {
@@ -1221,13 +1191,14 @@ static int cqe_cond_wait_for(UringApiRing *self, const struct cqe_claim_view *vi
  * sticky leave, peek with another reaper already held, or the deadline.
  * as_wait is also check_signals: only that participant slices. */
 static int cqe_queue_claim(UringApiRing *self, UringApiStagedCQE *item, int as_wait, const struct timespec *deadline,
-                           int peek) {
+                           int peek, int reap_only) {
     struct cqe_claim_view view;
     int result;
     int popped;
 
     view.as_wait = as_wait;
     view.peek = peek;
+    view.reap_only = reap_only;
     view.deadline = deadline;
 
     pthread_mutex_lock(&self->cqe_mu);
@@ -1565,8 +1536,10 @@ static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int ke
     return !delivery_should_stop(self);
 }
 
-/* Shared reap loop for serve_completions() and for wait().
- * as_wait is that host participant.
+/* Shared reap loop for serve_completions(), wait(), and poll().
+ * as_wait is that host participant. reap_only is poll(): leave when a
+ * copy is queued, without a callback and without publishing. That
+ * sleep stays in the awake count.
  * It leaves on its deadline or on the sticky leave flag. With no service
  * thread it is the only participant. Its condvar wait is one sleep.
  * Signal checks slice that sleep to 100ms and the awake count stays down
@@ -1582,17 +1555,22 @@ static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int ke
  * that floor is 1, so the last worker publishes. After it drops to 0, a
  * callback still running or a driving thread outside this loop keeps
  * the tail queued.
- * Returns 0, or -1 with an exception set. */
-static int participant_service_loop(UringApiRing *self, int as_wait, int timeout_kind,
+ * Returns 0, or 1 when poll() left a copy queued, or -1 with an
+ * exception set. */
+static int participant_service_loop(UringApiRing *self, int as_wait, int reap_only, int timeout_kind,
                                     struct __kernel_timespec *timeout, UringApiCompletionCallback c_callback,
                                     void *c_callback_user_data, PyObject *py_callback) {
     int failed = 0;
+    int saw_ready = 0;
     struct timespec deadline_storage;
     const struct timespec *deadline = NULL;
     int peek = 0;
 
-    if (as_wait) {
+    /* poll() is this loop and does not count as wait(). */
+    if (as_wait && !reap_only) {
         ring_note_relaxed(&self->stats.wait_calls, 1);
+    }
+    if (as_wait) {
         if (timeout_kind == URING_API_WAIT_PEEK) {
             peek = 1;
         } else if (timeout_kind == URING_API_WAIT_TIMEOUT && timeout != NULL) {
@@ -1607,11 +1585,15 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
         int leave_reaper = 0;
 
         Py_BEGIN_ALLOW_THREADS;
-        claim = cqe_queue_claim(self, &item, as_wait, deadline, peek);
+        claim = cqe_queue_claim(self, &item, as_wait, deadline, peek, reap_only);
         Py_END_ALLOW_THREADS;
 
         if (claim == CQE_CLAIM_FAIL) {
             failed = 1;
+            break;
+        }
+        if (claim == CQE_CLAIM_READY) {
+            saw_ready = 1;
             break;
         }
         if (claim == CQE_CLAIM_STOP || claim == CQE_CLAIM_LEAVE) {
@@ -1640,12 +1622,13 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
 
             /* stop and leave before the sleep, so those breaks do not
              * drop cqe_unblocked. a peek does not block. publish only
-             * when this kernel wait would land on min_sleeping. */
+             * when this kernel wait would land on min_sleeping.
+             * poll() waits here and does not publish. */
             if (reaper_prepare_wait(self, as_wait, peek, deadline, &reap_kind, &reap_ts, &reap_ptr, &sliced, &armed)) {
                 leave_reaper = as_wait;
                 break;
             }
-            if (reap_kind != URING_API_WAIT_PEEK) {
+            if (!reap_only && reap_kind != URING_API_WAIT_PEEK) {
                 if (begin_service_sleep(self) < 0) {
                     failed = 1;
                     if (armed) {
@@ -1706,8 +1689,8 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
     cqe_queue_wake(self);
     Py_END_ALLOW_THREADS;
     /* this thread is still counted. the last participant drains copies
-     * the others will not pick up. */
-    if (reap_participant_count(self) <= 1) {
+     * the others will not pick up. poll() leaves its copies queued. */
+    if (!reap_only && reap_participant_count(self) <= 1) {
         UringApiCqeFifo leftover = {NULL, 0, 0, 0};
 
         Py_BEGIN_ALLOW_THREADS;
@@ -1717,6 +1700,40 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
             failed = 1;
         }
     }
+    if (failed) {
+        return -1;
+    }
+    return saw_ready;
+}
+
+/* 0: this thread is in the reap loop. -1: exception set.
+ * require_callback is wait(). poll() passes 0. A running service
+ * is joined. A second host caller is refused. */
+static int host_reap_enter(UringApiRing *self, int require_callback) {
+    int failed = 0;
+
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (!self->initialized) {
+        PyErr_SetString(PyExc_RuntimeError, "ring is closed");
+        failed = 1;
+    } else if (self->wait_in_loop) {
+        PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
+        failed = 1;
+    } else if (require_callback && !self->delivery_callback && !self->c_delivery_callback) {
+        PyErr_SetString(PyExc_RuntimeError, "delivery callback is not set");
+        failed = 1;
+    } else if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
+        wait_loop_mark(self);
+    } else if (self->receive_state != URING_API_RECEIVE_IDLE) {
+        PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
+        failed = 1;
+    } else {
+        /* sole reaper for this call. WAITING blocks a service thread
+         * and a second wait() until wait_participant_end. */
+        self->receive_state = URING_API_RECEIVE_WAITING;
+        wait_loop_mark(self);
+    }
+    Py_END_CRITICAL_SECTION();
     return failed ? -1 : 0;
 }
 
@@ -1735,33 +1752,10 @@ int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel
     UringApiCompletionCallback c_callback = NULL;
     void *c_callback_user_data = NULL;
     PyObject *py_callback = NULL;
-    int failed = 0;
     int loop_ret;
     int blocking = timeout_kind != URING_API_WAIT_PEEK;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
-    if (!self->initialized) {
-        PyErr_SetString(PyExc_RuntimeError, "ring is closed");
-        failed = 1;
-    } else if (self->wait_in_loop) {
-        PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
-        failed = 1;
-    } else if (!self->delivery_callback && !self->c_delivery_callback) {
-        PyErr_SetString(PyExc_RuntimeError, "delivery callback is not set");
-        failed = 1;
-    } else if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
-        wait_loop_mark(self);
-    } else if (self->receive_state != URING_API_RECEIVE_IDLE) {
-        PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
-        failed = 1;
-    } else {
-        /* sole reaper for this call. WAITING blocks a service thread
-         * and a second wait() until wait_participant_end. */
-        self->receive_state = URING_API_RECEIVE_WAITING;
-        wait_loop_mark(self);
-    }
-    Py_END_CRITICAL_SECTION();
-    if (failed) {
+    if (host_reap_enter(self, 1) < 0) {
         return -1;
     }
 
@@ -1778,7 +1772,8 @@ int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel
         pthread_mutex_unlock(&self->cqe_mu);
         UringApiHostWait_latch_blocks(&self->host_wait);
     }
-    loop_ret = participant_service_loop(self, 1, timeout_kind, timeout, c_callback, c_callback_user_data, py_callback);
+    loop_ret =
+        participant_service_loop(self, 1, 0, timeout_kind, timeout, c_callback, c_callback_user_data, py_callback);
     Py_XDECREF(py_callback);
     wait_participant_end(self);
     if (UringApiHostWait_waiting_add(&self->host_wait, -1) < 0) {
@@ -1830,7 +1825,7 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
 
     (void)delivery_snapshot(self, &c_callback, &c_callback_user_data, &py_callback);
 
-    if (participant_service_loop(self, 0, URING_API_WAIT_BLOCKING, NULL, c_callback, c_callback_user_data,
+    if (participant_service_loop(self, 0, 0, URING_API_WAIT_BLOCKING, NULL, c_callback, c_callback_user_data,
                                  py_callback) < 0) {
         wait_failed = true;
     }
@@ -1863,46 +1858,21 @@ int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallb
     return ret;
 }
 
-static int cq_is_ready(UringApiRing *self) { return io_uring_cq_ready(&self->ring) != 0; }
-
-/*
- * Report whether the CQ has an entry. A positive timeout is the longest
- * the call may block. It may return sooner. Does not harvest and does
- * not submit.
- * Prepared SQEs stay queued until submit() or a sleep that lands on
- * min_sleeping. io_uring_wait_cqe / peek_cqe, no cqe_seen — a later
- * wait() packages the CQE. A peek that does not enter does not fail a
- * setup flag. An enter the kernel rejects is OSError.
- */
+/* wait() that leaves when a copy is queued. Does not run a callback
+ * and does not publish. The exit broadcast wakes a worker. A later
+ * wait() delivers the copy. Returns 0, or -1 with an exception. */
 int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout, int *ready) {
-    struct io_uring_cqe *cqe = NULL;
-    int ret;
-    int errnum;
+    int loop_ret;
 
-    if (ring_check_open(self) < 0) {
+    if (host_reap_enter(self, 0) < 0) {
         return -1;
     }
-    if (receive_wait_begin(self) < 0) {
+    loop_ret = participant_service_loop(self, 1, 1, timeout_kind, timeout, NULL, NULL, NULL);
+    wait_participant_end(self);
+    if (loop_ret < 0) {
         return -1;
     }
-
-    Py_BEGIN_ALLOW_THREADS;
-    ret = reap_host_cqe(self, timeout_kind, timeout, &cqe);
-    Py_END_ALLOW_THREADS;
-
-    receive_wait_end(self);
-
-    if (ret < 0) {
-        errnum = normalize_ret_errno(ret);
-        if (errnum == EAGAIN || errnum == ETIME || errnum == ETIMEDOUT) {
-            *ready = cq_is_ready(self);
-            return 0;
-        }
-        errno = errnum;
-        PyErr_SetFromErrno(PyExc_OSError);
-        return -1;
-    }
-    *ready = cqe != NULL || cq_is_ready(self);
+    *ready = loop_ret > 0;
     return 0;
 }
 

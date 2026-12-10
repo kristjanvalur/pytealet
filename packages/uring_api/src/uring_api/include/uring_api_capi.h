@@ -262,15 +262,14 @@ typedef struct UringApi_CAPI {
     int (*completion_skip_all)(PyObject *completion, int *value);
     int (*completion_set_skip_all)(PyObject *completion, int value);
     /*
-     * Report whether the CQ has an entry. Same timeouts as ring_wait:
-     * <0 has no deadline, 0 peeks, and >0 is the longest the call may
-     * block, in seconds. The call may return sooner. Does not harvest,
-     * does not cqe_seen, and does not submit. Stores 1 if the CQ has an
-     * entry, and 0 otherwise.
-     * Uses the same receive slot as a sole ring_wait, so the two cannot
-     * run together. Does not join the reap loop. A peek that does not
-     * enter does not fail a setup flag. An enter the kernel rejects is
-     * an OSError.
+     * wait() that leaves when a copy is queued, without running a
+     * callback. Same timeouts as ring_wait. The copy stays queued and
+     * the exit wakes a worker. A later ring_wait delivers it. Does not
+     * submit. Stores 1 when a copy was left queued, and 0 otherwise.
+     * Uses the same reap loop as ring_wait, so the two cannot run
+     * together. It can run beside serve_completions. A peek that does
+     * not enter does not fail a setup flag. An enter the kernel
+     * rejects is an OSError.
      */
     int (*ring_poll)(PyObject *ring, double timeout, int *ready);
     /* Same counters as Ring.stats(). Monotonic; no reset. cqe may be one

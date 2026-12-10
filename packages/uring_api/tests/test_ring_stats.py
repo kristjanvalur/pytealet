@@ -60,8 +60,11 @@ def test_stats_poll_does_not_submit():
         with uring_api.Ring() as ring:
             ring.prepare_recv(reader.fileno(), bytearray(4), 0, object())
             assert ring.poll(0) is False
+            assert ring.poll(0.05) is False
+            assert ring.driver_blocks is False
             parked = _stats(ring)
             assert parked["sqe"] == 1
+            assert parked["wait_calls"] == 0
             assert parked["submit_main_events"] == 0
             assert parked["submit_worker_events"] == 0
             assert parked["submit_sq_full_events"] == 0

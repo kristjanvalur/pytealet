@@ -43,9 +43,9 @@ PyObject *UringApiRing_reset_serving(UringApiRing *self, PyObject *ignored);
 void cqe_fifo_clear(UringApiCqeFifo *fifo);
 PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *ignored);
 int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallback callback, void *user_data);
-/* Whether the CQ has an entry, without harvest (no cqe_seen). A positive
- * timeout is the longest the call may block. It may return sooner.
- * 0 success (*ready is 1 if the CQ has an entry, 0 otherwise), -1 exception. */
+/* wait() that leaves when a copy is queued. Does not run a callback
+ * and does not publish. *ready is 1 when a copy was left queued.
+ * 0 success, -1 exception. */
 int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout, int *ready);
 PyObject *UringApiRing_poll(UringApiRing *self, URING_API_PARSE_ARGS);
 /* 1 skip wait()/callback (skip_all: report nowait_error_handler when res < 0;

@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sleeps. A peek does not. A next leg
   enters when the queue is full. A sole ``wait()`` holds the wait
   slot, so a full-SQ next leg still enters.
+- ``poll()`` is ``wait()`` that leaves when a copy is queued, without
+  running a callback. The copy stays queued and the exit wakes a worker.
+  A later ``wait()`` delivers it. ``poll()`` can run beside
+  ``serve_completions()``. A blocking ``poll()`` may sleep in the
+  kernel and stays in the awake count, so that sleep does not publish.
 - ``wait()`` competes with ``serve_completions()`` for the harvest
   and runs callbacks. With no service thread it is the sole reaper, and
   ``serve_completions()`` cannot start until the call returns. A positive

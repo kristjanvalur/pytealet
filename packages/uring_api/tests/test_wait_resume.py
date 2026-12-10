@@ -63,7 +63,7 @@ def test_sticky_silent_burst_does_not_retry():
     try:
         send_writer.setblocking(False)
         with uring_api.Ring() as ring:
-            _prepare_silent_send(ring, send_writer.fileno())
+            pending = _prepare_silent_send(ring, send_writer.fileno())
             ring.submit()
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
@@ -76,6 +76,7 @@ def test_sticky_silent_burst_does_not_retry():
             started = time.monotonic()
             assert wait_batch(ring) == []
             assert time.monotonic() - started < 0.3
+            assert pending.res == 4
     finally:
         send_reader.close()
         send_writer.close()
@@ -141,18 +142,15 @@ def test_peek_still_returns_on_a_silent_cqe():
     try:
         send_writer.setblocking(False)
         with uring_api.Ring() as ring:
-            _prepare_silent_send(ring, send_writer.fileno())
+            pending = _prepare_silent_send(ring, send_writer.fileno())
             ring.submit()
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                if ring.poll(0):
+                assert wait_batch(ring, 0) == []
+                if pending.res == 4:
                     break
-                time.sleep(0.001)
             else:
                 pytest.fail("silent send CQE did not arrive")
-            started = time.monotonic()
-            assert wait_batch(ring, 0) == []
-            assert time.monotonic() - started < 0.2
     finally:
         send_reader.close()
         send_writer.close()

@@ -36,7 +36,7 @@ Need to drive socket work through a ring without building a full event loop?
 - lifecycle: `prepare_shutdown()`, `prepare_close()`, nowait
   `prepare_*_nowait()` for close/shutdown/cancel/poll_remove, send helpers
   `prepare_send()` / `prepare_send_zc()`, `wait()` for completion reaping, and
-  `poll()` to report whether the CQ is non-empty without harvesting.
+  `poll()` to report whether a completion is queued, without running a callback.
 
 Each submitted operation carries a Python `user_data` object which comes back
 with its completion. `completion.take_user_data()` returns that payload and
@@ -154,10 +154,10 @@ at 1, so the last worker publishes until the host calls a blocking
 only when they would leave nobody awake. A blocking `wait()`
 uses that same loop and drops the count for each sleep. With no service
 thread it is the only participant, so those sleeps publish. A zero
-timeout does not drop the floor. `poll()` does not submit. A driver
-that only polls, and has no workers, calls `submit()`. The next
-leg is filled only. It goes out with the tail when a blocking `wait()`
-sleeps onto the floor. A full SQ enters to take a slot. An enter the kernel rejects
+timeout does not drop the floor. A blocking `poll()` may sleep in the
+kernel and still does not publish. A driver that only polls calls
+`submit()`. The next leg is filled only. It goes out with the tail
+when a blocking `wait()` sleeps onto the floor. A full SQ enters to take a slot. An enter the kernel rejects
 is `OSError`. A send-all next leg, and a
 copy off a per-fd queue, go out with that publish. A full submission
 queue submits to free a slot. That
@@ -849,10 +849,10 @@ The intended baseline is simple:
 
 - one thread may reap completions with `wait()`;
 - a side thread blocks in `poll()` and, once it returns, signals the
-    owning thread. The owning thread's `wait(0)` delivers what `poll()`
-    left in the kernel queue. `poll()` is the same park as `wait()`
-    without harvesting and without submitting: same unique-waiter slot,
-    but prepared SQEs stay queued until `submit()` or `wait()`. A peek
+    owning thread. `poll()` is `wait()` that leaves when a copy is queued,
+    without running the callback. The copy stays on the queue and the exit
+    wakes a worker. The owning thread's `wait(0)` delivers it. `poll()` does
+    not submit: prepared SQEs stay queued until `submit()` or `wait()`. A peek
     that does not enter does not fail a setup flag;
 - other threads may call `construct_*` / `prepare_*`, `create_buf_group()`,
     and `break_wait()`. `poll()` follows the same caller-thread rules as `wait()`.
@@ -937,7 +937,9 @@ lone `wait()` pulls against itself. `stop_serving()` and `break_wait()`
 take effect after the copies from that reap have been delivered.
 `break_wait()` makes that `wait()` return `None` and leaves the workers
 running. `wait()` with no callback still raises `RuntimeError` while the
-service is active. `poll()` does not enter the loop. Each worker calls
+service is active. `poll()` is that same loop and leaves when a copy is
+queued, without running the callback. The exit wakes a worker to take it.
+Each worker calls
 `serve_completions()`, then loops until `stop_serving()` asks the service
 to exit. Other threads never enter the completion queue.
 A service thread publishes the unpublished tail when its

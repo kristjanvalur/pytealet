@@ -1,4 +1,4 @@
-"""Ring.poll(): CQ-ready wait that does not harvest."""
+"""Ring.poll(): wait() that leaves a queued copy for a later wait()."""
 
 import errno
 import threading

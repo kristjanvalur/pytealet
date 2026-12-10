@@ -398,29 +398,6 @@ void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {
     Py_END_CRITICAL_SECTION();
 }
 
-int receive_wait_begin(UringApiRing *self) {
-    int ret = 0;
-
-    Py_BEGIN_CRITICAL_SECTION(self);
-    if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
-        PyErr_SetString(PyExc_RuntimeError, "completion service is active");
-        ret = -1;
-    } else if (self->receive_state != URING_API_RECEIVE_IDLE) {
-        PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
-        ret = -1;
-    } else {
-        self->receive_state = URING_API_RECEIVE_WAITING;
-    }
-    Py_END_CRITICAL_SECTION();
-    return ret;
-}
-
-void receive_wait_end(UringApiRing *self) {
-    Py_BEGIN_CRITICAL_SECTION(self);
-    self->receive_state = URING_API_RECEIVE_IDLE;
-    Py_END_CRITICAL_SECTION();
-}
-
 bool delivery_is_running_locked(UringApiRing *self) { return self->receive_state == URING_API_RECEIVE_DELIVERING; }
 
 int delivery_check_not_running(UringApiRing *self) {
@@ -441,7 +418,7 @@ void delivery_mark_exited(UringApiRing *self) {
         self->delivery_active_workers--;
     }
     if (self->delivery_active_workers == 0 && self->receive_state == URING_API_RECEIVE_DELIVERING) {
-        /* wait() is still in the reap loop. hold the slot until it leaves
+        /* the host is still in the reap loop. hold the slot until it leaves
          * so another wait() or serve_completions cannot start on top of it. */
         self->receive_state = self->wait_in_loop ? URING_API_RECEIVE_WAITING : URING_API_RECEIVE_IDLE;
     }

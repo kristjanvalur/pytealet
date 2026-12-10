@@ -35,7 +35,7 @@ def test_c_api_client_can_import_capsule_and_probe():
     assert probe == uring_api.probe()
 
 
-def test_c_api_ring_poll_does_not_harvest():
+def test_c_api_ring_poll_leaves_the_copy_for_wait():
     require_uring()
 
     client = build_c_api_client()

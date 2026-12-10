@@ -65,11 +65,12 @@ floor has dropped, a worker leaves the tail queued while the driving
 thread is awake. The host's `submit()`, or the sleep that lands on the
 floor, publishes it.
 
-A driving thread that only polls, and has no workers, never sleeps, so
-nothing is published. That driver calls `submit()`. With workers, and
-before any blocking `wait()`, the last worker publishes. SQEs the host
-prepares after those workers are already asleep still wait for
-`submit()`, or for a later sleep.
+A blocking `poll()` may sleep in the kernel or on the condvar. It
+stays in the awake count and does not publish. A driver that only
+polls calls `submit()`. With workers, and before any blocking
+`wait()`, the last worker publishes. SQEs the host prepares after
+those workers are already asleep still wait for `submit()`, or for
+a later sleep.
 
 ## A full queue
 

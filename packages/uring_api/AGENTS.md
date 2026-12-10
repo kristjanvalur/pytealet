@@ -277,8 +277,10 @@ pointer), not a second stored `user_data`.
   service thread adds one. A thread drops it for a condvar wait or a
   kernel reap. The floor starts at 1, so the last worker publishes until
   a blocking `wait()` drops it to 0. A zero timeout does not drop the
-  floor. While workers are running, a blocking `wait()` joins that loop
-  and drops the count for each of those sleeps. With no service thread
+  floor. A blocking `poll()` may sleep in the kernel or on the condvar.
+  It stays in the awake count and does not publish. While workers are
+  running, a blocking `wait()` joins that loop and drops the count for
+  each of those sleeps. With no service thread
   the same call is the sole reaper and those sleeps publish. A callback
   still running stays awake, so the tail waits. A nowait-only queue is
   included. An empty publish does not enter on a plain ring. After the
@@ -463,8 +465,9 @@ get_sqe_try/re-validate protocol across prepare).
 ### Threading and serving
 
 - One thread should reap with `wait()`; submit methods may be called from other
-  threads. `poll()` observes CQ readiness without `cqe_seen` or packaging
-  and does not submit; a later `wait()` harvests. A peek that does not
+  threads. `poll()` is that loop and leaves when a copy is queued, without
+  running a callback. It does not submit. A later `wait()` delivers the copy.
+  A peek that does not
   enter does not fail a setup flag.
 - `break_wait()` sets the leave flag for a joined `wait()`, including a
   sole `wait()`, and broadcasts. With `skip_owner_break_wait` (default)
@@ -476,7 +479,8 @@ get_sqe_try/re-validate protocol across prepare).
   `break_wait()` is what ends a `wait()`. A blocking `poll()` clears the
   leave flag on the way out so it does not stick for a later `wait()`.
   A peek does not. A service worker blocked in the kernel is not NOP'd.
-  `poll()` does not join the reap loop. `stop_serving()`
+  `poll()` joins the same reap loop and leaves when a copy is queued.
+  `stop_serving()`
   forces a NOP so a worker blocked in the kernel can exit. It does not end
   a sole `wait()`.
   SQ-full NOP failure still wakes the waiter.
@@ -490,8 +494,8 @@ get_sqe_try/re-validate protocol across prepare).
 - `wait()` and `serve_completions()` share one reap loop. A lone `wait()`
   is the only participant and holds the receive slot (`WAITING`), so
   `serve_completions()` cannot start until it returns. The harvest is the
-  same queue either way. `poll()` does not
-  enter the loop. While workers are running, `wait()` joins as another
+  same queue either way. `poll()` is that loop and leaves when a copy
+  is queued, without running a callback. While workers are running, `wait()` joins as another
   participant (a deadline and a leave flag, not a service worker). It
   competes for the harvest and runs callbacks. A positive timeout on
   `wait()` or `poll()` is the longest that call may block waiting.

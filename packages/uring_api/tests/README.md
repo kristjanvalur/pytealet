@@ -15,7 +15,7 @@ and `break_wait_from_other_thread` live in `helpers.py`.
 - `test_lazy_submit.py`: `submit()` and a full submission queue entering to take a slot
 - `test_ring_socket.py`: socket/datagram send/recv, accept, connect, cancel, shutdown, close
 - `test_ring_poll.py`: poll, multishot poll, and poll remove
-- `test_ring_cq_ready.py`: `Ring.poll()` CQ-ready wait (does not harvest)
+- `test_ring_cq_ready.py`: `Ring.poll()` leaves a queued copy for a later `wait()`
 - `test_wait_resume.py`: sticky `break_wait`, a wake NOP, and a timed wait that keeps its deadline across a silent CQE
 - `test_ring_file.py`: read/write, openat, and statx
 - `test_ring_serving.py`: `serve_completions`, callbacks, and `break_wait`
