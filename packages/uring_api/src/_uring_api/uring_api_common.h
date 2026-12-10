@@ -441,6 +441,18 @@ static inline int completion_is_accepted(const UringApiCompletion *c) {
     return completion_has_bit(c, URING_API_C_PREPARED) || completion_has_bit(c, URING_API_C_CONFLICT_QUEUED);
 }
 
+/* one successful waitable prepare() → one pending_count, wherever the handle
+ * lands (SQ or conflict FIFO). skip_all (tagged SQE) is excluded: success
+ * may skip the CQE, so there is nothing to decrement later. send_all always
+ * counts (re-arm, in-flight ref). skip_success keeps the Completion* and
+ * counts until the CQE retires that ref. */
+static inline int completion_counts_pending(const UringApiCompletion *completion) {
+    if (completion->kind == URING_API_PENDING_SEND_ALL) {
+        return 1;
+    }
+    return !completion_has_bit(completion, URING_API_C_SKIP_ALL);
+}
+
 #define URING_API_CAPI_FEATURES (URING_API_CAPI_FEATURE_CORE)
 
 #endif

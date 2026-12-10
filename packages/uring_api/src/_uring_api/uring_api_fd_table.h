@@ -5,6 +5,10 @@
 
 #include "uring_api_common.h"
 
+/* Best-effort SO_LINGER {1, 0}. A non-socket rejects it. Does not drop
+ * the GIL: the caller holds the ring critical section. */
+void fd_arm_abortive(int fd);
+
 UringApiFdSlot *fd_table_lookup(UringApiRing *self, int fd);
 UringApiFdSlot *fd_table_get(UringApiRing *self, int fd);
 void fd_table_try_free(UringApiRing *self, UringApiFdSlot *slot);
@@ -14,6 +18,9 @@ int completion_fifo_push(UringApiCompletionFifo *fifo, UringApiCompletion *compl
 UringApiCompletion *completion_fifo_peek(UringApiCompletionFifo *fifo);
 UringApiCompletion *completion_fifo_pop(UringApiCompletionFifo *fifo);
 int completion_fifo_traverse(UringApiCompletionFifo *fifo, visitproc visit, void *arg);
+/* The list owned the ring's one reference. Drop it, and the pending count
+ * when this op took one. Not for a move onto an SQE. */
+void drop_parked_ring_ref(UringApiRing *self, UringApiCompletion *completion);
 void completion_fifo_clear(UringApiRing *ring, UringApiCompletionFifo *fifo);
 /* The completion is on a per-fd FIFO or is the active send_all.
  * Marks that slot and sets SO_LINGER. *active_out is a new reference

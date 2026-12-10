@@ -18,25 +18,6 @@ void take_in_flight_ref(UringApiRing *self, UringApiCompletion *completion) {
     ring_pending_inc(self);
 }
 
-void drop_parked_ring_ref(UringApiRing *self, UringApiCompletion *completion) {
-    if (completion_counts_pending(completion)) {
-        ring_pending_dec(self);
-    }
-    Py_DECREF(completion);
-}
-
-/* one successful waitable prepare() → one pending_count, wherever the handle
- * lands (SQ or conflict FIFO). skip_all (tagged SQE) is excluded: success
- * may skip the CQE, so there is nothing to decrement later. send_all always
- * counts (re-arm, in-flight ref). skip_success keeps the Completion* and
- * counts until the CQE retires that ref. */
-int completion_counts_pending(const UringApiCompletion *completion) {
-    if (completion->kind == URING_API_PENDING_SEND_ALL) {
-        return 1;
-    }
-    return !completion_has_bit(completion, URING_API_C_SKIP_ALL);
-}
-
 static int constructed_kind_ready(UringApiCompletion *completion) {
     UringApiCompletionViewState *view_state;
     UringApiCompletionViewSockaddrState *view_sockaddr_state;
@@ -132,21 +113,6 @@ static void prep_cancel_sqe(struct io_uring_sqe *sqe, void *arg) { io_uring_prep
 
 static void prep_poll_remove_sqe(struct io_uring_sqe *sqe, void *arg) {
     io_uring_prep_poll_remove(sqe, (unsigned long long)(uintptr_t)arg);
-}
-
-/* best-effort. a non-socket rejects SO_LINGER. the close still runs.
- * the caller already holds the ring critical section. do not drop the
- * GIL here: on a free-threaded build that suspends the critical section,
- * and another thread can take the same slot. nothing clears this option. */
-void fd_arm_abortive(int fd) {
-    struct linger linger;
-
-    if (fd < 0) {
-        return;
-    }
-    linger.l_onoff = 1;
-    linger.l_linger = 0;
-    (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
 }
 
 void completion_arm_abortive_close(UringApiCompletion *completion) {
