@@ -469,16 +469,16 @@ get_sqe_try/re-validate protocol across prepare).
   running a callback. It does not submit. A later `wait()` delivers the copy.
   A peek that does not
   enter does not fail a setup flag.
-- `break_wait()` sets the leave flag for a joined `wait()`, including a
-  sole `wait()`, and broadcasts. With `skip_owner_break_wait` (default)
-  the creating thread does not latch unless it is already inside
-  `wait()`. A call from any other thread sets the same flag. The call
-  best-effort submits one internal NOP when `wait_in_enter` is set, and
-  otherwise the broadcast is the wake. `wait()` and a blocking `poll()`
-  set that mark around their own enter: one control path, and
-  `break_wait()` is what ends a `wait()`. A blocking `poll()` clears the
-  leave flag on the way out so it does not stick for a later `wait()`.
-  A peek does not. A service worker blocked in the kernel is not NOP'd.
+- `break_wait()` sets the one leave flag for the host park, `wait()` or
+  `poll()`, including a sole `wait()`, and broadcasts. With
+  `skip_owner_break_wait` (default) the creating thread does not latch
+  unless it is already inside that call. A call from any other thread
+  sets the same flag. The call best-effort submits one internal NOP
+  when `wait_in_enter` is set, and otherwise the broadcast is the wake.
+  `wait()` and `poll()` set that mark around their own enter. Either
+  call clears the leave flag on the way out, including a zero timeout,
+  so it does not stick for a later call. A service worker blocked in
+  the kernel is not NOP'd.
   `poll()` joins the same reap loop and leaves when a copy is queued.
   `stop_serving()`
   forces a NOP so a worker blocked in the kernel can exit. It does not end

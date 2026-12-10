@@ -297,18 +297,16 @@ struct UringApiRing {
      * are protected by cqe_mu. */
     int cqe_unblocked;
     int min_sleeping;
-    /* wait() in the shared reap loop. Not a service
-     * worker. With no other participant this thread is the reaper.
-     * The unique reaper peeks the ready CQ and pushes a copy of each
-     * completion. wait_leave is the break_wait latch for wait(). wait()
-     * keeps it until that call returns. poll() uses the same latch and
-     * enter mark so both parks share one control path, and a blocking
-     * poll() clears the latch before returning. a peek does not.
-     * wait_in_enter is 1 while that wait() or poll() is inside
-     * io_uring_enter. break_wait posts a wake NOP for that enter.
-     * poll() does not join the reap loop. */
+    /* host participant in the shared reap loop: wait() or poll().
+     * not a service worker. with no other participant this thread is
+     * the reaper. wait_leave is the one break_wait latch. it ends
+     * whichever of those calls is in the loop, or the next one if that
+     * call has not entered yet. the call that sees it clears the latch
+     * on the way out, including a zero timeout. it does not stick for
+     * a later call. wait_in_enter is 1 while that call is inside
+     * io_uring_enter. break_wait posts a wake NOP for that enter. */
     int wait_in_loop;
-    /* 1 while the creating thread is inside wait(). break_wait from
+    /* 1 while the creating thread is inside wait() or poll(). break_wait from
      * that thread sets wait_leave even when skip_owner_break_wait is on.
      * a call before the wait, or while another thread is the waiter,
      * still heeds the flag. cleared with wait_in_loop. */

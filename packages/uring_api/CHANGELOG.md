@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A later ``wait()`` delivers it. ``poll()`` can run beside
   ``serve_completions()``. A blocking ``poll()`` may sleep in the
   kernel and stays in the awake count, so that sleep does not publish.
+  One ``break_wait()`` latch covers ``wait()`` and ``poll()``. The call
+  that sees it clears the latch on the way out, including a zero timeout.
 - ``wait()`` competes with ``serve_completions()`` for the harvest
   and runs callbacks. With no service thread it is the sole reaper, and
   ``serve_completions()`` cannot start until the call returns. A positive

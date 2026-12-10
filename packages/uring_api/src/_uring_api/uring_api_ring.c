@@ -933,15 +933,16 @@ static PyMethodDef UringApiRing_methods[] = {
     {"prepare_socket", _PyCFunction_CAST(UringApiRing_prepare_socket), URING_API_METH_KEYWORDS,
      "Construct and prepare a socket creation (convenience for construct_socket + prepare)."},
     {"break_wait", (PyCFunction)UringApiRing_break_wait, METH_NOARGS,
-     "Latch the leave flag for a wait() in the reap loop, including a sole "
-     "wait(). Broadcast, and post a NOP if that wait() is already inside "
-     "io_uring_enter (no Completion object; tagged wake user_data). "
+     "Latch the one leave flag for the host park, wait() or poll(), including "
+     "a sole wait(). Broadcast, and post a NOP if that call is already inside "
+     "io_uring_enter (no Completion object; tagged wake user_data). The call "
+     "that sees the flag clears it on the way out, including a zero timeout. "
      "A service worker is not NOP'd. With skip_owner_break_wait (default, "
      "fixed at construction), a call from the thread that created the ring "
-     "does nothing unless that thread is already inside wait(). It looks at "
-     "queued work before it parks. A call from any other thread sets the same "
-     "leave flag. Ring(skip_owner_break_wait=False) keeps the latch, including "
-     "a call that arrives before another thread parks. stop_serving posts a "
+     "does nothing unless that thread is already inside wait() or poll(). It "
+     "looks at queued work before it parks. A call from any other thread sets "
+     "the same leave flag. Ring(skip_owner_break_wait=False) keeps the latch, "
+     "including a call that arrives before another thread parks. stop_serving posts a "
      "NOP to kick a worker blocked in the kernel. It does not end a sole "
      "wait(). NOP failure still succeeds after signalling."},
     {"note_driver_waiting", (PyCFunction)UringApiRing_note_driver_waiting, METH_O,

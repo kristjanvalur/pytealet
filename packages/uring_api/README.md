@@ -288,7 +288,7 @@ flushes them. The dict is monotonic — subtract two calls; there is no reset.
 | `submit_worker_events` / `submit_worker_sqes` | A non-owner publish when that sleep lands on the publish floor, including a non-owner `wait()` and a non-owner `break_wait` NOP. The floor starts at 1 and drops to 0 on the first blocking `wait()`. The whole tail is one enter, including a send-all continuation filled while handling the completion |
 | `submit_sq_full_events` / `submit_sq_full_sqes` | A make-room flush because the submission queue had no free slot |
 | `wait_calls` | Every `wait()` that reached the reap, including an empty return |
-| `reap_events` / `reap_cqes` | One harvest that returned a completion, and how many CQEs that drain consumed. The waiter is `wait()` or `serve_completions()` |
+| `reap_events` / `reap_cqes` | One harvest that returned a completion, and how many CQEs that drain consumed. The waiter is `wait()`, `poll()`, or `serve_completions()` |
 | `cq_overflow` | Kernel overflow count at this call; `0` after `close()` |
 
 `submit_*_sqes / submit_*_events` is the average batch per publish. On a
@@ -303,7 +303,8 @@ A reap event is one harvest that returned a completion. `reap_cqes` is how
 many that drain took, so `reap_cqes / reap_events` is how many were gathered
 at a time. An empty reap is not an event. One `wait()` can harvest more
 than once, and a service thread can harvest with no `wait()` in the loop,
-so `reap_events` can pass `wait_calls`. `poll()` and `serve_completions()`
+so `reap_events` can pass `wait_calls`. A `poll()` that holds the kernel
+waiter counts in `reap_events` too. `poll()` and `serve_completions()`
 are not `wait_calls`. `cqe` matches `reap_cqes` (one completion of sampling
 skew aside). `cqe` can still run ahead of the submission-side fields.
 
@@ -870,23 +871,24 @@ creating thread. `wait()`, `poll()`, and `serve_completions()` raise
 `OSError` when they enter from another thread. A peek that does not enter
 does not. `break_wait()` does not raise.
 
-`break_wait()` ends a `wait()`. It latches one leave flag for a
-`wait()` in the reap loop, including a sole `wait()`, and that flag
-sticks if the waiter has not entered yet. The broadcast wakes a
-participant blocked on a copied CQE. A best-effort internal NOP (not a
-user completion) is posted when that `wait()` is already inside
-`io_uring_enter`, which is what lets the reaper return on an empty CQ.
-`poll()` shares the flag and the enter mark so the two parks have one
-control path. A blocking `poll()` clears the flag on the way out. A
-peek does not.
+`break_wait()` ends the host park. A client either blocks in `wait()`,
+or blocks in `poll()` and then runs `wait(0)` to deliver. One leave
+flag covers that park, including a sole `wait()`, and it sticks if the
+call has not entered yet. The broadcast wakes a participant blocked
+on a copied CQE. A best-effort internal NOP (not a user completion)
+is posted when that call is already inside `io_uring_enter`, which is
+what lets the reaper return on an empty CQ. `poll()` and `wait()`
+share the flag and the enter mark. Whichever call runs clears the
+flag on the way out, including a zero timeout, so a pending break
+does not survive into the next call.
 A `serve_completions()` worker blocked in the kernel is not NOP'd: the
-leave flag is enough for `wait()`, and the workers keep reaping.
+leave flag is enough for the host park, and the workers keep reaping.
 `stop_serving()` still forces a NOP so a worker blocked in the kernel
 can observe stop.
 
 `skip_owner_break_wait` is fixed when the ring is created (default true).
 A `break_wait()` from the creating thread does nothing unless that thread
-is already inside `wait()`. It looks at queued work before it parks,
+is already inside `wait()` or `poll()`. It looks at queued work before it parks,
 so an early wake would only make the next call return empty. A call from
 any other thread sets the same leave flag. Pass
 `skip_owner_break_wait=False` when another thread is the waiter, as in an
@@ -1039,7 +1041,7 @@ The capsule currently exposes:
     `completion_skip_success()`, `completion_set_skip_success()`,
     `completion_skip_all()`, `completion_set_skip_all()`,
     `ring_break_wait()`, `ring_wait()` (returns `None`), and `ring_poll()`
-    (CQ-ready, no harvest);
+    (leaves a queued copy, runs no callback, does not submit);
 - **not yet:** `BufGroup` lifecycle over the C API (`create_buf_group`,
     `close`). Provided-buffer constructs take
     a Python `BufGroup` object; manage groups from Python until that surface is

@@ -235,19 +235,19 @@ static int consume_cqe(UringApiRing *self, struct io_uring_cqe *cqe, UringApiSta
 
 /*
  * Wake entry point:
- * - sticky leave for wait(), plus a broadcast for anyone
- *   blocked on the copy queue. the flag sticks if that thread has not
+ * - one sticky leave for wait() or poll(), plus a broadcast for anyone
+ *   blocked on the copy queue. the flag sticks if that call has not
  *   entered the loop yet
- * - best-effort internal NOP when that thread or poll() is inside
- *   io_uring_enter (or force_nop, for stop_serving)
+ * - best-effort internal NOP when that call is inside io_uring_enter
+ *   (or force_nop, for stop_serving)
  *
- * A service worker blocked in the kernel is not NOP'd: the wait() thread
- * leaves via the flag and the broadcast. poll() shares the enter mark
- * so both parks have one control path. A blocking poll() clears the
- * leave flag when it returns, so it does not stick for a later wait().
- * When the SQ is full, NOP failure is ignored: a real CQE will arrive
- * soon enough. The owner skip returns before the latch, unless that
- * thread is already inside wait().
+ * A service worker blocked in the kernel is not NOP'd: the host leaves
+ * via the flag and the broadcast. wait() and poll() share the enter
+ * mark and the one latch. the call that sees it clears the latch on
+ * the way out, including a zero timeout, so it does not stick for a
+ * later call. When the SQ is full, NOP failure is ignored: a real CQE
+ * will arrive soon enough. The owner skip returns before the latch,
+ * unless that thread is already inside wait() or poll().
  */
 int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
     struct io_uring_sqe *sqe;
@@ -693,8 +693,8 @@ static void wait_loop_mark(UringApiRing *self) {
     }
 }
 
-/* Drop the sticky leave from this wait(). Also clears wait_in_loop and,
- * when no service worker remains, the receive slot. */
+/* Drop the sticky leave from this wait() or poll(). Also clears
+ * wait_in_loop and, when no service worker remains, the receive slot. */
 static void wait_participant_end(UringApiRing *self) {
     pthread_mutex_lock(&self->cqe_mu);
     self->wait_leave = 0;
