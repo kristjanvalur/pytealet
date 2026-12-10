@@ -914,7 +914,9 @@ entries, runs those callbacks, and returns when a peek finds none.
 `poll()` uses that same bound on its park. `wait()` returns `None`
 either way. Blocking sleeps are 100ms slices,
 so `SIGINT` raises `KeyboardInterrupt` without one long kernel wait,
-including when `timeout` is `None`. A handler that returns does not end the call.
+including when `timeout` is `None`. A `wait(0)` peek that returns `EINTR`
+runs the same check and peeks again. That retry does not block.
+A handler that returns does not end the call.
 Many threads may call `break_wait()`, but only one host may be in
 `wait()` at a time. Concurrent `wait()` calls are not supported.
 

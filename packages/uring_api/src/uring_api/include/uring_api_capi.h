@@ -208,7 +208,9 @@ typedef struct UringApi_CAPI {
      * Callback delivery is outside that bound, so the call can run
      * longer. It may also return sooner. timeout == 0 does not block:
      * it peeks while the CQ has entries and returns when a peek finds
-     * none. A blocking call publishes when its sleep lands on the
+     * none. A peek that returns EINTR checks signals and peeks again.
+     * That retry does not block. SIGINT on the main thread raises
+     * KeyboardInterrupt. A blocking call publishes when its sleep lands on the
      * publish floor. A peek does not submit. break_wait and the timeout
      * both return
      * None. Returns NULL with an exception set on error.

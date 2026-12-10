@@ -122,6 +122,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ``wait(0)`` checks signals when a peek returns ``EINTR``. On the main
+  thread ``SIGINT`` raises ``KeyboardInterrupt``. When that check does
+  not raise, the call peeks again, and that retry does not block.
 - ``wait()`` delivers ``KeyboardInterrupt`` when ``SIGINT`` interrupts
   a blocking sleep, including a wait with no timeout. A handler that
   returns does not end the call.

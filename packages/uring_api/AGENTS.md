@@ -501,7 +501,8 @@ get_sqe_try/re-validate protocol across prepare).
   callbacks, and returns when a peek finds none. `wait()` returns
   `None` either way. Its condvar and
   kernel sleeps are 100ms slices so `SIGINT` can raise between them.
-  `pthread_cond_wait` does not
+  A `wait(0)` peek that returns `EINTR` runs that check and peeks
+  again. That retry does not block. `pthread_cond_wait` does not
   return `EINTR`; `io_uring_wait_cqe` does, and a service thread checks
   signals on that return. Off the main thread the check does nothing. A
   service thread does not slice: a 100ms return would publish again

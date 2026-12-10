@@ -1573,9 +1573,11 @@ static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int ke
  * across the slices. Its kernel sleeps are 100ms too, so a handler runs
  * even when the enter does not return EINTR. A worker blocks in
  * io_uring_wait_cqe; that call returns EINTR, and the same signal check
- * runs for both. The unique reaper peeks the ready CQ and pushes a copy
- * of each completion. Every participant then pulls one copy and runs the
- * callback, including a lone reaper. A thread publishes when its cond_wait or its
+ * runs for both. A peek rarely returns EINTR. When it does, that
+ * check runs and the retry peeks again without blocking. The unique
+ * reaper peeks the ready CQ and pushes a copy of each completion.
+ * Every participant then pulls one copy and runs the callback,
+ * including a lone reaper. A thread publishes when its cond_wait or its
  * kernel reap lands on min_sleeping. Before the first blocking wait()
  * that floor is 1, so the last worker publishes. After it drops to 0, a
  * callback still running or a driving thread outside this loop keeps
@@ -1663,17 +1665,18 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int timeout
                 reaper_clear_enter(self);
             }
             kernel_intr = reap_ret < 0 && normalize_ret_errno(reap_ret) == EINTR;
-            /* EINTR is a retry for every participant. liburing returns it,
-             * and both the host and a worker check signals here. On a
-             * worker that does nothing. On the main thread it raises
-             * KeyboardInterrupt instead of OSError. */
+            /* EINTR is a retry after the signal check. liburing returns
+             * it. On a worker the check does nothing. On the main thread
+             * it raises KeyboardInterrupt instead of OSError. A peek
+             * rarely returns EINTR. When it does, the retry peeks again
+             * and does not block. */
             reap_idle = handle_reap_ret(reap_ret);
             if (reap_idle < 0) {
                 failed = 1;
                 break;
             }
             if (reap_idle || !cqe) {
-                if (reap_kind != URING_API_WAIT_PEEK && PyErr_CheckSignals() < 0) {
+                if (PyErr_CheckSignals() < 0) {
                     failed = 1;
                     break;
                 }
