@@ -21,9 +21,10 @@ on:
 jobs:
   test:
     name: uring-api Linux tests (py${{ matrix.python-version }})
-    # io_uring is Linux-only. This job is the Python compatibility gate for the
-    # package on the newest hosted Ubuntu image.
-    runs-on: ubuntu-latest
+    # io_uring is Linux-only. This job is the Python compatibility gate.
+    # ubuntu-latest has started scheduling 26.04 (resolute) images whose
+    # apt index does not offer liburing-dev yet. Stay on 24.04 until it does.
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     strategy:
       fail-fast: false
