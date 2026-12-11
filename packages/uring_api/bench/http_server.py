@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Callback HTTP server on a raw uring ring.
 
+This process exists to exercise the ring under load. It is not a robust
+server: a failed prepare drops the connection object and can leave the
+accepted fd open, and the exception handler keeps accepting.
+
 One multishot accept feeds a connection object. That object is a state
 machine driven only by the ring callback: recv into a caller-owned buffer
 until the header block ends, send one fixed response, then recv again.
