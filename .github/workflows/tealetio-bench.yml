@@ -1,7 +1,8 @@
 name: tealetio HTTP bench
 
 # Pinned wrk cases for the two shapes we watch: inline sync on 3.15, and two
-# completion threads on free-threaded 3.15t. Bencher stores the medians and
+# completion threads on free-threaded 3.15t. Both use IORING_SETUP_SQPOLL,
+# the proactor default. Bencher stores the medians and
 # comments on the pull request with the change against the base branch.
 # Percentage thresholds are wide on purpose: throughput alerts below half the
 # recent mean, p99 above double. There is no --error-on-alert, so an alert

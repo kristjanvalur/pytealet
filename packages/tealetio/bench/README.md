@@ -99,10 +99,11 @@ accepts, or a case with no usable wrk window, still fails the job.
 
 | Benchmark | Interpreter | Server |
 | --- | --- | --- |
-| `http-sync-3.15` | CPython 3.15 | `--proactor uring-sync` |
-| `http-threaded-3.15t` | CPython 3.15 free-threaded | `--proactor uring --completion-threads 2` |
+| `http-sync-3.15` | CPython 3.15 | `--proactor uring-sync --sqpoll` |
+| `http-threaded-3.15t` | CPython 3.15 free-threaded | `--proactor uring --completion-threads 2 --sqpoll` |
 
-Both servers use the proactor default ring (SQ depth 256). wrk uses 4 threads
+Both servers use the proactor default ring: SQ depth 256 and
+`IORING_SETUP_SQPOLL`. wrk uses 4 threads
 and 256 connections. Each case discards a 5s warmup, then
 keeps up to three 10s windows. A window with socket errors, a non-2xx
 response, or a p99 of 1s or more is left out.

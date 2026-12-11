@@ -187,7 +187,9 @@ enters to take the op.
 **Lazy submit:** `prepare_*` and the nowait helpers, including cancel and
 `poll_remove`, only fill SQEs. The kernel sees that work when you call
 `ring.submit()`, when a blocking `wait()` or `serve_completions()` sleep
-publishes, or when `prepare` hits a full submission queue.
+publishes, when a callback returns on an `IORING_SETUP_SQPOLL` ring, or
+when `prepare` hits a full submission queue. An empty SQPOLL callback
+return does not enter. A plain ring does not publish from the callback.
 `ring.submit()` returns how many SQEs that publish copied. `wait(0)` and
 `poll()` do not publish. One enter submits the whole unpublished tail, so
 a send-all next leg or a conflict-FIFO copy goes out with any application
@@ -238,8 +240,8 @@ flushes them. The dict is monotonic — subtract two calls; there is no reset.
 | `cqe` | CQEs consumed, including NOPs, nowait, link-timeout timers, multishot legs, and zero-copy notifications |
 | `sq_full` | A fill attempt's first peek found no free slot |
 | `next_leg` | Send-all continuation sends filled, including one filled after abandon. A continuation that cannot be submitted fails that send-all. It is not a counter. |
-| `submit_main_events` / `submit_main_sqes` | Owning thread: `submit()`, and a blocking `wait()` sleep that lands on the publish floor. A zero timeout does not publish |
-| `submit_worker_events` / `submit_worker_sqes` | A non-owner publish when that sleep lands on the publish floor, including a non-owner `wait()` and a non-owner `break_wait` NOP. The floor starts at 1 and drops to 0 on the first blocking `wait()`. The whole tail is one enter, including a send-all continuation filled while handling the completion |
+| `submit_main_events` / `submit_main_sqes` | Owning thread: `submit()`, a blocking `wait()` sleep that lands on the publish floor, and an SQPOLL callback return on that thread. A zero timeout does not publish |
+| `submit_worker_events` / `submit_worker_sqes` | A non-owner publish: a sleep on the publish floor, an SQPOLL callback return, a non-owner `wait()`, and a non-owner `break_wait` NOP. The floor starts at 1 and drops to 0 on the first blocking `wait()`. The whole tail is one enter, including a send-all continuation filled while handling the completion |
 | `submit_sq_full_events` / `submit_sq_full_sqes` | A make-room flush because the submission queue had no free slot |
 | `wait_calls` | Every `wait()` that reached the reap, including an empty return |
 | `reap_events` / `reap_cqes` | One harvest that returned a completion, and how many CQEs that drain consumed. The waiter is `wait()`, `poll()`, or `serve_completions()` |
@@ -807,9 +809,10 @@ The intended baseline is simple:
     owning thread. `poll()` is `wait()` that leaves when a copy is queued,
     without running the callback. The copy stays on the queue and the exit
     wakes a worker. The owning thread's `wait(0)` delivers it. `poll()` does
-    not submit: prepared SQEs stay queued until `submit()` or a sleep that
-    lands on the publish floor. With completion workers, call `submit()`
-    once that floor has dropped. See [Auto-submit](docs/AUTO_SUBMIT.md).
+    not submit: prepared SQEs stay queued until `submit()`, an SQPOLL
+    callback return, or a sleep that lands on the publish floor. With
+    completion workers on a plain ring, call `submit()` once that floor
+    has dropped. See [Auto-submit](docs/AUTO_SUBMIT.md).
     A peek that does not enter does not fail a setup flag;
 - other threads may call `construct_*` / `prepare_*`, `create_buf_group()`,
     and `break_wait()`. `poll()` follows the same caller-thread rules as `wait()`.
@@ -1002,7 +1005,8 @@ The capsule currently exposes:
     delivery is `completion_set_skip_success` then `ring_prepare` (no dedicated C
     nowait slots). A full SQ always enters. `ring_wait()` and a
     `serve_completions` thread publish the whole tail when a sleep lands
-    on the publish floor. A peek does not. See `docs/AUTO_SUBMIT.md`.
+    on the publish floor. An SQPOLL ring also publishes it when a callback
+    returns. A peek does not. See `docs/AUTO_SUBMIT.md`.
     `ring_stats()` fills `UringApiRingStats` with the same counters as `Ring.stats()`.
 
 Check `URING_API_CAPI_FEATURE_CORE` before calling the function table. The flag

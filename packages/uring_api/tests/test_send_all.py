@@ -1889,8 +1889,13 @@ def test_submit_publishes_parked_fifo(ring_flags: int | None):
             published = ring.stats()["submit_main_sqes"]
             assert _wait_handle(ring, first).res == 5
             assert second.prepared is True
-            # the completion copies the parked send. the next submit publishes it.
-            assert ring.submit() >= 1
+            # the completion copies the parked send. a plain ring leaves
+            # that copy for the next submit. SQPOLL publishes it when the
+            # callback returns.
+            if ring_flags == 0:
+                assert ring.submit() >= 1
+            else:
+                assert ring.submit() == 0
             assert ring.stats()["submit_main_sqes"] > published
             assert _wait_handle(ring, second).res == 5
             assert reader.recv(10) == b"helloworld"
@@ -1929,8 +1934,13 @@ def test_fd_queue_publishes_queued_prepare(ring_flags: int | None):
             assert ring.stats()["submit_main_sqes"] == published
             assert _wait_handle(ring, first).res == 5
             assert second.prepared is True
-            # the sleep published the queued recv. submit publishes the copy.
-            assert ring.submit() >= 1
+            # the sleep published the queued recv. a plain ring still needs
+            # submit() for the FIFO copy. SQPOLL published that copy when
+            # the callback returned.
+            if ring_flags == 0:
+                assert ring.submit() >= 1
+            else:
+                assert ring.submit() == 0
             assert ring.stats()["submit_main_sqes"] >= published + 2
             assert _wait_handle(ring, second).res == 5
             idle_w.send(b"z")

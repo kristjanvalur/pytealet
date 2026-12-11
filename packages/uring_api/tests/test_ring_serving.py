@@ -1149,11 +1149,11 @@ def test_callback_nowait_close_publishes_when_the_last_worker_sleeps():
 
 
 def test_sqpoll_callback_publishes_nowait_close():
-    """A service thread publishes a nowait close once the host is parked.
+    """A service thread publishes a nowait close when the callback returns.
 
-    The fd closes without another ``submit()``. The worker enters only
-    when that park has dropped the driving thread out of the awake count.
-    Under SQPOLL the copied SQE is counted on the worker.
+    The fd closes without another ``submit()``. Under SQPOLL that publish
+    is the callback return, not the host park. The copied SQE is counted
+    on the worker.
     """
 
     require_setup_flags(uring_api.IORING_SETUP_SQPOLL)
@@ -1225,6 +1225,72 @@ def test_sqpoll_callback_publishes_nowait_close():
             ring.stop_serving()
         for thread in threads:
             thread.join(2.0)
+        if ring is not None:
+            ring.close()
+        try:
+            os.close(spare_fd)
+        except OSError:
+            pass
+        left.close()
+        right.close()
+
+
+def test_sqpoll_callback_publishes_while_the_host_is_awake():
+    """SQPOLL publishes the callback's SQE while the host stays awake.
+
+    The first blocking wait drops the floor to 0. After it returns, a
+    plain ring would leave the close queued until the host sleeps again.
+    The kernel thread issues it from the callback return.
+    """
+
+    require_setup_flags(uring_api.IORING_SETUP_SQPOLL)
+
+    left, right = socket.socketpair()
+    spare = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    spare_fd = spare.detach()
+    ring: uring_api.Ring | None = None
+    worker: threading.Thread | None = None
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
+        prepared = threading.Event()
+
+        def callback(completion: uring_api.Completion) -> None:
+            if completion.user_data != 1:
+                return
+            assert ring is not None
+            assert ring.prepare_close_nowait(spare_fd) is None
+            prepared.set()
+
+        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SQPOLL)
+        ring.callback = callback
+        worker = threading.Thread(target=ring.serve_completions)
+        worker.start()
+        wait_until_running(ring)
+        ring.wait(0.05)
+        assert ring.driver_blocks is True
+        ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
+        assert ring.submit() >= 1
+        assert right.send(b"ping") == 4
+        assert prepared.wait(1.0)
+        deadline = time.monotonic() + 1.0
+        closed = False
+        while time.monotonic() < deadline:
+            if _unpublished(ring) == 0:
+                try:
+                    os.fstat(spare_fd)
+                except OSError as exc:
+                    assert exc.errno == errno.EBADF
+                    closed = True
+                    break
+            time.sleep(0.01)
+        assert closed
+        assert _unpublished(ring) == 0
+    finally:
+        if ring is not None:
+            ring.stop_serving()
+        if worker is not None:
+            worker.join(2.0)
         if ring is not None:
             ring.close()
         try:
