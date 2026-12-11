@@ -50,6 +50,17 @@ Requests/sec:   1000.00
 """
 
 
+def test_pinned_cases_enable_sqpoll() -> None:
+    sync = ci_http._server_cmd(ci_http.CASES["http-sync-3.15"], "127.0.0.1", 8080)
+    threaded = ci_http._server_cmd(ci_http.CASES["http-threaded-3.15t"], "127.0.0.1", 8080)
+    assert sync[sync.index("--proactor") + 1] == "uring-sync"
+    assert "--sqpoll" in sync
+    assert "--completion-threads" not in sync
+    assert threaded[threaded.index("--proactor") + 1] == "uring"
+    assert threaded[threaded.index("--completion-threads") + 1] == "2"
+    assert "--sqpoll" in threaded
+
+
 def test_parse_clean_report() -> None:
     sample = ci_http.parse_wrk_output(CLEAN)
     assert sample["req_sec"] == 9700.12
