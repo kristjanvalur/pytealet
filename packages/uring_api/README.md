@@ -807,8 +807,10 @@ The intended baseline is simple:
     owning thread. `poll()` is `wait()` that leaves when a copy is queued,
     without running the callback. The copy stays on the queue and the exit
     wakes a worker. The owning thread's `wait(0)` delivers it. `poll()` does
-    not submit: prepared SQEs stay queued until `submit()` or a blocking `wait()`. A peek
-    that does not enter does not fail a setup flag;
+    not submit: prepared SQEs stay queued until `submit()` or a sleep that
+    lands on the publish floor. With completion workers, call `submit()`
+    once that floor has dropped. See [Auto-submit](docs/AUTO_SUBMIT.md).
+    A peek that does not enter does not fail a setup flag;
 - other threads may call `construct_*` / `prepare_*`, `create_buf_group()`,
     and `break_wait()`. `poll()` follows the same caller-thread rules as `wait()`.
     An enter the kernel rejects is `OSError`;

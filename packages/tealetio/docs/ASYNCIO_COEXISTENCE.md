@@ -59,14 +59,17 @@ selector is `AsyncScheduler`, above.
 
 `run_asyncio_in_tealet()` runs one asyncio entry on a temporary sync
 scheduler. A background task alternates `asyncio.sleep(0)` and
-`scheduler.sleep(0)` so sibling tealets still run. The inner
-`asyncio.Runner` owns SIGINT. An explicit `loop_factory` replaces the loop
-chosen below.
+`scheduler.sleep(0)` so sibling tealets still run. On Python 3.11+ the
+inner `asyncio.Runner` installs SIGINT on the main thread when the handler
+is still the default. Python 3.10 installs none. `handle_sigint=True`
+installs the tealet handler first, and the inner Runner then leaves SIGINT
+alone. An explicit `loop_factory` replaces the loop chosen below.
 
-A selector scheduler gets `TealetSelectorEventLoop`. Its
-`ForwardingSelector.select()` registers the requested fds on the scheduler
-selector and parks the pump tealet. Readiness, timers, and the asyncio
-self-pipe share that one wait.
+A selector scheduler gets `TealetSelectorEventLoop`.
+`ForwardingSelector.register()` puts the fds on the scheduler selector,
+including the self-pipe when the loop starts. `select()` parks the pump
+tealet, and arms `call_later` when the timeout is finite. Readiness and
+timers share that one wait.
 
 A proactor scheduler gets `TealetProactorEventLoop`. `ForwardingProactor`
 turns asyncio proactor calls into tealet proactor calls: `send` is
@@ -216,11 +219,11 @@ mark the fd readable until the owner enters, and the owner is inside the
 selector's `select` rather than `io_uring_enter`, so that flag stays off
 here.
 
-A host that cannot `add_reader` (today's `uring_asyncio`) can
-`prepare_poll(ring.fd)` on its outer ring. `Ring.poll()` is the fallback
-that holds the unique waiter: it copies ready completions onto the queue and
-returns without a callback. `add_reader` does not hold that waiter while the
-host is in `select`.
+A host that cannot `add_reader`, such as the unmerged uring-asyncio
+experiment, can `prepare_poll(ring.fd)` on its outer ring. `Ring.poll()`
+is the fallback that holds the unique waiter: it copies ready completions
+onto the queue and returns without a callback. `add_reader` does not hold
+that waiter while the host is in `select`.
 
 ### How to read the results
 
