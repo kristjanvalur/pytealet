@@ -31,12 +31,32 @@ keeps its original deadline. `wait(0)` peeks while the completion queue
 still has entries and returns when a peek finds none.
 
 While workers are running, a blocking `wait()` joins that loop. After
-the floor has dropped to 0, a worker leaves the tail queued while this
-thread is awake. Call `submit()` when that tail has to run before the
-next sleep.
+the floor has dropped to 0, a plain ring leaves the tail queued while
+this thread is awake. Call `submit()` when that tail has to run before
+the next sleep. Under `IORING_SETUP_SQPOLL` the callback return
+publishes it first. See below.
 
 One enter copies the whole unpublished tail, so a send-all next leg or
 a parked copy goes out with any application SQE already queued.
+
+## SQPOLL publishes when the callback returns
+
+`io_uring_submit` under `IORING_SETUP_SQPOLL` stores the submission
+tail. The kernel thread issues those SQEs. Holding that store until
+every counted thread is about to sleep leaves the tail invisible while
+a callback, or the host, is still running.
+
+When a callback returns, an SQPOLL ring publishes the unpublished tail
+if there is one. An empty tail does not call `io_uring_submit`. A
+send-all next leg filled while packaging the completion, and an SQE
+the callback prepared, go out on that publish. SQEs another thread
+already filled and has not published ride along: one store covers the
+whole tail.
+
+A plain ring does not do this. That enter is a syscall, so it stays on
+the sleep that lands on the floor. SQEs filled outside a callback, on
+either kind of ring, still wait for `submit()`, a full queue, or that
+sleep.
 
 ## The awake count
 
@@ -61,9 +81,10 @@ publishes. A thread inside a callback is still awake.
 
 One enter covers that tail, including a nowait-only queue and a send-all
 next leg. An empty publish does not enter on a plain ring. After the
-floor has dropped, a worker leaves the tail queued while the driving
-thread is awake. The host's `submit()`, or the sleep that lands on the
-floor, publishes it.
+floor has dropped, a plain-ring worker leaves the tail queued while the
+driving thread is awake. The host's `submit()`, or the sleep that lands
+on the floor, publishes it. An SQPOLL ring has already published that
+tail when the callback returned.
 
 A blocking `poll()` may sleep in the kernel or on the condvar. It
 stays in the awake count and does not publish. A driver that only
@@ -101,12 +122,13 @@ can submit at that moment:
 - a copy off a per-fd conflict FIFO.
 
 Both go out with the publish that covers the rest of the tail:
-`submit()`, a full queue, or a sleep that lands on the floor. A lone
-`wait()` publishes them when it sleeps. The application is inside that
-wait, so it will not call `submit()` for a leg the wait itself just
-armed. While `serve_completions` is running those SQEs get no separate
-publish. They go out when the last awake thread is about to sleep. A
-full queue enters on that path too.
+`submit()`, a full queue, a callback return on an SQPOLL ring, or a
+sleep that lands on the floor. A lone `wait()` publishes them when it
+sleeps, and on SQPOLL also when the callback that armed them returns.
+The application is inside that wait, so it will not call `submit()` for
+a leg the wait itself just armed. On a plain ring, while
+`serve_completions` is running, those SQEs go out when the last awake
+thread is about to sleep. A full queue enters on that path too.
 
 `io_uring_submit` publishes the whole unpublished tail. An application
 SQE already queued, ahead of the library SQE or behind it, goes out with

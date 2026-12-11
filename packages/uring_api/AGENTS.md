@@ -219,9 +219,9 @@ pointer), not a second stored `user_data`.
 
 ### Submit and cancel
 
-The user contract is `README.md`. Which sleep publishes is
-`docs/AUTO_SUBMIT.md`. Why the send-all FIFO and the next leg are separate
-from that publish is `docs/SEND_ALL.md`.
+The user contract is `README.md`. Which sleep publishes, and the SQPOLL
+callback-return publish, is `docs/AUTO_SUBMIT.md`. Why the send-all FIFO
+and the next leg are separate from that publish is `docs/SEND_ALL.md`.
 
 Keep these when changing the C path. They are not restated in those docs.
 

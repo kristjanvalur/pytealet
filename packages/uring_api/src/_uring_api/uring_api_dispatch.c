@@ -27,6 +27,7 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int reap_on
                                     struct __kernel_timespec *timeout, UringApiCompletionCallback c_callback,
                                     void *c_callback_user_data, PyObject *py_callback);
 static int service_publish(UringApiRing *self);
+static int publish_sqpoll_after_callback(UringApiRing *self);
 static int deadline_passed(const struct timespec *deadline);
 static int wait_leave_set(UringApiRing *self);
 static int parse_py_timeout(URING_API_PARSE_ARGS, struct __kernel_timespec *timeout);
@@ -1093,26 +1094,30 @@ static int claim_prepare_sleep(UringApiRing *self, const struct cqe_claim_view *
 }
 
 /* One staged CQE: package, then the callback. The send_all completion
- * copies its FIFO inside package. Publishing waits until a later sleep
- * lands on min_sleeping. */
+ * copies its FIFO inside package. SQPOLL publishes any unpublished tail
+ * on the way out, so the kernel thread can issue it while other threads
+ * still run. A plain ring still waits for a sleep on min_sleeping. */
 static int deliver_staged_one(UringApiRing *self, const UringApiStagedCQE *staged,
                               UringApiCompletionCallback c_callback, void *c_callback_user_data,
                               PyObject *py_callback) {
     PyObject *result = NULL;
+    int failed = 0;
 
     if (package_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index, &result) <
         0) {
-        return -1;
-    }
-    if (!result) {
-        return 0;
-    }
-    if (delivery_invoke_one(self, result, c_callback, c_callback_user_data, py_callback) < 0) {
+        failed = 1;
+    } else if (result != NULL) {
+        if (delivery_invoke_one(self, result, c_callback, c_callback_user_data, py_callback) < 0) {
+            failed = 1;
+        }
         Py_DECREF(result);
-        return -1;
     }
-    Py_DECREF(result);
-    return 0;
+    /* a next leg filled in package, or an SQE the callback prepared,
+     * is still unpublished here. the publish keeps a callback error. */
+    if (publish_sqpoll_after_callback(self) < 0) {
+        failed = 1;
+    }
+    return failed ? -1 : 0;
 }
 
 static int deadline_passed(const struct timespec *deadline) {
@@ -1383,6 +1388,51 @@ static int service_publish(UringApiRing *self) {
     }
     ring_submit_kind_pop(self, saved_kind);
     Py_END_CRITICAL_SECTION();
+    return ret;
+}
+
+/* SQPOLL stores the tail in io_uring_submit and the kernel thread
+ * issues it. Doing that when the callback returns lets the poller run
+ * while another callback, or the host, is still awake. Waiting for the
+ * last sleeper leaves the tail invisible for that whole stretch.
+ * An empty tail does not call io_uring_submit: there is nothing new
+ * for the poller, and liburing would not enter. A plain ring does not
+ * use this path. That enter is a syscall, so it stays on the sleep.
+ * An error already set is kept. A submit error beside it is unraisable.
+ * Caller holds the GIL and does not hold cqe_mu. */
+static int publish_sqpoll_after_callback(UringApiRing *self) {
+    PyObject *exc_type = NULL;
+    PyObject *exc_value = NULL;
+    PyObject *exc_tb = NULL;
+    unsigned char saved_kind;
+    int had;
+    int ret = 0;
+
+    if ((self->setup_flags & IORING_SETUP_SQPOLL) == 0) {
+        return 0;
+    }
+    had = PyErr_Occurred() != NULL;
+    if (had) {
+        PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
+    }
+    Py_BEGIN_CRITICAL_SECTION(self);
+    saved_kind = ring_submit_kind_push(self, service_submit_kind(self));
+    if (ring_sq_to_publish(self) > 0 && ring_flush_pending(self, NULL) < 0) {
+        ret = -1;
+    }
+    ring_submit_kind_pop(self, saved_kind);
+    Py_END_CRITICAL_SECTION();
+    if (had) {
+        if (ret < 0) {
+            if (PyErr_ExceptionMatches(exc_type)) {
+                PyErr_Clear();
+            } else {
+                PyErr_WriteUnraisable((PyObject *)self);
+            }
+        }
+        PyErr_Restore(exc_type, exc_value, exc_tb);
+        return -1;
+    }
     return ret;
 }
 

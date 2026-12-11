@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Highlights
 
+- Under ``IORING_SETUP_SQPOLL``, returning from a completion callback
+  publishes the unpublished tail. The kernel thread can issue those
+  SQEs while other threads are still awake. An empty tail does not
+  enter. A plain ring still publishes only from ``submit()``, a full
+  queue, or a sleep that lands on the publish floor.
 - ``Ring.wait()`` always returns ``None``. Completions are delivered through
   the callback, including a lone ``wait()`` with no service workers. A
   ``wait()`` with no callback raises ``RuntimeError``.
