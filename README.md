@@ -252,8 +252,7 @@ pytealet/
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── PYTHON_API.md
-│   ├── C_API.md
-│   └── ISSUES.md
+│   └── C_API.md
 ├── scripts/
 │   └── fast_build.sh
 ├── src/

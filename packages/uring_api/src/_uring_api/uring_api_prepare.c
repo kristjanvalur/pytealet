@@ -12,43 +12,10 @@
 #include "uring_api_send_all.h"
 #include "uring_api_statx.h"
 
-#ifndef IORING_RECVSEND_POLL_FIRST
-#define IORING_RECVSEND_POLL_FIRST (1U << 0)
-#endif
-
-/* POLL_FIRST is sqe->ioprio, not MSG_* msg_flags.
- * Bit 0 is also MSG_OOB: that value is poll-first, not OOB. */
-static unsigned int recvsend_msg_flags(unsigned int flags) { return flags & ~(unsigned int)IORING_RECVSEND_POLL_FIRST; }
-
-static void recvsend_apply_ioprio(struct io_uring_sqe *sqe, unsigned int flags) {
-    if (flags & IORING_RECVSEND_POLL_FIRST) {
-        sqe->ioprio |= IORING_RECVSEND_POLL_FIRST;
-    }
-}
-
 void take_in_flight_ref(UringApiRing *self, UringApiCompletion *completion) {
     Py_INCREF(completion);
     completion->aux_lock = &self->refcount_mutex;
     ring_pending_inc(self);
-}
-
-void drop_parked_ring_ref(UringApiRing *self, UringApiCompletion *completion) {
-    if (completion_counts_pending(completion)) {
-        ring_pending_dec(self);
-    }
-    Py_DECREF(completion);
-}
-
-/* one successful waitable prepare() → one pending_count, wherever the handle
- * lands (SQ or conflict FIFO). skip_all (tagged SQE) is excluded: success
- * may skip the CQE, so there is nothing to decrement later. send_all always
- * counts (re-arm, in-flight ref). skip_success keeps the Completion* and
- * counts until the CQE retires that ref. */
-int completion_counts_pending(const UringApiCompletion *completion) {
-    if (completion->kind == URING_API_PENDING_SEND_ALL) {
-        return 1;
-    }
-    return !completion_has_bit(completion, URING_API_C_SKIP_ALL);
 }
 
 static int constructed_kind_ready(UringApiCompletion *completion) {
@@ -146,21 +113,6 @@ static void prep_cancel_sqe(struct io_uring_sqe *sqe, void *arg) { io_uring_prep
 
 static void prep_poll_remove_sqe(struct io_uring_sqe *sqe, void *arg) {
     io_uring_prep_poll_remove(sqe, (unsigned long long)(uintptr_t)arg);
-}
-
-/* best-effort. a non-socket rejects SO_LINGER. the close still runs.
- * the caller already holds the ring critical section. do not drop the
- * GIL here: on a free-threaded build that suspends the critical section,
- * and another thread can take the same slot. nothing clears this option. */
-void fd_arm_abortive(int fd) {
-    struct linger linger;
-
-    if (fd < 0) {
-        return;
-    }
-    linger.l_onoff = 1;
-    linger.l_linger = 0;
-    (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
 }
 
 void completion_arm_abortive_close(UringApiCompletion *completion) {
@@ -386,8 +338,12 @@ static void undo_unaccepted_poison(UringApiCompletion *completion, int poisoned_
  * non-constructed handle reports "not constructed", not "already prepared".
  * A link timeout reserves two SQ slots together so a shortfall cannot
  * publish a lone IO_LINK. The timeout SQE is not an in-flight ref. Any
- * kind is linked when timeout is set. */
-int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completion, int from_parked,
+ * kind is linked when timeout is set.
+ * later_leg re-arms an in-flight send_all on this same section. It does
+ * not park, take a reference, or touch the fd slot. Abandon returns 1
+ * and arms nothing. from_parked copies a FIFO head and is never combined
+ * with later_leg. */
+int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completion, int from_parked, int later_leg,
                                int *submitted_out) {
     UringApiCompletionViewState *view_state;
     UringApiCompletionViewSockaddrState *view_sockaddr_state;
@@ -401,7 +357,21 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
         PyErr_SetString(PyExc_ValueError, "prepare() only accepts constructed completions");
         return -1;
     }
-    if (!from_parked && completion_is_accepted(completion)) {
+    /* a later leg is already accepted and already holds the in-flight ref.
+     * abandon and the fill stay in this section: prepare_cancel sets the
+     * bit under the same lock. a closed ring arms nothing. */
+    if (later_leg) {
+        assert(!from_parked);
+        assert(completion->kind == URING_API_PENDING_SEND_ALL);
+        assert(completion_counts_pending(completion));
+        if (ring_check_open(self) < 0) {
+            return -1;
+        }
+        if (completion_has_bit(completion, URING_API_C_SEND_ALL_ABANDON)) {
+            return 1;
+        }
+    }
+    if (!from_parked && !later_leg && completion_is_accepted(completion)) {
         PyErr_SetString(PyExc_ValueError, "completion is already prepared");
         return -1;
     }
@@ -413,22 +383,29 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
 
     /* abandon before drain so a queued send_all is a NOP, not another send.
      * the in-flight leg reads the bit under this same lock before it arms. */
-    if (!from_parked && completion->kind == URING_API_PENDING_CANCEL && completion->cancel_target != NULL &&
+    if (!from_parked && !later_leg && completion->kind == URING_API_PENDING_CANCEL &&
+        completion->cancel_target != NULL &&
         ((UringApiCompletion *)completion->cancel_target)->kind == URING_API_PENDING_SEND_ALL) {
         completion_set_bit((UringApiCompletion *)completion->cancel_target, URING_API_C_SEND_ALL_ABANDON);
     }
 
     /* a busy fd parks. an idle slot, including an abortive one, does not.
-     * the send_all completion copies the FIFO later. */
-    if (!from_parked && should_enqueue_conflict(self, completion, NULL)) {
+     * the send_all completion copies the FIFO later. a later leg is the
+     * active drain, so it does not enqueue itself. */
+    if (!from_parked && !later_leg && should_enqueue_conflict(self, completion, NULL)) {
         return enqueue_conflict(self, completion);
     }
     /* poison an op leaving an abortive slot. a close does not store that
      * mark. a shortfall below has not accepted this op, except a parked
-     * copy which is already on the FIFO. */
-    stage_a_copy_abortive(self, completion, &poisoned_here);
+     * copy which is already on the FIFO. a later leg is already in flight. */
+    if (!later_leg) {
+        stage_a_copy_abortive(self, completion, &poisoned_here);
+    }
 
-    if (completion->kind == URING_API_PENDING_SEND_ALL) {
+    /* a later leg skips the first-leg slot acquire. a shortfall there
+     * try_frees a slot whose active pointer is not stored yet. the live
+     * drain's slot stays: try_free returns while active is set. */
+    if (!later_leg && completion->kind == URING_API_PENDING_SEND_ALL) {
         view_state = UringApiCompletion_get_view_state(completion);
         assert(view_state != NULL);
         send_all_slot = fd_table_get(self, view_state->fd);
@@ -472,9 +449,9 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
         recvsend_apply_ioprio(sqe, view_state->flags);
         break;
     case URING_API_PENDING_SEND_ALL:
-        /* a copy off the conflict FIFO is the first leg. a continuation
-         * fills its own SQE in send_all_try_next_leg. */
-        if (send_all_fill_sqe(self, completion, sqe, 0) < 0) {
+        /* later_leg 0 is the first leg, including a FIFO copy and a NOP
+         * when abandon is already set. later_leg 1 selects POLL_FIRST. */
+        if (send_all_fill_sqe(self, completion, sqe, later_leg) < 0) {
             /* do not submit a half-filled slot, and do not leave a lone link. */
             self->ring.sq.sqe_tail--;
             undo_unaccepted_poison(completion, poisoned_here, from_parked);
@@ -687,8 +664,11 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
      * a rolled-back timeout drops the op above and leaves the option
      * unset, and the caller's flag stays for a later fill. do not apply
      * inside the switch: fill_link_timeout can still unwind this slot.
-     * the slot mark is cleared only on the success paths below. */
-    completion_arm_abortive_close(completion);
+     * the slot mark is cleared only on the success paths below.
+     * a later leg is not a close. */
+    if (!later_leg) {
+        completion_arm_abortive_close(completion);
+    }
     if (!completion_counts_pending(completion)) {
         if (stamp_nowait_sqe(self, sqe, (unsigned int)completion->kind, nowait_advisory_fd(completion)) < 0) {
             return -1;
@@ -698,8 +678,9 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
         return 0;
     }
     sqe_set_completion(self, sqe, (PyObject *)completion);
-    if (!from_parked) {
-        /* drain copying a parked handle into an SQE is not a second prepare(). */
+    if (!from_parked && !later_leg) {
+        /* drain copying a parked handle into an SQE is not a second prepare().
+         * a later leg already holds the in-flight ref. */
         take_in_flight_ref(self, completion);
     }
     if (send_all_slot) {
@@ -713,14 +694,16 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
         UringApiBufGroup_note_request((UringApiBufGroup *)buf_group_state->buf_group);
     }
     if (completion->kind == URING_API_PENDING_SEND_ALL) {
-        send_all_commit_leg(self, completion, 0);
+        send_all_commit_leg(self, completion, later_leg);
     }
-    stage_a_discharge_close(self, completion);
+    if (!later_leg) {
+        stage_a_discharge_close(self, completion);
+    }
     return 0;
 }
 
 int prepare_one_constructed(UringApiRing *self, UringApiCompletion *completion) {
-    return prepare_one_constructed_ex(self, completion, 0, NULL);
+    return prepare_one_constructed_ex(self, completion, 0, 0, NULL);
 }
 
 static int prepare_constructed(UringApiRing *self, PyObject *const *items, Py_ssize_t count) {

@@ -7,8 +7,8 @@
  * span. blocks latches after a blocking wait() or note_driver_waiting(True).
  * poll() leaves both alone.
  *
- * driver_waiting and driver_blocks read these counters. wait() sleeps on
- * cqe_cv and on io_uring_enter. break_wait wakes those sleeps.
+ * driver_waiting and driver_blocks read these counters. The publish path
+ * does not. break_wait wakes with the leave flag, not through this latch.
  *
  * Include after atomic_int is available (via uring_api_common.h).
  */

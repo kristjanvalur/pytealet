@@ -231,7 +231,7 @@ void clear_parked(UringApiRing *self) { fd_table_clear(self); }
 static int fill_queued_completion(UringApiRing *self, UringApiCompletion *completion) {
     /* the send-all completion is the only caller. a full SQ enters.
      * a failure leaves the head queued. nothing retries it. */
-    return prepare_one_constructed_ex(self, completion, 1, NULL);
+    return prepare_one_constructed_ex(self, completion, 1, 0, NULL);
 }
 
 int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot) {

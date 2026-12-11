@@ -4,9 +4,24 @@
 
 #include "uring_api_fd_table.h"
 #include "uring_api_completion.h"
-#include "uring_api_prepare.h"
+#include "uring_api_core.h"
 
 #include <assert.h>
+
+/* best-effort. a non-socket rejects SO_LINGER. the close still runs.
+ * the caller already holds the ring critical section. do not drop the
+ * GIL here: on a free-threaded build that suspends the critical section,
+ * and another thread can take the same slot. nothing clears this option. */
+void fd_arm_abortive(int fd) {
+    struct linger linger;
+
+    if (fd < 0) {
+        return;
+    }
+    linger.l_onoff = 1;
+    linger.l_linger = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
+}
 
 #define FD_TABLE_INITIAL_CAP 8
 
@@ -30,6 +45,13 @@ static int fifo_grow(UringApiCompletionFifo *fifo) {
     fifo->head = 0;
     fifo->cap = cap;
     return 0;
+}
+
+void drop_parked_ring_ref(UringApiRing *self, UringApiCompletion *completion) {
+    if (completion_counts_pending(completion)) {
+        ring_pending_dec(self);
+    }
+    Py_DECREF(completion);
 }
 
 void completion_fifo_clear(UringApiRing *ring, UringApiCompletionFifo *fifo) {

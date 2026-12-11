@@ -4,7 +4,7 @@ description: >-
   Use when writing or rewriting user-facing docs: README, PYTHON_API.md,
   guides under docs/ or packages/*/docs/, CHANGELOG.md, ROADMAP.md. Also when
   rewriting internal design docs (ARCHITECTURE.md, OPERATION_CALLBACKS.md,
-  IO_MANAGER_DESIGN.md, ISSUES.md). Do not load for ordinary code comments,
+  IO_MANAGER_DESIGN.md). Do not load for ordinary code comments,
   docstrings, AGENTS.md, or code-only PRs.
 ---
 

@@ -292,7 +292,6 @@ Reserve explicit `bool()` for APIs that require a `bool` return value (for examp
 - Update `docs/ARCHITECTURE.md` when core design or API contracts change.
 - Update `docs/TYPING.md` when the public-vs-internal typing policy changes.
 - Update package docs under `packages/*/docs/` when package APIs change.
-- Update `docs/ISSUES.md` for major resolved issues or active hardening work.
 - Update package `CHANGELOG.md` and version bounds before release tags.
 - Keep `README.md` focused on accurate setup and run guidance.
 
