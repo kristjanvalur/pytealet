@@ -56,9 +56,10 @@ thread already filled and has not published ride along: one store
 covers the whole tail.
 
 A plain ring does not do this. That enter is a syscall, so it stays on
-the sleep that lands on the floor. SQEs filled outside a callback, on
-either kind of ring, still wait for `submit()`, a full queue, or that
-sleep.
+the sleep that lands on the floor. On an SQPOLL ring the same return
+publishes every SQE already in the tail, including one another thread
+filled outside the callback. An SQE filled while no callback is
+returning still waits for `submit()`, a full queue, or that sleep.
 
 ## The awake count
 
