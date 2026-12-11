@@ -1113,8 +1113,10 @@ static int deliver_staged_one(UringApiRing *self, const UringApiStagedCQE *stage
         Py_DECREF(result);
     }
     /* a next leg filled in package, or an SQE the callback prepared,
-     * is still unpublished here. the publish keeps a callback error. */
-    if (publish_sqpoll_after_callback(self) < 0) {
+     * is still unpublished here. skip that after a failure: the tail
+     * waits for a later callback return, submit(), or a sleep on the
+     * floor, and a submit error would replace the one already set. */
+    if (failed == 0 && publish_sqpoll_after_callback(self) < 0) {
         failed = 1;
     }
     return failed ? -1 : 0;
@@ -1398,22 +1400,14 @@ static int service_publish(UringApiRing *self) {
  * An empty tail does not call io_uring_submit: there is nothing new
  * for the poller, and liburing would not enter. A plain ring does not
  * use this path. That enter is a syscall, so it stays on the sleep.
- * An error already set is kept. A submit error beside it is unraisable.
- * Caller holds the GIL and does not hold cqe_mu. */
+ * Caller holds the GIL and does not hold cqe_mu, and calls this only
+ * when package and the callback succeeded. */
 static int publish_sqpoll_after_callback(UringApiRing *self) {
-    PyObject *exc_type = NULL;
-    PyObject *exc_value = NULL;
-    PyObject *exc_tb = NULL;
     unsigned char saved_kind;
-    int had;
     int ret = 0;
 
     if ((self->setup_flags & IORING_SETUP_SQPOLL) == 0) {
         return 0;
-    }
-    had = PyErr_Occurred() != NULL;
-    if (had) {
-        PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
     }
     Py_BEGIN_CRITICAL_SECTION(self);
     saved_kind = ring_submit_kind_push(self, service_submit_kind(self));
@@ -1422,17 +1416,6 @@ static int publish_sqpoll_after_callback(UringApiRing *self) {
     }
     ring_submit_kind_pop(self, saved_kind);
     Py_END_CRITICAL_SECTION();
-    if (had) {
-        if (ret < 0) {
-            if (PyErr_ExceptionMatches(exc_type)) {
-                PyErr_Clear();
-            } else {
-                PyErr_WriteUnraisable((PyObject *)self);
-            }
-        }
-        PyErr_Restore(exc_type, exc_value, exc_tb);
-        return -1;
-    }
     return ret;
 }
 

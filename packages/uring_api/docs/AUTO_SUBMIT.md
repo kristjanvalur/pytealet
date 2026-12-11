@@ -48,10 +48,12 @@ a callback, or the host, is still running.
 
 When a callback returns, an SQPOLL ring publishes the unpublished tail
 if there is one. An empty tail does not call `io_uring_submit`. A
-send-all next leg filled while packaging the completion, and an SQE
-the callback prepared, go out on that publish. SQEs another thread
-already filled and has not published ride along: one store covers the
-whole tail.
+failed package or callback skips this publish. The tail is still
+published by a later callback return, `submit()`, or a sleep on the
+floor. A send-all next leg filled while packaging the completion, and
+an SQE the callback prepared, go out on that publish. SQEs another
+thread already filled and has not published ride along: one store
+covers the whole tail.
 
 A plain ring does not do this. That enter is a syscall, so it stays on
 the sleep that lands on the floor. SQEs filled outside a callback, on
