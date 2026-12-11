@@ -108,6 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- ``bench/http_server.py`` serves one fixed HTTP/1.1 response from ring
+  callbacks: multishot accept, a caller-owned recv buffer, and either
+  ``send`` or ``send_all``. ``--keep-alive`` (the default) reads the
+  next request on the same connection. ``--no-keep-alive`` closes from
+  the send completion. ``--workers`` and ``--sqpoll`` select the reap
+  and publish path.
 - ``ACCEPT_TCP_NODELAY`` in the ``prepare_accept`` / ``prepare_accept_multishot``
   flags word. The bit is removed before ``accept4``. On success the extension
   sets ``TCP_NODELAY`` before the accepted fd is delivered, including a
