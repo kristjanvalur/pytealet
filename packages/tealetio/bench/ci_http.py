@@ -2,8 +2,8 @@
 """Run one pinned tealetio HTTP case and append Bencher Metric Format JSON.
 
 The workflow runs this twice: CPython 3.15 with inline ``uring-sync``, then
-free-threaded 3.15t with two completion threads. The server uses the
-proactor default ring. Each case discards a warmup
+free-threaded 3.15t with two completion threads. Both pass ``--sqpoll``,
+the proactor default. Each case discards a warmup
 window, then keeps the wrk windows that look like a real sample. The uploaded
 throughput is the median requests/sec. ``p99_ms`` is the median p99 in
 milliseconds. ``lower_value`` and ``upper_value`` are the min and max of the
@@ -43,15 +43,17 @@ class Case:
     free_threaded: bool
     proactor: str
     completion_threads: int | None = None
+    sqpoll: bool = True
 
 
 CASES = {
-    "http-sync-3.15": Case("http-sync-3.15", free_threaded=False, proactor="uring-sync"),
+    "http-sync-3.15": Case("http-sync-3.15", free_threaded=False, proactor="uring-sync", sqpoll=True),
     "http-threaded-3.15t": Case(
         "http-threaded-3.15t",
         free_threaded=True,
         proactor="uring",
         completion_threads=2,
+        sqpoll=True,
     ),
 }
 
@@ -184,6 +186,8 @@ def _server_cmd(case: Case, host: str, port: int) -> list[str]:
     ]
     if case.completion_threads is not None:
         cmd.extend(["--completion-threads", str(case.completion_threads)])
+    if case.sqpoll:
+        cmd.append("--sqpoll")
     return cmd
 
 
