@@ -666,26 +666,29 @@ delivery goes through `PyObject_CallOneArg`. A native server that wants a
 different function per operation, and does not want that Python call, needs
 a C function on the completion.
 
-Keep that function in its own field, the same split the ring already has
-between `Ring.callback` and `ring_set_c_callback`. The garbage collector
-visits only the Python slot. Multishot shells copy both words. When the C
-field is set it runs first, then the Python per-SQ callable, then the ring
-C callback, then `Ring.callback`. The signature is
-`int (*)(PyObject *ring, PyObject *completion)`: return `0`, or set a Python
-exception and return `-1`, matching `UringApi_CCompletionCallback`. The ring
-is an argument because the completion does not point back at it, and a
-handler that arms the next operation needs it. The token stays
-`completion.user_data`. Append the get and set slots on the vtable. The ABI
-version stays 1.
+The completion holds one callback, either a Python callable or a C function.
+The word is a union. The discriminator is a bit in `completion->bits`, not
+the low bit of the pointer and not a second field. `bits` is a 16-bit
+atomic. Bits 0–4, 6–7, and 9–11 are taken. Bits 5 and 8 stay empty so the
+later bits keep their places. Bit 12 is free. `Completion.flags` is the
+kernel CQE flags; leave that word alone.
 
-Do not store the function in `Completion.callback` by setting the low bit.
-That slot is a `PyObject *`. `tp_traverse` visits it, `tp_clear` drops it,
-and the free-threaded load increfs it under `aux_lock`. A tagged function
-pointer is not a Python object: a missed check writes a refcount through
-the pointer or hands it to the collector. Function pointers are not required
-to be even, and clearing a bit is not valid on pointer-authenticated or
-capability machines.
+Every load, visit, and clear of the slot is ours. `tp_traverse` and the
+locked incref read the bit before they treat the word as a `PyObject *`.
+`tp_traverse` does not take `aux_lock` (that mutex belongs to the ring, and
+a completion can be visited after the ring is freed). Publish a kind change
+under `aux_lock` as NULL, then the bit, then the new pointer, and decref a
+replaced Python object only after the unlock. An unlocked visit then never
+pairs the Python kind with a function pointer.
+
+The C function is `int (*)(PyObject *ring, PyObject *completion)`. Return
+`0`, or set a Python exception and return `-1`. The ring is an argument
+because the completion does not point back at it. The token stays
+`completion.user_data`. An empty slot still falls through to the ring
+callback. The ring already runs one callback: the C function when it is
+set, otherwise the Python one. Shells copy the bit and the word together.
+Append the get and set slots on the vtable. The ABI version stays 1.
 
 Not in the current callback change. The Python slot already matches the
-ring callback on the keep-alive one-thread bench. The extra word pays off
-only for C callers who skip `PyObject_CallOneArg`.
+ring callback on the keep-alive one-thread bench. The C interpretation of
+the same word is only for callers who skip `PyObject_CallOneArg`.
