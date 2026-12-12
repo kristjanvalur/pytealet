@@ -237,9 +237,10 @@ Keep these when changing the C path. They are not restated in those docs.
   invoked. A completion with neither raises at delivery, not at
   `wait()` / `serve_completions()` entry. MORE shells copy the slot. It
   is visited and cleared with the completion. Do not sniff `user_data`.
-  A later per-SQ C function reuses that word. The kind bit is the next
-  free `bits` flag (bit 12), not a second field and not the pointer's
-  low bit. See `ROADMAP.md` (**Per-SQ C callback**).
+  A later native per-SQ callback reuses that word, so the completion
+  matches the ring's Python-or-native choice without a second pointer.
+  Leave the ring's two callback fields as they are. The kind bit is the
+  next free `bits` flag (bit 12). See `ROADMAP.md` (**Per-SQ C callback**).
 - **C API shape:** the capsule is `ring_construct_*` + `ring_prepare` +
   `ring_submit`. There are no per-op `ring_submit_*` slots. The per-SQ
   callable is the appended `completion_callback` /

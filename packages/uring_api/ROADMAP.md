@@ -685,10 +685,15 @@ The C function is `int (*)(PyObject *ring, PyObject *completion)`. Return
 `0`, or set a Python exception and return `-1`. The ring is an argument
 because the completion does not point back at it. The token stays
 `completion.user_data`. An empty slot still falls through to the ring
-callback. The ring already runs one callback: the C function when it is
-set, otherwise the Python one. Shells copy the bit and the word together.
-Append the get and set slots on the vtable. The ABI version stays 1.
+callback. Shells copy the bit and the word together. Append the get and
+set slots on the vtable. The ABI version stays 1.
+
+Leave the ring alone. It already has a Python callback and a native one in
+two fields, and delivery runs the native function when that field is set.
+The completion must not grow a second pointer to copy that layout. Its one
+callback word is the shared slot: a Python callable now, and later a native
+function in that same word, so a per-SQ callback can be native the way the
+ring callback already can.
 
 Not in the current callback change. The Python slot already matches the
-ring callback on the keep-alive one-thread bench. The C interpretation of
-the same word is only for callers who skip `PyObject_CallOneArg`.
+ring callback on the keep-alive one-thread bench.
