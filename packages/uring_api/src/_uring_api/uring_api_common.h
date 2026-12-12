@@ -177,6 +177,10 @@ typedef enum {
 typedef struct UringApiCompletion {
     PyObject_HEAD UringApiPendingKind kind;
     PyObject *user_data;
+    /* per-SQ callable, or NULL. distinct from user_data so a token can stay
+     * a plain object. delivery calls it when set, otherwise the ring
+     * callback. MORE shells copy it; it is not cleared with user_data. */
+    PyObject *callback;
     PyObject *cancel_target;
     int res;
     unsigned int flags;

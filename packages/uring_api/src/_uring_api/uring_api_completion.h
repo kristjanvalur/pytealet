@@ -132,6 +132,8 @@ void completion_prep_in_flight_ref(UringApiRing *ring, UringApiCompletion *compl
 bool completion_finish_in_flight_ref(UringApiRing *ring, UringApiCompletion *completion);
 PyObject *UringApiCompletion_take_user_data(UringApiCompletion *self);
 int UringApiCompletion_assign_user_data(UringApiCompletion *self, PyObject *value);
+/* NULL or Py_None clears. any other value must be callable. */
+int UringApiCompletion_assign_callback(UringApiCompletion *self, PyObject *value);
 int UringApiCompletion_complete(UringApiCompletion *self, int res, unsigned int flags);
 /* Drop the submitted Py_buffer before a user callback. Zero-copy keeps it
  * until NOTIF. Safe to call when this completion holds no buffer. */

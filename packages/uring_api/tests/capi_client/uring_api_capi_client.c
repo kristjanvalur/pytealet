@@ -1125,6 +1125,33 @@ static PyObject *client_ring_poll(PyObject *module, PyObject *args) {
     return PyBool_FromLong(ready);
 }
 
+static PyObject *client_completion_callback(PyObject *module, PyObject *completion) {
+    (void)module;
+    if (!api) {
+        PyErr_SetString(PyExc_RuntimeError, "uring-api C API was not imported");
+        return NULL;
+    }
+    return api->completion_callback(completion);
+}
+
+static PyObject *client_set_completion_callback(PyObject *module, PyObject *args) {
+    PyObject *completion;
+    PyObject *callback;
+
+    (void)module;
+    if (!api) {
+        PyErr_SetString(PyExc_RuntimeError, "uring-api C API was not imported");
+        return NULL;
+    }
+    if (!PyArg_ParseTuple(args, "OO:set_completion_callback", &completion, &callback)) {
+        return NULL;
+    }
+    if (api->completion_set_callback(completion, callback) < 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef client_methods[] = {
     {"metadata", (PyCFunction)client_metadata, METH_NOARGS, NULL},
     {"probe", (PyCFunction)client_probe, METH_NOARGS, NULL},
@@ -1172,6 +1199,8 @@ static PyMethodDef client_methods[] = {
     {"construct_close", _PyCFunction_CAST(client_construct_close), METH_VARARGS, NULL},
     {"construct_recv", _PyCFunction_CAST(client_construct_recv), METH_VARARGS, NULL},
     {"arm_link_timeout", _PyCFunction_CAST(client_arm_link_timeout), METH_VARARGS, NULL},
+    {"completion_callback", (PyCFunction)client_completion_callback, METH_O, NULL},
+    {"set_completion_callback", _PyCFunction_CAST(client_set_completion_callback), METH_VARARGS, NULL},
     {"construct_read", _PyCFunction_CAST(client_construct_read), METH_VARARGS, NULL},
     {"construct_write", _PyCFunction_CAST(client_construct_write), METH_VARARGS, NULL},
     {"construct_sendto", _PyCFunction_CAST(client_construct_sendto), METH_VARARGS, NULL},
@@ -1224,7 +1253,7 @@ static int client_exec(PyObject *module) {
         !api->ring_set_nowait_error_handler || !api->ring_submit || !api->ring_pending_count ||
         !api->completion_set_sequence || !api->completion_take_user_data || !api->completion_skip_all ||
         !api->completion_set_skip_all || !api->ring_poll || !api->ring_stats || !api->completion_arm_link_timeout ||
-        !api->ring_abort_queue) {
+        !api->ring_abort_queue || !api->completion_callback || !api->completion_set_callback) {
         PyErr_SetString(PyExc_RuntimeError, "uring-api C API function table is incomplete");
         return -1;
     }

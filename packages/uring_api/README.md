@@ -48,6 +48,27 @@ the `Completion` pointer, not `user_data`. Inspect the semantic operation with
 constants) when callbacks need to branch on completion type rather than
 inferring from `result` alone.
 
+A completion can name the function that should run when it finishes.
+Delivery calls `completion.callback` with the completion when that slot is
+set, and otherwise calls the ring callback. `user_data` stays a token
+either way, including when that token is itself callable.
+`prepare_recv`, `prepare_send`, and `prepare_send_all` take the callable
+after `user_data`. On recv, `timeout` stays keyword-only. Other operations
+assign `Completion.callback` before `prepare`, because a service thread can
+reap as soon as the SQE is visible.
+
+```python
+def on_recv(completion):
+    print(completion.user_data, completion.res)
+
+
+ring.prepare_recv(sock.fileno(), buf, 0, conn, on_recv)
+```
+
+`wait()` and `serve_completions()` start with no ring callback. A
+completion that has neither its own callback nor a ring callback raises
+`RuntimeError` when it is delivered.
+
 ### Multishot delivery contract
 
 Multishot ops (`prepare_*_multishot`) keep one **armed** `Completion` handle —
@@ -55,7 +76,7 @@ the object returned from prepare, also the cancel / poll_remove target. Kernel
 SQE `user_data` always points at that handle.
 
 - **Intermediate legs** (`IORING_CQE_F_MORE`): delivery is a fresh **shell**
-  `Completion` that copies `user_data` (and leg `sequence`) from the armed
+  `Completion` that copies `user_data`, `callback`, and leg `sequence` from the armed
   handle. `take_user_data()` on the armed handle defers while more CQEs are
   staged, so a concurrent `!MORE` delivery cannot clear the slot first. The
   armed object is left untouched; shells do not re-arm reverse links.
@@ -896,8 +917,9 @@ completion (package, `Ring.callback`, and any follow-up SQE that fits). A
 lone `wait()` pulls against itself. `stop_serving()` and `break_wait()`
 take effect after the copies from that reap have been delivered.
 `break_wait()` makes that `wait()` return `None` and leaves the workers
-running. `wait()` with no callback still raises `RuntimeError` while the
-service is active. `poll()` is that same loop and leaves when a copy is
+running. `wait()` and `serve_completions()` start without a ring callback.
+A completion that has neither its own callback nor a ring callback raises
+`RuntimeError` when it is delivered. `poll()` is that same loop and leaves when a copy is
 queued, without running the callback. The exit wakes a worker to take it.
 Each worker calls
 `serve_completions()`, then loops until `stop_serving()` asks the service
@@ -922,9 +944,11 @@ from that `serve_completions()` call. `io_uring_wait_cqe` returns `EINTR`,
 so the wait does not have to be sliced for that. The host's own sleeps
 stay at 100ms because its condvar wait does not return `EINTR`.
 
-Native C clients can register a worker-thread callback through the C API. When a
-C callback is present, the serving worker calls it instead of `Ring.callback`;
-otherwise it falls back to the Python callback property.
+Native C clients can register a worker-thread callback through the C API.
+Delivery calls `Completion.callback` when that slot is set. Otherwise a C
+callback, when present, is called instead of `Ring.callback`.
+`completion_callback` and `completion_set_callback` read and write the same
+slot. Set it after construct and before `ring_prepare`.
 
 ```python
 import uring_api
@@ -994,7 +1018,9 @@ The capsule currently exposes:
     `ring_serve_completions()`, `ring_stop_serving()`, and `ring_reset_serving()`
     for completion-service control;
 - `completion_check()`, `completion_user_data()`, `completion_set_user_data()`,
-    `completion_take_user_data()`,
+    `completion_take_user_data()`, `completion_callback()`,
+    `completion_set_callback()` (the per-SQ callable; `None` clears it;
+    set it before `ring_prepare`),
     `completion_res()`, `completion_flags()`, `completion_sequence()`,
     `completion_set_sequence()`, `completion_result()`, and
     `completion_kind()` for native completion inspection. Kind values match

@@ -657,3 +657,43 @@ exhaustion from CQ pressure so the policy grows the right one.
 
 Create-time SQ/CQ depth and `IORING_SETUP_CQSIZE` (a deeper CQ without a
 later `resize()`) are tracked under **Setup flags and SQ/CQ sizing**.
+
+## Per-SQ C callback
+
+A C client can register one ring-wide function with `ring_set_c_callback`.
+That call is direct. The per-SQ slot beside it is a Python callable, so
+delivery goes through `PyObject_CallOneArg`. A native server that wants a
+different function per operation, and does not want that Python call, needs
+a C function on the completion.
+
+The completion holds one callback, either a Python callable or a C function.
+The word is a union. The discriminator is a bit in `completion->bits`, not
+the low bit of the pointer and not a second field. `bits` is a 16-bit
+atomic. Bits 0–4, 6–7, and 9–11 are taken. Bits 5 and 8 stay empty so the
+later bits keep their places. Bit 12 is free. `Completion.flags` is the
+kernel CQE flags; leave that word alone.
+
+Every load, visit, and clear of the slot is ours. `tp_traverse` and the
+locked incref read the bit before they treat the word as a `PyObject *`.
+`tp_traverse` does not take `aux_lock` (that mutex belongs to the ring, and
+a completion can be visited after the ring is freed). Publish a kind change
+under `aux_lock` as NULL, then the bit, then the new pointer, and decref a
+replaced Python object only after the unlock. An unlocked visit then never
+pairs the Python kind with a function pointer.
+
+The C function is `int (*)(PyObject *ring, PyObject *completion)`. Return
+`0`, or set a Python exception and return `-1`. The ring is an argument
+because the completion does not point back at it. The token stays
+`completion.user_data`. An empty slot still falls through to the ring
+callback. Shells copy the bit and the word together. Append the get and
+set slots on the vtable. The ABI version stays 1.
+
+Leave the ring alone. It already has a Python callback and a native one in
+two fields, and delivery runs the native function when that field is set.
+The completion must not grow a second pointer to copy that layout. Its one
+callback word is the shared slot: a Python callable now, and later a native
+function in that same word, so a per-SQ callback can be native the way the
+ring callback already can.
+
+Not in the current callback change. The Python slot already matches the
+ring callback on the keep-alive one-thread bench.

@@ -812,11 +812,36 @@ handler_failed:
     return -1;
 }
 
+static int call_py_delivery(UringApiRing *self, PyObject *completion, PyObject *callback) {
+    PyObject *call_result;
+
+    call_result = PyObject_CallOneArg(callback, completion);
+    if (!call_result) {
+        if (delivery_report_callback_error(self, completion) < 0) {
+            return -1;
+        }
+        return 0;
+    }
+    Py_DECREF(call_result);
+    return 0;
+}
+
 static int delivery_invoke_one(UringApiRing *self, PyObject *completion, UringApiCompletionCallback c_callback,
                                void *c_callback_user_data, PyObject *py_callback) {
+    UringApiCompletion *op = (UringApiCompletion *)completion;
+    PyObject *sq_callback;
+
     /* before the callback: a free-threaded waiter resumes inside it and
      * releases the memoryview while this delivery ref is still live. */
-    UringApiCompletion_release_buffer_before_callback((UringApiCompletion *)completion);
+    UringApiCompletion_release_buffer_before_callback(op);
+    /* per-SQ callback wins when set. an empty slot is a null load, then
+     * the ring callback. a callable user_data is still only a token. */
+    sq_callback = uring_api_xnewref_locked(op->aux_lock, &op->callback);
+    if (sq_callback != NULL) {
+        int ret = call_py_delivery(self, completion, sq_callback);
+        Py_DECREF(sq_callback);
+        return ret;
+    }
     if (c_callback) {
         int callback_ret = c_callback((PyObject *)self, completion, c_callback_user_data);
         if (callback_ret < 0) {
@@ -827,16 +852,11 @@ static int delivery_invoke_one(UringApiRing *self, PyObject *completion, UringAp
         }
         return 0;
     }
-
-    PyObject *call_result = PyObject_CallOneArg(py_callback, completion);
-    if (!call_result) {
-        if (delivery_report_callback_error(self, completion) < 0) {
-            return -1;
-        }
-        return 0;
+    if (py_callback == NULL) {
+        PyErr_SetString(PyExc_RuntimeError, "no callback for completion");
+        return -1;
     }
-    Py_DECREF(call_result);
-    return 0;
+    return call_py_delivery(self, completion, py_callback);
 }
 
 static void report_via_exception_handler(UringApiRing *self, const char *message) {
@@ -1745,9 +1765,9 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int reap_on
 }
 
 /* 0: this thread is in the reap loop. -1: exception set.
- * require_callback is wait(). poll() passes 0. A running service
- * is joined. A second host caller is refused. */
-static int host_reap_enter(UringApiRing *self, int require_callback) {
+ * A running service is joined. A second host caller is refused.
+ * A missing callback is reported when that completion is delivered. */
+static int host_reap_enter(UringApiRing *self) {
     int failed = 0;
 
     Py_BEGIN_CRITICAL_SECTION(self);
@@ -1756,9 +1776,6 @@ static int host_reap_enter(UringApiRing *self, int require_callback) {
         failed = 1;
     } else if (self->wait_in_loop) {
         PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
-        failed = 1;
-    } else if (require_callback && !self->delivery_callback && !self->c_delivery_callback) {
-        PyErr_SetString(PyExc_RuntimeError, "delivery callback is not set");
         failed = 1;
     } else if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
         wait_loop_mark(self);
@@ -1793,7 +1810,7 @@ int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel
     int loop_ret;
     int blocking = timeout_kind != URING_API_WAIT_PEEK;
 
-    if (host_reap_enter(self, 1) < 0) {
+    if (host_reap_enter(self) < 0) {
         return -1;
     }
 
@@ -1837,9 +1854,6 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
     Py_BEGIN_CRITICAL_SECTION(self);
     if (!self->initialized) {
         PyErr_SetString(PyExc_RuntimeError, "ring is closed");
-        failed = true;
-    } else if (!self->delivery_callback && !self->c_delivery_callback) {
-        PyErr_SetString(PyExc_RuntimeError, "delivery callback is not set");
         failed = true;
     } else if (self->receive_state != URING_API_RECEIVE_IDLE && self->receive_state != URING_API_RECEIVE_DELIVERING) {
         PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
@@ -1902,7 +1916,7 @@ int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallb
 int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout, int *ready) {
     int loop_ret;
 
-    if (host_reap_enter(self, 0) < 0) {
+    if (host_reap_enter(self) < 0) {
         return -1;
     }
     loop_ret = participant_service_loop(self, 1, 1, timeout_kind, timeout, NULL, NULL, NULL);
