@@ -657,3 +657,35 @@ exhaustion from CQ pressure so the policy grows the right one.
 
 Create-time SQ/CQ depth and `IORING_SETUP_CQSIZE` (a deeper CQ without a
 later `resize()`) are tracked under **Setup flags and SQ/CQ sizing**.
+
+## Per-SQ C callback
+
+A C client can register one ring-wide function with `ring_set_c_callback`.
+That call is direct. The per-SQ slot beside it is a Python callable, so
+delivery goes through `PyObject_CallOneArg`. A native server that wants a
+different function per operation, and does not want that Python call, needs
+a C function on the completion.
+
+Keep that function in its own field, the same split the ring already has
+between `Ring.callback` and `ring_set_c_callback`. The garbage collector
+visits only the Python slot. Multishot shells copy both words. When the C
+field is set it runs first, then the Python per-SQ callable, then the ring
+C callback, then `Ring.callback`. The signature is
+`int (*)(PyObject *ring, PyObject *completion)`: return `0`, or set a Python
+exception and return `-1`, matching `UringApi_CCompletionCallback`. The ring
+is an argument because the completion does not point back at it, and a
+handler that arms the next operation needs it. The token stays
+`completion.user_data`. Append the get and set slots on the vtable. The ABI
+version stays 1.
+
+Do not store the function in `Completion.callback` by setting the low bit.
+That slot is a `PyObject *`. `tp_traverse` visits it, `tp_clear` drops it,
+and the free-threaded load increfs it under `aux_lock`. A tagged function
+pointer is not a Python object: a missed check writes a refcount through
+the pointer or hands it to the collector. Function pointers are not required
+to be even, and clearing a bit is not valid on pointer-authenticated or
+capability machines.
+
+Not in the current callback change. The Python slot already matches the
+ring callback on the keep-alive one-thread bench. The extra word pays off
+only for C callers who skip `PyObject_CallOneArg`.

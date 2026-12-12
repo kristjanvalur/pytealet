@@ -237,6 +237,8 @@ Keep these when changing the C path. They are not restated in those docs.
   invoked. A completion with neither raises at delivery, not at
   `wait()` / `serve_completions()` entry. MORE shells copy the slot. It
   is visited and cleared with the completion. Do not sniff `user_data`.
+  A later per-SQ C function is a second field, not a tagged `callback`
+  pointer. See `ROADMAP.md` (**Per-SQ C callback**).
 - **C API shape:** the capsule is `ring_construct_*` + `ring_prepare` +
   `ring_submit`. There are no per-op `ring_submit_*` slots. The per-SQ
   callable is the appended `completion_callback` /
