@@ -291,6 +291,7 @@ static int UringApiCompletion_traverse(UringApiCompletion *self, visitproc visit
     /* borrowed pointer. aux_lock is the ring mutex, and a completion can be
      * visited after that ring is freed, so do not lock here. */
     Py_VISIT(self->user_data);
+    Py_VISIT(self->callback);
     Py_VISIT(self->cancel_target);
     Py_VISIT(self->result);
     /*
@@ -307,6 +308,7 @@ static int UringApiCompletion_traverse(UringApiCompletion *self, visitproc visit
 static int UringApiCompletion_clear(UringApiCompletion *self) {
     UringApiCompletion_free_state(self);
     Py_CLEAR(self->user_data);
+    Py_CLEAR(self->callback);
     Py_CLEAR(self->cancel_target);
     Py_CLEAR(self->result);
     return 0;
@@ -321,6 +323,7 @@ static UringApiCompletion *UringApiCompletion_alloc(UringApiPendingKind kind, Py
     }
     completion->kind = kind;
     completion->user_data = Py_NewRef(user_data != NULL ? user_data : Py_None);
+    completion->callback = NULL;
     completion->cancel_target = NULL;
     completion->res = 0;
     completion->flags = 0;
@@ -838,15 +841,21 @@ PyObject *UringApiCompletion_new_multishot_delivered_shell(UringApiCompletion *s
     UringApiCompletionBufGroupState *source_buf_group_state;
     UringApiCompletionBufGroupState *buf_group_state;
     PyObject *user_data;
+    PyObject *callback;
 
     user_data = uring_api_xnewref_locked(source->aux_lock, &source->user_data);
     /* the helper allows a null slot; the armed source is Py_None or a payload. */
     assert(user_data != NULL);
+    /* same window as user_data: a MORE shell has to see the callback that was
+     * armed, not a later replace. NULL stays NULL. */
+    callback = uring_api_xnewref_locked(source->aux_lock, &source->callback);
     completion = UringApiCompletion_alloc(source->kind, user_data);
     Py_DECREF(user_data);
     if (!completion) {
+        Py_XDECREF(callback);
         return NULL;
     }
+    completion->callback = callback;
     if (completion_has_bit(source, URING_API_C_MULTISHOT)) {
         completion_set_bit(completion, URING_API_C_MULTISHOT);
     }
@@ -1089,6 +1098,50 @@ static int UringApiCompletion_set_user_data(UringApiCompletion *self, PyObject *
     return UringApiCompletion_assign_user_data(self, value);
 }
 
+static PyObject *UringApiCompletion_get_callback(UringApiCompletion *self, void *closure) {
+    PyObject *value;
+
+    (void)closure;
+    value = uring_api_xnewref_locked(self->aux_lock, &self->callback);
+    if (!value) {
+        Py_RETURN_NONE;
+    }
+    return value;
+}
+
+int UringApiCompletion_assign_callback(UringApiCompletion *self, PyObject *value) {
+    PyObject *stored;
+    PyObject *old;
+
+    if (value == NULL || value == Py_None) {
+        stored = NULL;
+    } else if (!PyCallable_Check(value)) {
+        PyErr_SetString(PyExc_TypeError, "callback must be callable or None");
+        return -1;
+    } else {
+        stored = Py_NewRef(value);
+    }
+    /* swap under the same mutex as user_data so a MORE shell cannot load a
+     * pointer that is already being freed. the slot stays NULL when unset,
+     * which keeps the delivery check a null test. */
+    if (self->aux_lock != NULL) {
+        uring_api_refcount_mutex_lock(self->aux_lock);
+        old = self->callback;
+        self->callback = stored;
+        uring_api_refcount_mutex_unlock(self->aux_lock);
+    } else {
+        old = self->callback;
+        self->callback = stored;
+    }
+    Py_XDECREF(old);
+    return 0;
+}
+
+static int UringApiCompletion_set_callback(UringApiCompletion *self, PyObject *value, void *closure) {
+    (void)closure;
+    return UringApiCompletion_assign_callback(self, value);
+}
+
 static PyObject *UringApiCompletion_get_cancel_target(UringApiCompletion *self, void *closure) {
     if (!self->cancel_target) {
         Py_RETURN_NONE;
@@ -1281,6 +1334,16 @@ static PyGetSetDef UringApiCompletion_getset[] = {
         "take_user_data(). Assigning None or del drops without taking "
         "(same deferred MORE-shell window). Undefined after the Ring "
         "object has been deallocated.",
+        NULL,
+    },
+    {
+        "callback",
+        (getter)UringApiCompletion_get_callback,
+        (setter)UringApiCompletion_set_callback,
+        "Per-SQ callable, or None. Delivery calls it with this completion "
+        "when set, and otherwise calls the ring callback. user_data stays "
+        "the token. MORE shells copy it from the armed handle. Set it "
+        "before the SQE can be reaped.",
         NULL,
     },
     {"cancel_target", (getter)UringApiCompletion_get_cancel_target, NULL, NULL, NULL},

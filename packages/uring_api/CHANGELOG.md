@@ -9,14 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Highlights
 
+- A completion can carry its own ``callback``, invoked with that
+  completion. ``user_data`` stays the token, even when the token is
+  callable. An empty slot falls through to the ring callback: a C
+  callback when one is registered, otherwise ``Ring.callback``.
+  ``prepare_recv``, ``prepare_send``, and ``prepare_send_all`` take
+  the callable after ``user_data``. On recv, ``timeout`` stays
+  keyword-only. Other operations set ``Completion.callback`` before
+  prepare, because a service thread can reap as soon as the SQE is
+  visible. The C API appends ``completion_callback`` and
+  ``completion_set_callback`` (ABI version stays 1). A completion
+  with neither callback raises ``RuntimeError`` when it is delivered.
+  ``wait()`` and ``serve_completions()`` no longer require a ring
+  callback before they start.
 - Under ``IORING_SETUP_SQPOLL``, returning from a completion callback
   publishes the unpublished tail. The kernel thread can issue those
   SQEs while other threads are still awake. An empty tail does not
   enter. A plain ring still publishes only from ``submit()``, a full
   queue, or a sleep that lands on the publish floor.
 - ``Ring.wait()`` always returns ``None``. Completions are delivered through
-  the callback, including a lone ``wait()`` with no service workers. A
-  ``wait()`` with no callback raises ``RuntimeError``.
+  the callback, including a lone ``wait()`` with no service workers.
 - A completion worker publishes the unpublished tail when its sleep
   lands on the publish floor. The floor starts at 1 and drops to 0
   on the first blocking ``wait()``. After that, a sleep publishes

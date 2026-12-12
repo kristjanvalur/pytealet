@@ -32,6 +32,11 @@
  *   - A C completion callback receives one Completion per call.
  *   - completion_take_user_data returns and clears user_data.
  *     completion_set_user_data(None) clears it without returning the payload.
+ *   - completion_callback / completion_set_callback are the per-SQ callable.
+ *     NULL or None clears it. Set the slot after construct and before
+ *     ring_prepare: a service thread can reap as soon as the SQE is visible.
+ *     Delivery calls it with the completion when set, otherwise the ring
+ *     callback. user_data stays the token. A callable user_data is not invoked.
  *   - ring_make_room is gone. A full SQ always enters. Removing that slot
  *     shifts every later pointer. ABI stays 1; rebuild in-repo clients.
  * Clients must check abi_version, struct_size, and null-check pointers they use.
@@ -201,9 +206,10 @@ typedef struct UringApi_CAPI {
 
     int (*ring_break_wait)(PyObject *ring);
     /*
-     * Host wait. Requires a Python or C delivery callback and returns
-     * None. Invokes that callback for each user-visible CQE. With no
-     * callback this raises RuntimeError. timeout < 0 has no deadline.
+     * Host wait. Returns None. Invokes the per-SQ callback when that slot
+     * is set, otherwise the C or Python ring callback, for each
+     * user-visible CQE. A completion with neither raises RuntimeError at
+     * delivery. timeout < 0 has no deadline.
      * timeout > 0 is the longest the call may block waiting, in seconds.
      * Callback delivery is outside that bound, so the call can run
      * longer. It may also return sooner. timeout == 0 does not block:
@@ -285,6 +291,11 @@ typedef struct UringApi_CAPI {
      * stays abortive. Returns 0, or -1 with an exception. The ring does
      * not submit a close. */
     int (*ring_abort_queue)(PyObject *ring, PyObject *completion, int *cancelled);
+    /* New reference to Completion.callback, or None when the slot is empty. */
+    PyObject *(*completion_callback)(PyObject *completion);
+    /* NULL or None clears. A non-callable sets TypeError and returns -1.
+     * Set before ring_prepare. */
+    int (*completion_set_callback)(PyObject *completion, PyObject *value);
 } UringApi_CAPI;
 
 /* Import helper for clients. Returns NULL and sets exception on failure. */

@@ -317,6 +317,27 @@ int UringApiCapi_CompletionSetUserData(PyObject *completion, PyObject *value) {
     return UringApiCompletion_assign_user_data((UringApiCompletion *)completion, value);
 }
 
+PyObject *UringApiCapi_CompletionCallback(PyObject *completion) {
+    PyObject *value;
+
+    if (!completion_type_check(completion)) {
+        return NULL;
+    }
+    value = uring_api_xnewref_locked(((UringApiCompletion *)completion)->aux_lock,
+                                     &((UringApiCompletion *)completion)->callback);
+    if (value == NULL) {
+        Py_RETURN_NONE;
+    }
+    return value;
+}
+
+int UringApiCapi_CompletionSetCallback(PyObject *completion, PyObject *value) {
+    if (!completion_type_check(completion)) {
+        return -1;
+    }
+    return UringApiCompletion_assign_callback((UringApiCompletion *)completion, value);
+}
+
 int UringApiCapi_CompletionRes(PyObject *completion, int *value) {
     if (!completion_type_check(completion)) {
         return -1;

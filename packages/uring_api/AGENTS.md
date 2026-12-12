@@ -145,7 +145,7 @@ in those tests.
   multishot terminates with `-ENOBUFS`; callers return buffers and resubmit.
 - **Multishot delivery contract** (accept / poll / recv): intermediate
   `IORING_CQE_F_MORE` legs deliver a **shell** `Completion` that copies
-  `user_data` from the armed handle (shells do not re-arm reverse links).
+  `user_data` and `callback` from the armed handle (shells do not re-arm reverse links).
   Terminal `!MORE` (cancel, poll_remove, EOF, `-ENOBUFS`, natural end) delivers
   the **armed handle itself**. Keep this shape. Lifetime of that armed handle
   and of its `user_data` slot is below — do **not** keep a second long-lived
@@ -197,7 +197,7 @@ shell copies it, so the data CQE is dropped.
 - Readers that need a reference take that same mutex for the load and the
   incref, then drop it before allocating or calling Python.
   `uring_api_xnewref_locked` is that helper (`MORE` shell copy, `user_data`
-  getter, C `completion_user_data`).
+  and `callback` getters, C `completion_user_data` / `completion_callback`).
   `Py_NewRef` is not enough on a free-threaded build: the refcount update is
   atomic, but the pointer was already loaded, and the object can be freed
   before the incref. CPython does not ship a load-and-incref.
@@ -226,10 +226,22 @@ and the next leg are separate from that publish is `docs/SEND_ALL.md`.
 Keep these when changing the C path. They are not restated in those docs.
 
 - **Argument order:** `construct_*` / `prepare_*` take SQE cargo first and
-  `user_data` last. METH_FASTCALL three-arg send/accept is flags, not a
+  `user_data` last. `prepare_recv`, `prepare_send`, and `prepare_send_all`
+  take an optional callable after `user_data`. Recv `timeout` stays
+  keyword-only. Other ops set `Completion.callback` before the SQE can be
+  reaped. METH_FASTCALL three-arg send/accept is flags, not a
   token. `openat` is `dfd, path, flags, mode, user_data`.
+- **Per-SQ callback:** `Completion.callback` is a `PyObject *`, NULL when
+  unset. Delivery calls it with the completion when set, otherwise the C
+  ring callback, otherwise `Ring.callback`. A callable `user_data` is not
+  invoked. A completion with neither raises at delivery, not at
+  `wait()` / `serve_completions()` entry. MORE shells copy the slot. It
+  is visited and cleared with the completion. Do not sniff `user_data`.
 - **C API shape:** the capsule is `ring_construct_*` + `ring_prepare` +
-  `ring_submit`. There are no per-op `ring_submit_*` slots. Tagged nowait
+  `ring_submit`. There are no per-op `ring_submit_*` slots. The per-SQ
+  callable is the appended `completion_callback` /
+  `completion_set_callback` pair, not a new argument on every construct.
+  Set it after construct and before `ring_prepare`. Tagged nowait
   is `completion_set_skip_all` then `ring_prepare`. Error-only delivery is
   `completion_set_skip_success` then `ring_prepare`. `prepare` is not
   transactional: a later `get_sqe_try` failure can leave the prefix

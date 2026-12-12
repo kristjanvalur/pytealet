@@ -1669,20 +1669,25 @@ def test_ring_callback_property_validation_when_available():
         with pytest.raises(TypeError, match="cannot delete callback"):
             del ring.callback
 
-def test_ring_serve_completions_requires_callback_when_available():
+def test_ring_serve_completions_starts_without_ring_callback():
     require_uring()
 
     with uring_api.Ring() as ring:
-        with pytest.raises(RuntimeError, match="delivery callback is not set"):
-            ring.serve_completions()
+        thread = threading.Thread(target=ring.serve_completions)
+        thread.start()
+        try:
+            wait_until_running(ring)
+        finally:
+            ring.stop_serving()
+            thread.join(1.0)
+            assert not thread.is_alive()
 
 
-def test_ring_wait_requires_callback_when_available():
+def test_ring_wait_without_ring_callback_peeks():
     require_uring()
 
     with uring_api.Ring() as ring:
-        with pytest.raises(RuntimeError, match="delivery callback is not set"):
-            ring.wait(0)
+        assert ring.wait(0) is None
 
 def test_ring_reset_serving_clears_stop_flag_when_available():
     require_uring()

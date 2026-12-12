@@ -1116,3 +1116,39 @@ def test_c_api_construct_cancel_of_unprepared_recv():
         reader.close()
         writer.close()
 
+
+def test_c_api_completion_callback_is_delivered():
+    require_uring()
+
+    client = build_c_api_client()
+    left, right = socket.socketpair()
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
+        seen = []
+
+        def on_recv(completion):
+            seen.append(completion.user_data)
+            assert completion.callback is on_recv
+
+        buf = bytearray(4)
+        with uring_api.Ring(flags=0) as ring:
+            pending = client.construct_recv(ring, left.fileno(), buf, 0, "tok")
+            assert client.completion_callback(pending) is None
+            client.set_completion_callback(pending, on_recv)
+            assert client.completion_callback(pending) is on_recv
+            with pytest.raises(TypeError, match="callable"):
+                client.set_completion_callback(pending, 1)
+            assert client.completion_callback(pending) is on_recv
+            client.set_completion_callback(pending, None)
+            assert client.completion_callback(pending) is None
+            client.set_completion_callback(pending, on_recv)
+            assert client.prepare(ring, pending) == 1
+            assert right.send(b"ping") == 4
+            ring.wait(2.0)
+        assert seen == ["tok"]
+        assert bytes(buf) == b"ping"
+    finally:
+        left.close()
+        right.close()
+
