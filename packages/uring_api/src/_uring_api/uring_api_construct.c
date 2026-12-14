@@ -115,7 +115,10 @@ static int parse_recv_multishot_args(const char *name, PyObject *const *args, Py
 
 static int parse_send_args(const char *name, PyObject *const *args, Py_ssize_t nargs, Py_ssize_t max_nargs, int *fd_out,
                            Py_buffer *view_out, PyObject **user_data_out, unsigned int *flags_out,
-                           unsigned int *zc_flags_out, int parse_zc_flags) {
+                           unsigned int *zc_flags_out, int parse_zc_flags, PyObject **callback_out) {
+    if (callback_out != NULL) {
+        *callback_out = NULL;
+    }
     if (nargs < 2) {
         PyErr_Format(PyExc_TypeError, "%s() missing required arguments 'fd' and 'data'", name);
         return -1;
@@ -150,6 +153,11 @@ static int parse_send_args(const char *name, PyObject *const *args, Py_ssize_t n
         }
     } else if (nargs > 3) {
         *user_data_out = args[3];
+        /* optional callable beside the token. zero-copy keeps its fifth
+         * positional as user_data and does not take this. */
+        if (callback_out != NULL && nargs > 4) {
+            *callback_out = args[4];
+        }
     }
     return 0;
 }
@@ -457,6 +465,17 @@ PyObject *UringApiRing_construct_connect_impl(UringApiRing *self, int fd, PyObje
         return NULL;
     }
     sockaddr_state->fd = fd;
+    return completion;
+}
+
+static PyObject *attach_sq_callback(PyObject *completion, PyObject *callback) {
+    if (!completion || callback == NULL || callback == Py_None) {
+        return completion;
+    }
+    if (UringApiCompletion_assign_callback((UringApiCompletion *)completion, callback) < 0) {
+        Py_DECREF(completion);
+        return NULL;
+    }
     return completion;
 }
 
@@ -1017,19 +1036,20 @@ static PyObject *arm_recv_link_timeout(PyObject *completion, PyObject *timeout) 
 }
 
 PyObject *UringApiRing_prepare_recv(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "buf", "flags", "user_data", "timeout", NULL};
+    static char *keywords[] = {"fd", "buf", "flags", "user_data", "callback", "timeout", NULL};
     Py_buffer view;
     int fd;
     unsigned int flags = 0;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
     PyObject *timeout = NULL;
     PyObject *completion;
 
-    if (!URING_API_PARSE_KEYWORDS("iw*|IO$O", keywords, &fd, &view, &flags, &user_data, &timeout)) {
+    if (!URING_API_PARSE_KEYWORDS("iw*|IOO$O", keywords, &fd, &view, &flags, &user_data, &callback, &timeout)) {
         return NULL;
     }
     completion = arm_recv_link_timeout(UringApiRing_construct_recv_impl(self, fd, &view, flags, user_data), timeout);
-    return prepare_after_construct(self, completion);
+    return prepare_after_construct(self, attach_sq_callback(completion, callback));
 }
 
 PyObject *UringApiRing_prepare_recv_multishot(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -1051,24 +1071,26 @@ PyObject *UringApiRing_construct_send(UringApiRing *self, PyObject *const *args,
     int fd = -1;
     Py_buffer view;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
     unsigned int flags = 0;
 
-    if (parse_send_args("construct_send", args, nargs, 4, &fd, &view, &user_data, &flags, NULL, 0) < 0) {
+    if (parse_send_args("construct_send", args, nargs, 5, &fd, &view, &user_data, &flags, NULL, 0, &callback) < 0) {
         return NULL;
     }
-    return UringApiRing_construct_send_impl(self, fd, &view, flags, user_data);
+    return attach_sq_callback(UringApiRing_construct_send_impl(self, fd, &view, flags, user_data), callback);
 }
 
 PyObject *UringApiRing_construct_send_all(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
     int fd = -1;
     Py_buffer view;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
     unsigned int flags = 0;
 
-    if (parse_send_args("construct_send_all", args, nargs, 4, &fd, &view, &user_data, &flags, NULL, 0) < 0) {
+    if (parse_send_args("construct_send_all", args, nargs, 5, &fd, &view, &user_data, &flags, NULL, 0, &callback) < 0) {
         return NULL;
     }
-    return UringApiRing_construct_send_all_impl(self, fd, &view, flags, user_data);
+    return attach_sq_callback(UringApiRing_construct_send_all_impl(self, fd, &view, flags, user_data), callback);
 }
 
 PyObject *UringApiRing_construct_send_zc(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -1078,24 +1100,26 @@ PyObject *UringApiRing_construct_send_zc(UringApiRing *self, PyObject *const *ar
     unsigned int flags = 0;
     unsigned int zc_flags = 0;
 
-    if (parse_send_args("construct_send_zc", args, nargs, 5, &fd, &view, &user_data, &flags, &zc_flags, 1) < 0) {
+    if (parse_send_args("construct_send_zc", args, nargs, 5, &fd, &view, &user_data, &flags, &zc_flags, 1, NULL) < 0) {
         return NULL;
     }
     return UringApiRing_construct_send_zc_impl(self, fd, &view, flags, zc_flags, user_data);
 }
 
 PyObject *UringApiRing_construct_recv(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "buf", "flags", "user_data", "timeout", NULL};
+    static char *keywords[] = {"fd", "buf", "flags", "user_data", "callback", "timeout", NULL};
     Py_buffer view;
     int fd;
     unsigned int flags = 0;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
     PyObject *timeout = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("iw*|IO$O", keywords, &fd, &view, &flags, &user_data, &timeout)) {
+    if (!URING_API_PARSE_KEYWORDS("iw*|IOO$O", keywords, &fd, &view, &flags, &user_data, &callback, &timeout)) {
         return NULL;
     }
-    return arm_recv_link_timeout(UringApiRing_construct_recv_impl(self, fd, &view, flags, user_data), timeout);
+    return attach_sq_callback(
+        arm_recv_link_timeout(UringApiRing_construct_recv_impl(self, fd, &view, flags, user_data), timeout), callback);
 }
 
 PyObject *UringApiRing_construct_recv_buf(UringApiRing *self, URING_API_PARSE_ARGS) {
@@ -1542,11 +1566,15 @@ PyObject *UringApiRing_prepare_send(UringApiRing *self, PyObject *const *args, P
     int fd;
     unsigned int flags = 0;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (parse_send_args("prepare_send", args, nargs, 4, &fd, &view, &user_data, &flags, NULL, 0) < 0) {
+    if (parse_send_args("prepare_send", args, nargs, 5, &fd, &view, &user_data, &flags, NULL, 0, &callback) < 0) {
         return NULL;
     }
-    return UringApiRing_prepare_send_impl(self, fd, &view, flags, user_data);
+    /* attach before the SQE is filled. a service thread can reap as soon
+     * as prepare publishes. */
+    return prepare_after_construct(
+        self, attach_sq_callback(UringApiRing_construct_send_impl(self, fd, &view, flags, user_data), callback));
 }
 
 PyObject *UringApiRing_prepare_send_all(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -1554,11 +1582,13 @@ PyObject *UringApiRing_prepare_send_all(UringApiRing *self, PyObject *const *arg
     int fd;
     unsigned int flags = 0;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (parse_send_args("prepare_send_all", args, nargs, 4, &fd, &view, &user_data, &flags, NULL, 0) < 0) {
+    if (parse_send_args("prepare_send_all", args, nargs, 5, &fd, &view, &user_data, &flags, NULL, 0, &callback) < 0) {
         return NULL;
     }
-    return UringApiRing_prepare_send_all_impl(self, fd, &view, flags, user_data);
+    return prepare_after_construct(
+        self, attach_sq_callback(UringApiRing_construct_send_all_impl(self, fd, &view, flags, user_data), callback));
 }
 
 PyObject *UringApiRing_prepare_send_zc(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -1568,7 +1598,7 @@ PyObject *UringApiRing_prepare_send_zc(UringApiRing *self, PyObject *const *args
     unsigned int zc_flags = 0;
     PyObject *user_data = Py_None;
 
-    if (parse_send_args("prepare_send_zc", args, nargs, 5, &fd, &view, &user_data, &flags, &zc_flags, 1) < 0) {
+    if (parse_send_args("prepare_send_zc", args, nargs, 5, &fd, &view, &user_data, &flags, &zc_flags, 1, NULL) < 0) {
         return NULL;
     }
     return UringApiRing_prepare_send_zc_impl(self, fd, &view, flags, zc_flags, user_data);

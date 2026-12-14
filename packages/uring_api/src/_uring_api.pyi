@@ -95,6 +95,10 @@ class Completion:
     def user_data(self) -> None: ...
     def take_user_data(self) -> object: ...
     @property
+    def callback(self) -> Callable[[Completion], object] | None: ...
+    @callback.setter
+    def callback(self, value: Callable[[Completion], object] | None) -> None: ...
+    @property
     def kind(self) -> int: ...
     @property
     def res(self) -> int: ...
@@ -180,10 +184,24 @@ class Ring:
     def create_buf_group(self, buffer_size: int, buffer_count: int) -> BufGroup: ...
     def create_buf_view(self, buf_group: BufGroup, buffer_id: int, length: int) -> BufView: ...
     def construct_recv(
-        self, fd: int, buf: Any, flags: int = 0, user_data: object = None, *, timeout: float | None = None
+        self,
+        fd: int,
+        buf: Any,
+        flags: int = 0,
+        user_data: object = None,
+        callback: Callable[[Completion], object] | None = None,
+        *,
+        timeout: float | None = None,
     ) -> Completion: ...
     def prepare_recv(
-        self, fd: int, buf: Any, flags: int = 0, user_data: object = None, *, timeout: float | None = None
+        self,
+        fd: int,
+        buf: Any,
+        flags: int = 0,
+        user_data: object = None,
+        callback: Callable[[Completion], object] | None = None,
+        *,
+        timeout: float | None = None,
     ) -> Completion: ...
     def construct_recv_buf(
         self, fd: int, buf_group: BufGroup, flags: int = 0, user_data: object = None
@@ -210,14 +228,46 @@ class Ring:
         base_sequence: int = 0,
         /,
     ) -> Completion: ...
-    def construct_send(self, fd: int, data: Any, flags: int = 0, user_data: object = None, /) -> Completion: ...
-    def construct_send_all(self, fd: int, data: Any, flags: int = 0, user_data: object = None, /) -> Completion: ...
+    def construct_send(
+        self,
+        fd: int,
+        data: Any,
+        flags: int = 0,
+        user_data: object = None,
+        callback: Callable[[Completion], object] | None = None,
+        /,
+    ) -> Completion: ...
+    def construct_send_all(
+        self,
+        fd: int,
+        data: Any,
+        flags: int = 0,
+        user_data: object = None,
+        callback: Callable[[Completion], object] | None = None,
+        /,
+    ) -> Completion: ...
     def construct_send_zc(
         self, fd: int, data: Any, flags: int = 0, zc_flags: int = 0, user_data: object = None, /
     ) -> Completion: ...
     def prepare(self, completions: Completion | Sequence[Completion], /) -> int: ...
-    def prepare_send(self, fd: int, data: Any, flags: int = 0, user_data: object = None, /) -> Completion: ...
-    def prepare_send_all(self, fd: int, data: Any, flags: int = 0, user_data: object = None, /) -> Completion: ...
+    def prepare_send(
+        self,
+        fd: int,
+        data: Any,
+        flags: int = 0,
+        user_data: object = None,
+        callback: Callable[[Completion], object] | None = None,
+        /,
+    ) -> Completion: ...
+    def prepare_send_all(
+        self,
+        fd: int,
+        data: Any,
+        flags: int = 0,
+        user_data: object = None,
+        callback: Callable[[Completion], object] | None = None,
+        /,
+    ) -> Completion: ...
     def prepare_send_zc(
         self, fd: int, data: Any, flags: int = 0, zc_flags: int = 0, user_data: object = None, /
     ) -> Completion: ...

@@ -132,6 +132,20 @@ void completion_prep_in_flight_ref(UringApiRing *ring, UringApiCompletion *compl
 bool completion_finish_in_flight_ref(UringApiRing *ring, UringApiCompletion *completion);
 PyObject *UringApiCompletion_take_user_data(UringApiCompletion *self);
 int UringApiCompletion_assign_user_data(UringApiCompletion *self, PyObject *value);
+/* py is a new reference when the slot holds a callable. c is the native
+ * function when CALLBACK_NATIVE is set. both NULL when the slot is empty.
+ * an occupied slot sets exactly one of the two. */
+typedef struct UringApiCallbackView {
+    PyObject *py;
+    UringApiSqCallback c;
+} UringApiCallbackView;
+
+UringApiCallbackView UringApiCompletion_read_callback(UringApiCompletion *self);
+/* NULL or Py_None clears either kind. any other value must be callable.
+ * replaces a native function. */
+int UringApiCompletion_assign_callback(UringApiCompletion *self, PyObject *value);
+/* NULL clears either kind. replaces a Python callable. */
+int UringApiCompletion_assign_c_callback(UringApiCompletion *self, UringApiSqCallback callback);
 int UringApiCompletion_complete(UringApiCompletion *self, int res, unsigned int flags);
 /* Drop the submitted Py_buffer before a user callback. Zero-copy keeps it
  * until NOTIF. Safe to call when this completion holds no buffer. */

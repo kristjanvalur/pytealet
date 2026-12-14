@@ -251,6 +251,10 @@ static const UringApi_CAPI uring_api_capi_table = {
     UringApiCapi_RingStats,
     UringApiCapi_CompletionArmLinkTimeout,
     UringApiCapi_RingAbortQueue,
+    UringApiCapi_CompletionCallback,
+    UringApiCapi_CompletionSetCallback,
+    UringApiCapi_CompletionCCallback,
+    UringApiCapi_CompletionSetCCallback,
 };
 
 int uring_api_export_capi(PyObject *module) {
