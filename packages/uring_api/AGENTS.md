@@ -353,11 +353,12 @@ Keep these when changing the loop.
 
 - A lone `wait()` or `poll()` sets `receive_state` to `WAITING`.
   `serve_completions()` on another thread may start during that call
-  and sets `DELIVERING`. The thread already inside the park raises
-  `RuntimeError` instead of nesting the loop. When the last worker
-  leaves and the host is still inside, the slot returns to `WAITING`.
-  A second `wait()` or `poll()` is refused while `wait_in_loop` is set.
-  Join worker threads and call `stop_serving()` before `close()`.
+  and sets `DELIVERING`. When the last worker leaves and the host is
+  still inside, the slot returns to `WAITING`. A second `wait()` or
+  `poll()` is refused while `wait_in_loop` is set. Same-thread
+  re-entry of `wait()`, `poll()`, or `serve_completions()` from a
+  callback is a thread-local flag: it raises `RuntimeError`. Join
+  worker threads and call `stop_serving()` before `close()`.
 - Set `Ring.callback` or the C ring callback before `wait()` or
   `serve_completions()`. A change while either call is active is
   undefined. Delivery snapshots the pointer at entry and does not

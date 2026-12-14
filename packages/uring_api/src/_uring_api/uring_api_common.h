@@ -315,9 +315,6 @@ struct UringApiRing {
      * a later call. wait_in_enter is 1 while that call is inside
      * io_uring_enter. break_wait posts a wake NOP for that enter. */
     int wait_in_loop;
-    /* thread inside that wait() or poll(). serve_completions on this
-     * thread would nest the reap loop. 0 when wait_in_loop is clear. */
-    unsigned long long wait_thread_id;
     /* 1 while the creating thread is inside wait() or poll(). break_wait from
      * that thread sets wait_leave even when skip_owner_break_wait is on.
      * a call before the wait, or while another thread is the waiter,

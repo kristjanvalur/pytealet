@@ -182,7 +182,6 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->cqe_unblocked = 1;
         self->min_sleeping = 1;
         self->wait_in_loop = 0;
-        self->wait_thread_id = 0;
         self->owner_in_wait = 0;
         self->wait_leave = 0;
         self->wait_in_enter = 0;
@@ -690,8 +689,8 @@ static PyMethodDef UringApiRing_methods[] = {
     {"serve_completions", (PyCFunction)UringApiRing_serve_completions, METH_NOARGS,
      "Serve completions until stop_serving is called. May start while "
      "wait() or poll() is already in the loop: the ring is then running, "
-     "and this thread joins that reap. The thread already inside that "
-     "wait or poll raises RuntimeError. A kernel wait that "
+     "and this thread joins that reap. A callback must not call wait, "
+     "poll, or serve_completions; that raises RuntimeError. A kernel wait that "
      "returns without a completion checks pending signals. On a worker "
      "thread that does nothing. On the main thread SIGINT raises "
      "KeyboardInterrupt."},
@@ -966,7 +965,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "no workers, calls submit(). timeout None has no deadline, 0 peeks, and a "
      "positive value is the longest the call may block. It may return sooner. "
      "Uses the same reap loop as wait(), so the two cannot run together. It can "
-     "run beside serve_completions(). A peek that does not enter does not fail a "
+     "run beside serve_completions(). A callback must not call wait, poll, or "
+     "serve_completions. A peek that does not enter does not fail a "
      "setup flag. An enter the kernel rejects is OSError."},
     {"wait", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,
      "Host entry into the same reap loop as serve_completions(). The kernel "
@@ -987,6 +987,7 @@ static PyMethodDef UringApiRing_methods[] = {
      "A completion with its own callback is delivered to that callable. "
      "Otherwise the ring callback runs. A completion with neither raises "
      "RuntimeError when it is delivered. "
+     "A callback must not call wait, poll, or serve_completions. "
      "At most one host wait can be in the loop. "
      "A timeout of None or greater than zero latches driver_blocks and drops "
      "the publish floor to 0. That drop sticks. A zero timeout "

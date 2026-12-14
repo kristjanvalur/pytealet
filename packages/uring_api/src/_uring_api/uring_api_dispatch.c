@@ -38,6 +38,23 @@ static int parse_py_timeout(URING_API_PARSE_ARGS, struct __kernel_timespec *time
  * returns EINTR, and every participant checks signals then. */
 #define URING_API_HOST_SIGNAL_SLICE_NS 100000000L
 
+/* 1 while this thread is inside wait, poll, or serve_completions.
+ * a callback that calls one of those would nest the non-recursive
+ * condvar. one load on entry. not the receive-state enum, and not
+ * tied to one ring: any of those calls from that callback is refused. */
+static _Thread_local int reap_tls_active;
+
+static int reap_tls_enter(void) {
+    if (reap_tls_active) {
+        PyErr_SetString(PyExc_RuntimeError, "cannot re-enter the ring from a callback");
+        return -1;
+    }
+    reap_tls_active = 1;
+    return 0;
+}
+
+static void reap_tls_leave(void) { reap_tls_active = 0; }
+
 static int break_wait_from_owner_thread(UringApiRing *self) {
     unsigned long long owner = self->owner_thread_id;
 
@@ -694,7 +711,6 @@ static int wait_timeout_remaining(struct __kernel_timespec *timeout, const struc
  * sets the leave flag. */
 static void wait_loop_mark(UringApiRing *self) {
     self->wait_in_loop = 1;
-    self->wait_thread_id = (unsigned long long)PyThread_get_thread_ident();
     if (break_wait_from_owner_thread(self)) {
         self->owner_in_wait = 1;
     }
@@ -708,7 +724,6 @@ static void wait_participant_end(UringApiRing *self) {
     pthread_mutex_unlock(&self->cqe_mu);
     Py_BEGIN_CRITICAL_SECTION(self);
     self->wait_in_loop = 0;
-    self->wait_thread_id = 0;
     self->owner_in_wait = 0;
     if (self->delivery_active_workers == 0) {
         self->receive_state = URING_API_RECEIVE_IDLE;
@@ -1798,7 +1813,7 @@ static int host_reap_enter(UringApiRing *self) {
     } else {
         /* no workers yet. a service thread on another thread may
          * upgrade this to DELIVERING. wait_in_loop refuses a second
-         * wait() or poll(), including on this thread. */
+         * host. same-thread re-entry is reap_tls_enter, not this state. */
         self->receive_state = URING_API_RECEIVE_WAITING;
         wait_loop_mark(self);
     }
@@ -1824,7 +1839,11 @@ int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel
     int loop_ret;
     int blocking = timeout_kind != URING_API_WAIT_PEEK;
 
+    if (reap_tls_enter() < 0) {
+        return -1;
+    }
     if (host_reap_enter(self) < 0) {
+        reap_tls_leave();
         return -1;
     }
 
@@ -1848,6 +1867,7 @@ int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel
     if (UringApiHostWait_waiting_add(&self->host_wait, -1) < 0) {
         assert(0);
     }
+    reap_tls_leave();
     if (loop_ret < 0) {
         return -1;
     }
@@ -1860,21 +1880,18 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
     PyObject *py_callback = NULL;
     bool failed = false;
     bool wait_failed = false;
-    unsigned long long caller;
 
+    if (reap_tls_enter() < 0) {
+        return NULL;
+    }
     if (ring_check_open(self) < 0) {
+        reap_tls_leave();
         return NULL;
     }
 
-    caller = (unsigned long long)PyThread_get_thread_ident();
     Py_BEGIN_CRITICAL_SECTION(self);
     if (!self->initialized) {
         PyErr_SetString(PyExc_RuntimeError, "ring is closed");
-        failed = true;
-    } else if (self->wait_in_loop && self->wait_thread_id == caller) {
-        /* this thread is already in the reap loop via wait() or poll().
-         * a nested serve would block on the same non-recursive condvar. */
-        PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
         failed = true;
     } else {
         /* IDLE, WAITING, or already DELIVERING. a host park stays in
@@ -1885,6 +1902,7 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
     Py_END_CRITICAL_SECTION();
 
     if (failed) {
+        reap_tls_leave();
         return NULL;
     }
 
@@ -1909,6 +1927,7 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
 
     Py_XDECREF(py_callback);
     delivery_mark_exited(self);
+    reap_tls_leave();
     if (wait_failed) {
         return NULL;
     }
@@ -1931,11 +1950,16 @@ int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallb
 int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout, int *ready) {
     int loop_ret;
 
+    if (reap_tls_enter() < 0) {
+        return -1;
+    }
     if (host_reap_enter(self) < 0) {
+        reap_tls_leave();
         return -1;
     }
     loop_ret = participant_service_loop(self, 1, 1, timeout_kind, timeout, NULL, NULL, NULL);
     wait_participant_end(self);
+    reap_tls_leave();
     if (loop_ret < 0) {
         return -1;
     }

@@ -495,7 +495,47 @@ def test_serve_completions_on_the_waiting_thread_is_rejected():
 
         assert len(errors) == 1
         assert isinstance(errors[0], RuntimeError)
-        assert "another wait is already active" in str(errors[0])
+        assert "cannot re-enter the ring from a callback" in str(errors[0])
+        assert bytes(buf) == b"ping"
+    finally:
+        left.close()
+        right.close()
+
+
+def test_wait_from_a_serve_callback_is_rejected():
+    require_uring()
+
+    left, right = socket.socketpair()
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
+        errors: list[BaseException] = []
+
+        def callback(completion: uring_api.Completion) -> None:
+            try:
+                ring.wait(0)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with uring_api.Ring(flags=0) as ring:
+            ring.callback = callback
+            worker = threading.Thread(target=ring.serve_completions)
+            worker.start()
+            wait_until_running(ring)
+            buf = bytearray(4)
+            ring.prepare_recv(left.fileno(), buf, 0, 1)
+            assert ring.submit() >= 1
+            assert right.send(b"ping") == 4
+            deadline = time.monotonic() + 1.0
+            while not errors and time.monotonic() < deadline:
+                time.sleep(0.001)
+            ring.stop_serving()
+            worker.join(1.0)
+            assert worker.is_alive() is False
+
+        assert len(errors) == 1
+        assert isinstance(errors[0], RuntimeError)
+        assert "cannot re-enter the ring from a callback" in str(errors[0])
         assert bytes(buf) == b"ping"
     finally:
         left.close()

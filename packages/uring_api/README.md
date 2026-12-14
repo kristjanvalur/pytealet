@@ -898,7 +898,8 @@ publishes is [Auto-submit](docs/AUTO_SUBMIT.md).
 `serve_completions()`. While workers are running the caller competes
 for the harvest and runs callbacks. With no service thread it is the
 sole reaper. A service thread may start during that call and the ring
-is then running. A second `wait()` still cannot. A positive timeout is the longest
+is then running. A second `wait()` still cannot. A callback must not
+call `wait()`, `poll()`, or `serve_completions()`. A positive timeout is the longest
 the call may block waiting. Callback delivery sits outside that bound,
 so the call can run longer than the timeout. It may also return sooner.
 `wait(0)` does not block: it peeks while the completion queue has
