@@ -1907,18 +1907,13 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
 }
 
 int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallback callback, void *user_data) {
-    int ret = 0;
-
+    /* the running wait() or serve_completions() keeps its entry snapshot.
+     * a change while that call is active is undefined. */
     Py_BEGIN_CRITICAL_SECTION(self);
-    if (delivery_is_running_locked(self)) {
-        PyErr_SetString(PyExc_RuntimeError, "cannot change callback while completion service is active");
-        ret = -1;
-    } else {
-        self->c_delivery_callback = callback;
-        self->c_delivery_callback_user_data = callback ? user_data : NULL;
-    }
+    self->c_delivery_callback = callback;
+    self->c_delivery_callback_user_data = callback ? user_data : NULL;
     Py_END_CRITICAL_SECTION();
-    return ret;
+    return 0;
 }
 
 /* wait() that leaves when a copy is queued. Does not run a callback

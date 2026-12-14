@@ -928,7 +928,10 @@ take effect after the copies from that reap have been delivered.
 `break_wait()` makes that `wait()` return `None` and leaves the workers
 running. `wait()` and `serve_completions()` start without a ring callback.
 A completion that has neither its own callback nor a ring callback raises
-`RuntimeError` when it is delivered. `poll()` is that same loop and leaves when a copy is
+`RuntimeError` when it is delivered. Set `Ring.callback`, or the C ring
+callback, before `wait()` or `serve_completions()`. Changing either while
+that call is active is undefined. The call keeps the callback it read at
+entry. `poll()` is that same loop and leaves when a copy is
 queued, without running the callback. The exit wakes a worker to take it.
 Each worker calls
 `serve_completions()`, then loops until `stop_serving()` asks the service

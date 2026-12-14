@@ -78,10 +78,12 @@ typedef struct UringApiTimespec {
  * Return 0 on success; set a Python exception and return -1 so the current
  * serving worker exits with that error (unless exception_handler recovers).
  *
- * ring_set_callback() and ring_set_c_callback() must not be called while
- * serve_completions() workers are active. ring_set_exception_handler() may be
- * called at any time; delivery threads read the current handler under the ring
- * critical section when reporting callback failures.
+ * Set ring_set_callback() and ring_set_c_callback() before wait() or
+ * serve_completions(). Changing either while those calls are active is
+ * undefined. The running call keeps the callback it read at entry.
+ * ring_set_exception_handler() may be called at any time; delivery threads
+ * read the current handler under the ring critical section when reporting
+ * callback failures.
  */
 typedef int (*UringApi_CCompletionCallback)(PyObject *ring, PyObject *completion, void *user_data);
 

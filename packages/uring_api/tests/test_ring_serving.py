@@ -1711,22 +1711,6 @@ def test_ring_reset_serving_clears_stop_flag_when_available():
         thread.join(1.0)
         assert not thread.is_alive()
 
-def test_ring_rejects_callback_change_while_completion_service_runs_when_available():
-    require_uring()
-
-    with uring_api.Ring() as ring:
-        ring.callback = lambda _completion: None
-        thread = threading.Thread(target=ring.serve_completions)
-        thread.start()
-        try:
-            with pytest.raises(RuntimeError, match="cannot change callback while completion service is active"):
-                ring.callback = lambda _completion: None
-        finally:
-            ring.stop_serving()
-            thread.join(1.0)
-            assert not thread.is_alive()
-
-
 def _wait_driver(ring: uring_api.Ring, timeout: float = 1.0) -> None:
     deadline = time.monotonic() + timeout
     while not ring.driver_waiting and time.monotonic() < deadline:

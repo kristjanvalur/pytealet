@@ -392,7 +392,6 @@ static PyObject *UringApiRing_get_callback(UringApiRing *self, void *closure) {
 int UringApiRing_set_callback(UringApiRing *self, PyObject *value, void *closure) {
     PyObject *callback;
     PyObject *old_callback = NULL;
-    int ret = 0;
 
     (void)closure;
     if (!value) {
@@ -405,19 +404,14 @@ int UringApiRing_set_callback(UringApiRing *self, PyObject *value, void *closure
     }
 
     callback = value == Py_None ? NULL : Py_NewRef(value);
+    /* the running wait() or serve_completions() keeps its entry snapshot.
+     * a change while that call is active is undefined. */
     Py_BEGIN_CRITICAL_SECTION(self);
-    if (delivery_is_running_locked(self)) {
-        PyErr_SetString(PyExc_RuntimeError, "cannot change callback while completion service is active");
-        ret = -1;
-    } else {
-        old_callback = self->delivery_callback;
-        self->delivery_callback = callback;
-        callback = NULL;
-    }
+    old_callback = self->delivery_callback;
+    self->delivery_callback = callback;
     Py_END_CRITICAL_SECTION();
-    Py_XDECREF(callback);
     Py_XDECREF(old_callback);
-    return ret;
+    return 0;
 }
 
 static PyObject *UringApiRing_get_exception_handler(UringApiRing *self, void *closure) {

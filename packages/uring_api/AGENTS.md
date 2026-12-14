@@ -354,6 +354,10 @@ Keep these when changing the loop.
 - A lone `wait()` sets `receive_state` to `WAITING`, so
   `serve_completions()` cannot start until `wait_participant_end`. Join
   worker threads and call `stop_serving()` before `close()`.
+- Set `Ring.callback` or the C ring callback before `wait()` or
+  `serve_completions()`. A change while either call is active is
+  undefined. Delivery snapshots the pointer at entry and does not
+  re-read it. The setter does not reject the change.
 - Host sleeps are 100ms slices because `pthread_cond_wait` does not return
   `EINTR`. A service thread must not slice: a 100ms return would publish
   again whenever it was the last thread awake. `io_uring_wait_cqe` does

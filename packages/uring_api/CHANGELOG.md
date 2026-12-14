@@ -29,7 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``completion_set_callback`` (ABI version stays 1). A completion
   with neither callback raises ``RuntimeError`` when it is delivered.
   ``wait()`` and ``serve_completions()`` no longer require a ring
-  callback before they start.
+  callback before they start. Set the ring callback before either
+  call. Changing it while the call is active is undefined: that call
+  keeps the callback it read at entry, and the setter no longer
+  raises while workers are running.
 - Under ``IORING_SETUP_SQPOLL``, returning from a completion callback
   publishes the unpublished tail. The kernel thread can issue those
   SQEs while other threads are still awake. An empty tail does not
