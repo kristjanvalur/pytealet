@@ -134,7 +134,7 @@ PyObject *UringApiCompletion_take_user_data(UringApiCompletion *self);
 int UringApiCompletion_assign_user_data(UringApiCompletion *self, PyObject *value);
 /* py is a new reference when the slot holds a callable. c is the native
  * function when CALLBACK_NATIVE is set. both NULL when the slot is empty.
- * exactly one of py and c is set. */
+ * an occupied slot sets exactly one of the two. */
 typedef struct UringApiCallbackView {
     PyObject *py;
     UringApiSqCallback c;
