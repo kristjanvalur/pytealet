@@ -57,6 +57,15 @@ after `user_data`. On recv, `timeout` stays keyword-only. Other operations
 assign `Completion.callback` before `prepare`, because a service thread can
 reap as soon as the SQE is visible.
 
+The same slot can hold a native function instead of that callable. The C
+API installs it with `completion_set_c_callback`. The function is
+`int (*)(PyObject *ring, PyObject *completion)`: return 0, or set an
+exception and return -1. `completion.user_data` is still the token. From
+Python the attribute reads as `None` while the function is installed, and
+assigning a callable or `None` replaces it. Delivery prefers the native
+function, then the Python callable, then the ring callback. An empty slot
+still falls through.
+
 ```python
 def on_recv(completion):
     print(completion.user_data, completion.res)
@@ -945,10 +954,11 @@ so the wait does not have to be sliced for that. The host's own sleeps
 stay at 100ms because its condvar wait does not return `EINTR`.
 
 Native C clients can register a worker-thread callback through the C API.
-Delivery calls `Completion.callback` when that slot is set. Otherwise a C
-callback, when present, is called instead of `Ring.callback`.
-`completion_callback` and `completion_set_callback` read and write the same
-slot. Set it after construct and before `ring_prepare`.
+Delivery calls the completion's native function when that slot holds one,
+then its Python callable. Otherwise a C ring callback, when present, is
+called instead of `Ring.callback`. `completion_set_c_callback` and
+`completion_set_callback` write that one slot; setting either kind
+replaces the other. Set it after construct and before `ring_prepare`.
 
 ```python
 import uring_api
@@ -1019,8 +1029,10 @@ The capsule currently exposes:
     for completion-service control;
 - `completion_check()`, `completion_user_data()`, `completion_set_user_data()`,
     `completion_take_user_data()`, `completion_callback()`,
-    `completion_set_callback()` (the per-SQ callable; `None` clears it;
-    set it before `ring_prepare`),
+    `completion_set_callback()` (the per-SQ Python callable; `None` clears
+    either kind), `completion_c_callback()`, `completion_set_c_callback()`
+    (the native function in that same slot; `NULL` clears either kind).
+    Set either before `ring_prepare`,
     `completion_res()`, `completion_flags()`, `completion_sequence()`,
     `completion_set_sequence()`, `completion_result()`, and
     `completion_kind()` for native completion inspection. Kind values match

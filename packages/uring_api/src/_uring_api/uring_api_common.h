@@ -33,6 +33,9 @@
 typedef struct UringApiRing UringApiRing;
 typedef struct UringApiFdSlot UringApiFdSlot;
 typedef int (*UringApiCompletionCallback)(PyObject *ring, PyObject *completion, void *user_data);
+/* per-SQ native callback. the token is completion.user_data. the ring is
+ * an argument because the completion has no back-pointer. */
+typedef int (*UringApiSqCallback)(PyObject *ring, PyObject *completion);
 
 #ifndef Py_BEGIN_CRITICAL_SECTION
 #define URING_API_USE_PYTHREAD_RING_LOCK 1
@@ -177,10 +180,11 @@ typedef enum {
 typedef struct UringApiCompletion {
     PyObject_HEAD UringApiPendingKind kind;
     PyObject *user_data;
-    /* per-SQ callable, or NULL. distinct from user_data so a token can stay
-     * a plain object. delivery calls it when set, otherwise the ring
-     * callback. MORE shells copy it; it is not cleared with user_data. */
-    PyObject *callback;
+    /* one callback word. CALLBACK_NATIVE selects a UringApiSqCallback.
+     * clear selects a PyObject * callable, or empty when the word is 0.
+     * a kind change stores 0, then the bit, then the pointer. MORE shells
+     * copy the bit and the word. not cleared with user_data. */
+    atomic_uintptr_t callback;
     PyObject *cancel_target;
     int res;
     unsigned int flags;
@@ -190,7 +194,8 @@ typedef struct UringApiCompletion {
     /* borrowed ring->refcount_mutex; set at prepare. NULL on shells / unprepared. */
     UringApiMutex *aux_lock;
     /* packed: MULTISHOT | AUX_DECREF | PREPARED | SKIP_SUCCESS | USER_DATA_CLEAR |
-     * SEND_ALL_ABANDON | CONFLICT_QUEUED | SKIP_ALL | NO_DELIVER_MULTI.
+     * SEND_ALL_ABANDON | CONFLICT_QUEUED | SKIP_ALL | NO_DELIVER_MULTI |
+     * FD_POISON | CALLBACK_NATIVE.
      * bit 5 was SEND_ALL_CONT. bit 8 was FILL_WAIT. both left unused.
      * atomic: cancel sets ABANDON under the ring CS while CQE drain may set
      * AUX_DECREF under refcount_mutex. */
@@ -420,6 +425,9 @@ extern PyTypeObject UringApiCompletion_Type;
  * a zero-copy kind prepped as a copying send drops its in-flight ref
  * on that one CQE. */
 #define URING_API_C_FD_POISON ((uint16_t)(1u << 11))
+/* callback word is a UringApiSqCallback, not a PyObject *. bit 12.
+ * not the pointer low bit: a function pointer need not be even. */
+#define URING_API_C_CALLBACK_NATIVE ((uint16_t)(1u << 12))
 
 static inline int completion_has_bit(const UringApiCompletion *c, uint16_t bit) {
     return (atomic_load_explicit(&c->bits, memory_order_acquire) & bit) != 0;

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Highlights
 
+- The per-completion callback slot can hold a native function instead of
+  a Python callable. ``completion_set_c_callback`` installs
+  ``int (*)(PyObject *ring, PyObject *completion)``. Return 0, or set an
+  exception and return -1. ``user_data`` stays the token. Setting either
+  kind replaces the other. ``Completion.callback`` reads as ``None``
+  while the native function is installed. An empty slot still falls
+  through to the ring callback. MORE shells copy the function with the
+  slot. The ABI version stays 1.
 - A completion can carry its own ``callback``, invoked with that
   completion. ``user_data`` stays the token, even when the token is
   callable. An empty slot falls through to the ring callback: a C

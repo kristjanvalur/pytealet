@@ -1152,3 +1152,134 @@ def test_c_api_completion_callback_is_delivered():
         left.close()
         right.close()
 
+
+def test_c_api_completion_c_callback_replaces_the_python_slot():
+    require_uring()
+
+    client = build_c_api_client()
+    left, right = socket.socketpair()
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
+        token_calls = []
+        ring_seen = []
+        sq_seen = []
+
+        def token():
+            token_calls.append(1)
+
+        buf = bytearray(4)
+        with uring_api.Ring(flags=0) as ring:
+            pending = client.construct_recv(ring, left.fileno(), buf, 0, token)
+            assert client.completion_has_c_callback(pending) is False
+            ring.callback = ring_seen.append
+            client.set_completion_c_callback(pending, sq_seen)
+            assert client.completion_has_c_callback(pending) is True
+            assert pending.callback is None
+            assert client.completion_callback(pending) is None
+
+            def on_recv(completion):
+                sq_seen.append(("py", completion))
+
+            client.set_completion_callback(pending, on_recv)
+            assert client.completion_has_c_callback(pending) is False
+            assert pending.callback is on_recv
+            client.set_completion_c_callback(pending, sq_seen)
+            assert pending.callback is None
+            assert client.completion_has_c_callback(pending) is True
+            assert client.prepare(ring, pending) == 1
+            assert right.send(b"ping") == 4
+            ring.wait(2.0)
+        assert sq_seen == [pending]
+        assert ring_seen == []
+        assert token_calls == []
+        assert pending.user_data is token
+        assert bytes(buf) == b"ping"
+    finally:
+        left.close()
+        right.close()
+
+
+def test_c_api_clearing_the_native_callback_uses_the_ring_callback():
+    require_uring()
+
+    client = build_c_api_client()
+    left, right = socket.socketpair()
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
+        ring_seen = []
+        sq_seen = []
+        buf = bytearray(4)
+        with uring_api.Ring(flags=0) as ring:
+            pending = client.construct_recv(ring, left.fileno(), buf, 0, "tok")
+            ring.callback = ring_seen.append
+            client.set_completion_c_callback(pending, sq_seen)
+            client.clear_completion_c_callback(pending)
+            assert client.completion_has_c_callback(pending) is False
+            assert pending.callback is None
+            assert client.prepare(ring, pending) == 1
+            assert right.send(b"ping") == 4
+            ring.wait(2.0)
+        assert sq_seen == []
+        assert ring_seen == [pending]
+    finally:
+        left.close()
+        right.close()
+
+
+def test_c_api_native_callback_error_propagates():
+    require_uring()
+
+    client = build_c_api_client()
+    left, right = socket.socketpair()
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
+        buf = bytearray(4)
+        with uring_api.Ring(flags=0) as ring:
+            pending = client.construct_recv(ring, left.fileno(), buf, 0, None)
+            client.set_completion_c_callback_fail(pending)
+            assert client.completion_has_c_callback(pending) is True
+            assert client.prepare(ring, pending) == 1
+            assert right.send(b"ping") == 4
+            with pytest.raises(ValueError, match="native completion callback failed"):
+                ring.wait(2.0)
+    finally:
+        left.close()
+        right.close()
+
+
+def test_c_api_accept_multishot_shell_copies_the_native_callback():
+    require_uring()
+    if not uring_api.probe().get("IORING_ACCEPT_MULTISHOT"):
+        pytest.skip("IORING_ACCEPT_MULTISHOT is not available")
+
+    client = build_c_api_client()
+    listener = socket.socket()
+    peer = socket.socket()
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.setblocking(False)
+        seen = []
+        ring_seen = []
+        with uring_api.Ring(flags=0) as ring:
+            armed = ring.construct_accept_multishot(
+                listener.fileno(), socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC, "tok"
+            )
+            client.set_completion_c_callback(armed, seen)
+            ring.callback = ring_seen.append
+            assert client.prepare(ring, armed) == 1
+            peer.connect(listener.getsockname())
+            ring.wait(2.0)
+        assert seen
+        assert seen[0] is not armed
+        assert seen[0].user_data == "tok"
+        assert client.completion_has_c_callback(seen[0]) is True
+        assert ring_seen == []
+        os.close(seen[0].result)
+    finally:
+        peer.close()
+        listener.close()
+

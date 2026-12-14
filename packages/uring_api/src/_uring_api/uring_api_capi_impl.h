@@ -90,5 +90,7 @@ int UringApiCapi_CompletionSetSkipAll(PyObject *completion, int value);
 int UringApiCapi_CompletionArmLinkTimeout(PyObject *completion, const UringApiTimespec *timeout);
 PyObject *UringApiCapi_CompletionCallback(PyObject *completion);
 int UringApiCapi_CompletionSetCallback(PyObject *completion, PyObject *value);
+UringApi_SqCallback UringApiCapi_CompletionCCallback(PyObject *completion);
+int UringApiCapi_CompletionSetCCallback(PyObject *completion, UringApi_SqCallback callback);
 
 #endif

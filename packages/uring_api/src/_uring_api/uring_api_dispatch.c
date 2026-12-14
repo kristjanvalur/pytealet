@@ -829,17 +829,28 @@ static int call_py_delivery(UringApiRing *self, PyObject *completion, PyObject *
 static int delivery_invoke_one(UringApiRing *self, PyObject *completion, UringApiCompletionCallback c_callback,
                                void *c_callback_user_data, PyObject *py_callback) {
     UringApiCompletion *op = (UringApiCompletion *)completion;
-    PyObject *sq_callback;
+    UringApiCallbackView sq;
 
     /* before the callback: a free-threaded waiter resumes inside it and
      * releases the memoryview while this delivery ref is still live. */
     UringApiCompletion_release_buffer_before_callback(op);
-    /* per-SQ callback wins when set. an empty slot is a null load, then
-     * the ring callback. a callable user_data is still only a token. */
-    sq_callback = uring_api_xnewref_locked(op->aux_lock, &op->callback);
-    if (sq_callback != NULL) {
-        int ret = call_py_delivery(self, completion, sq_callback);
-        Py_DECREF(sq_callback);
+    /* per-SQ callback wins when set. native function first, then the
+     * python callable. an empty slot falls through to the ring callback.
+     * a callable user_data is still only a token. */
+    sq = UringApiCompletion_read_callback(op);
+    if (sq.c != NULL) {
+        int callback_ret = sq.c((PyObject *)self, completion);
+        if (callback_ret < 0) {
+            if (delivery_report_callback_error(self, completion) < 0) {
+                return -1;
+            }
+            return 0;
+        }
+        return 0;
+    }
+    if (sq.py != NULL) {
+        int ret = call_py_delivery(self, completion, sq.py);
+        Py_DECREF(sq.py);
         return ret;
     }
     if (c_callback) {

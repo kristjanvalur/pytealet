@@ -12,7 +12,135 @@
 #include <math.h>
 #include <string.h>
 
+_Static_assert(sizeof(PyObject *) == sizeof(uintptr_t), "callback word");
+_Static_assert(sizeof(UringApiSqCallback) == sizeof(uintptr_t), "callback word");
+
 static int UringApiCompletion_clear(UringApiCompletion *self);
+
+static uintptr_t callback_word_from_py(PyObject *obj) {
+    uintptr_t word = 0;
+
+    memcpy(&word, &obj, sizeof(obj));
+    return word;
+}
+
+static PyObject *callback_word_as_py(uintptr_t word) {
+    PyObject *obj = NULL;
+
+    memcpy(&obj, &word, sizeof(obj));
+    return obj;
+}
+
+static uintptr_t callback_word_from_c(UringApiSqCallback fn) {
+    uintptr_t word = 0;
+
+    memcpy(&word, &fn, sizeof(fn));
+    return word;
+}
+
+static UringApiSqCallback callback_word_as_c(uintptr_t word) {
+    UringApiSqCallback fn = NULL;
+
+    memcpy(&fn, &word, sizeof(fn));
+    return fn;
+}
+
+/* previous python object, or NULL when the word was empty or native.
+ * stores 0, then the kind bit, then word. the caller decrefs after the
+ * aux_lock is released, so a traversal cannot pair the python kind with
+ * a function pointer and cannot run under the mutex. */
+static PyObject *callback_exchange(UringApiCompletion *self, int is_c, uintptr_t word) {
+    int prev_c;
+    uintptr_t prev;
+    PyObject *old_py = NULL;
+
+    prev_c = completion_has_bit(self, URING_API_C_CALLBACK_NATIVE);
+    prev = atomic_load_explicit(&self->callback, memory_order_relaxed);
+    if (!prev_c && prev != 0) {
+        old_py = callback_word_as_py(prev);
+    }
+    atomic_store_explicit(&self->callback, 0, memory_order_release);
+    if (is_c) {
+        completion_set_bit(self, URING_API_C_CALLBACK_NATIVE);
+    } else {
+        completion_clear_bit(self, URING_API_C_CALLBACK_NATIVE);
+    }
+    if (word != 0) {
+        atomic_store_explicit(&self->callback, word, memory_order_release);
+    }
+    return old_py;
+}
+
+static PyObject *callback_publish(UringApiCompletion *self, int is_c, uintptr_t word) {
+    PyObject *old_py;
+
+    if (self->aux_lock != NULL) {
+        uring_api_refcount_mutex_lock(self->aux_lock);
+    }
+    old_py = callback_exchange(self, is_c, word);
+    if (self->aux_lock != NULL) {
+        uring_api_refcount_mutex_unlock(self->aux_lock);
+    }
+    return old_py;
+}
+
+/* traverse does not take aux_lock: it is the ring mutex, and a completion
+ * can be visited after that ring is freed. a kind change publishes 0, then
+ * the bit, then the pointer, so a native function is stored only after the
+ * bit is set. re-read the bit after the word and skip when it is set. */
+static PyObject *callback_py_for_visit(const UringApiCompletion *self) {
+    uintptr_t word;
+
+    if (completion_has_bit(self, URING_API_C_CALLBACK_NATIVE)) {
+        return NULL;
+    }
+    word = atomic_load_explicit(&self->callback, memory_order_acquire);
+    if (word == 0 || completion_has_bit(self, URING_API_C_CALLBACK_NATIVE)) {
+        return NULL;
+    }
+    return callback_word_as_py(word);
+}
+
+UringApiCallbackView UringApiCompletion_read_callback(UringApiCompletion *self) {
+    UringApiCallbackView view;
+    int is_c;
+    uintptr_t word;
+
+    view.py = NULL;
+    view.c = NULL;
+    if (self->aux_lock != NULL) {
+        uring_api_refcount_mutex_lock(self->aux_lock);
+    }
+    is_c = completion_has_bit(self, URING_API_C_CALLBACK_NATIVE);
+    word = atomic_load_explicit(&self->callback, memory_order_acquire);
+    if (is_c) {
+        view.c = callback_word_as_c(word);
+    } else if (word != 0) {
+        view.py = callback_word_as_py(word);
+        Py_INCREF(view.py);
+    }
+    if (self->aux_lock != NULL) {
+        uring_api_refcount_mutex_unlock(self->aux_lock);
+    }
+    return view;
+}
+
+static void completion_copy_callback(UringApiCompletion *dst, UringApiCompletion *src) {
+    UringApiCallbackView view;
+    PyObject *old;
+
+    view = UringApiCompletion_read_callback(src);
+    if (view.c != NULL) {
+        old = callback_publish(dst, 1, callback_word_from_c(view.c));
+        Py_XDECREF(old);
+        return;
+    }
+    if (view.py != NULL) {
+        /* read_callback already incref'd. that ref becomes the slot. */
+        old = callback_publish(dst, 0, callback_word_from_py(view.py));
+        Py_XDECREF(old);
+    }
+}
 
 static UringApiCompletionStateKind UringApiCompletion_state_tag(const UringApiCompletion *self) {
     if (!self->state) {
@@ -285,13 +413,16 @@ static void UringApiCompletion_dealloc(UringApiCompletion *self) {
 
 static int UringApiCompletion_traverse(UringApiCompletion *self, visitproc visit, void *arg) {
     PyObject *buf_group;
+    PyObject *callback_py;
 
     buf_group = UringApiCompletion_get_buf_group(self);
     Py_VISIT(buf_group);
     /* borrowed pointer. aux_lock is the ring mutex, and a completion can be
-     * visited after that ring is freed, so do not lock here. */
+     * visited after that ring is freed, so do not lock here. Py_VISIT
+     * evaluates its argument twice. */
     Py_VISIT(self->user_data);
-    Py_VISIT(self->callback);
+    callback_py = callback_py_for_visit(self);
+    Py_VISIT(callback_py);
     Py_VISIT(self->cancel_target);
     Py_VISIT(self->result);
     /*
@@ -308,7 +439,9 @@ static int UringApiCompletion_traverse(UringApiCompletion *self, visitproc visit
 static int UringApiCompletion_clear(UringApiCompletion *self) {
     UringApiCompletion_free_state(self);
     Py_CLEAR(self->user_data);
-    Py_CLEAR(self->callback);
+    /* unlocked, same as user_data. aux_lock borrows the ring mutex and the
+     * ring may already be gone. a native word is not a PyObject. */
+    Py_XDECREF(callback_exchange(self, 0, 0));
     Py_CLEAR(self->cancel_target);
     Py_CLEAR(self->result);
     return 0;
@@ -323,7 +456,7 @@ static UringApiCompletion *UringApiCompletion_alloc(UringApiPendingKind kind, Py
     }
     completion->kind = kind;
     completion->user_data = Py_NewRef(user_data != NULL ? user_data : Py_None);
-    completion->callback = NULL;
+    atomic_init(&completion->callback, 0);
     completion->cancel_target = NULL;
     completion->res = 0;
     completion->flags = 0;
@@ -841,21 +974,18 @@ PyObject *UringApiCompletion_new_multishot_delivered_shell(UringApiCompletion *s
     UringApiCompletionBufGroupState *source_buf_group_state;
     UringApiCompletionBufGroupState *buf_group_state;
     PyObject *user_data;
-    PyObject *callback;
 
     user_data = uring_api_xnewref_locked(source->aux_lock, &source->user_data);
     /* the helper allows a null slot; the armed source is Py_None or a payload. */
     assert(user_data != NULL);
-    /* same window as user_data: a MORE shell has to see the callback that was
-     * armed, not a later replace. NULL stays NULL. */
-    callback = uring_api_xnewref_locked(source->aux_lock, &source->callback);
     completion = UringApiCompletion_alloc(source->kind, user_data);
     Py_DECREF(user_data);
     if (!completion) {
-        Py_XDECREF(callback);
         return NULL;
     }
-    completion->callback = callback;
+    /* same window as user_data: a MORE shell has to see the callback that was
+     * armed, not a later replace. copies the kind bit and the word together. */
+    completion_copy_callback(completion, source);
     if (completion_has_bit(source, URING_API_C_MULTISHOT)) {
         completion_set_bit(completion, URING_API_C_MULTISHOT);
     }
@@ -1099,39 +1229,44 @@ static int UringApiCompletion_set_user_data(UringApiCompletion *self, PyObject *
 }
 
 static PyObject *UringApiCompletion_get_callback(UringApiCompletion *self, void *closure) {
-    PyObject *value;
+    UringApiCallbackView view;
 
     (void)closure;
-    value = uring_api_xnewref_locked(self->aux_lock, &self->callback);
-    if (!value) {
+    view = UringApiCompletion_read_callback(self);
+    /* a native function has no Python object. delivery still calls it. */
+    if (view.py == NULL) {
         Py_RETURN_NONE;
     }
-    return value;
+    return view.py;
 }
 
 int UringApiCompletion_assign_callback(UringApiCompletion *self, PyObject *value) {
-    PyObject *stored;
+    uintptr_t word = 0;
     PyObject *old;
 
-    if (value == NULL || value == Py_None) {
-        stored = NULL;
-    } else if (!PyCallable_Check(value)) {
-        PyErr_SetString(PyExc_TypeError, "callback must be callable or None");
-        return -1;
-    } else {
-        stored = Py_NewRef(value);
+    if (value != NULL && value != Py_None) {
+        if (!PyCallable_Check(value)) {
+            PyErr_SetString(PyExc_TypeError, "callback must be callable or None");
+            return -1;
+        }
+        Py_INCREF(value);
+        word = callback_word_from_py(value);
     }
-    /* swap under the same mutex as user_data so a MORE shell cannot load a
-     * pointer that is already being freed. the slot stays NULL when unset,
-     * which keeps the delivery check a null test. */
-    if (self->aux_lock != NULL) {
-        uring_api_refcount_mutex_lock(self->aux_lock);
-        old = self->callback;
-        self->callback = stored;
-        uring_api_refcount_mutex_unlock(self->aux_lock);
+    /* publish under aux_lock so a MORE shell cannot load a pointer that is
+     * already being freed. kind changes go through 0, then the bit, then
+     * the pointer. None clears a native function too. */
+    old = callback_publish(self, 0, word);
+    Py_XDECREF(old);
+    return 0;
+}
+
+int UringApiCompletion_assign_c_callback(UringApiCompletion *self, UringApiSqCallback callback) {
+    PyObject *old;
+
+    if (callback == NULL) {
+        old = callback_publish(self, 0, 0);
     } else {
-        old = self->callback;
-        self->callback = stored;
+        old = callback_publish(self, 1, callback_word_from_c(callback));
     }
     Py_XDECREF(old);
     return 0;
@@ -1340,10 +1475,12 @@ static PyGetSetDef UringApiCompletion_getset[] = {
         "callback",
         (getter)UringApiCompletion_get_callback,
         (setter)UringApiCompletion_set_callback,
-        "Per-SQ callable, or None. Delivery calls it with this completion "
-        "when set, and otherwise calls the ring callback. user_data stays "
-        "the token. MORE shells copy it from the armed handle. Set it "
-        "before the SQE can be reaped.",
+        "Per-SQ callback, or None. A Python callable is invoked with this "
+        "completion. A native function installed from the C API reads as "
+        "None and still runs; assigning a callable or None replaces it. "
+        "Otherwise delivery calls the ring callback. user_data stays the "
+        "token. MORE shells copy the slot. Set it before the SQE can be "
+        "reaped.",
         NULL,
     },
     {"cancel_target", (getter)UringApiCompletion_get_cancel_target, NULL, NULL, NULL},

@@ -32,11 +32,15 @@
  *   - A C completion callback receives one Completion per call.
  *   - completion_take_user_data returns and clears user_data.
  *     completion_set_user_data(None) clears it without returning the payload.
- *   - completion_callback / completion_set_callback are the per-SQ callable.
- *     NULL or None clears it. Set the slot after construct and before
- *     ring_prepare: a service thread can reap as soon as the SQE is visible.
- *     Delivery calls it with the completion when set, otherwise the ring
- *     callback. user_data stays the token. A callable user_data is not invoked.
+ *   - completion_callback / completion_set_callback are the per-SQ Python
+ *     callable. completion_c_callback / completion_set_c_callback are the
+ *     native function in that same slot. Setting one kind replaces the
+ *     other. NULL or None clears either kind. Set the slot after construct
+ *     and before ring_prepare: a service thread can reap as soon as the
+ *     SQE is visible. Delivery calls the native function when it is set,
+ *     otherwise the Python callable, otherwise the ring callback.
+ *     user_data stays the token. A callable user_data is not invoked.
+ *     Completion.callback reads as None while a native function is installed.
  *   - ring_make_room is gone. A full SQ always enters. Removing that slot
  *     shifts every later pointer. ABI stays 1; rebuild in-repo clients.
  * Clients must check abi_version, struct_size, and null-check pointers they use.
@@ -80,6 +84,15 @@ typedef struct UringApiTimespec {
  * critical section when reporting callback failures.
  */
 typedef int (*UringApi_CCompletionCallback)(PyObject *ring, PyObject *completion, void *user_data);
+
+/*
+ * Per-SQ native callback. One function for this completion, not the
+ * ring-wide UringApi_CCompletionCallback. There is no user_data argument:
+ * the token is completion.user_data. The ring is passed because the
+ * completion does not point back at it. Return 0, or set a Python
+ * exception and return -1.
+ */
+typedef int (*UringApi_SqCallback)(PyObject *ring, PyObject *completion);
 
 /* Cumulative Ring.stats() / ring_stats() counters. Monotonic; no reset.
  * cqe is written by the unique waiter and may be one completion ahead of
@@ -291,11 +304,19 @@ typedef struct UringApi_CAPI {
      * stays abortive. Returns 0, or -1 with an exception. The ring does
      * not submit a close. */
     int (*ring_abort_queue)(PyObject *ring, PyObject *completion, int *cancelled);
-    /* New reference to Completion.callback, or None when the slot is empty. */
+    /* New reference to the Python callable, or None when the slot is empty
+     * or holds a native function. */
     PyObject *(*completion_callback)(PyObject *completion);
-    /* NULL or None clears. A non-callable sets TypeError and returns -1.
-     * Set before ring_prepare. */
+    /* NULL or None clears either kind. A non-callable sets TypeError and
+     * returns -1. Replaces a native function. Set before ring_prepare. */
     int (*completion_set_callback)(PyObject *completion, PyObject *value);
+    /* The native function, or NULL when the slot is empty or holds a
+     * Python callable. NULL with an exception means completion was not a
+     * Completion. */
+    UringApi_SqCallback (*completion_c_callback)(PyObject *completion);
+    /* NULL clears either kind. Replaces a Python callable. Set before
+     * ring_prepare. Returns 0, or -1 with an exception. */
+    int (*completion_set_c_callback)(PyObject *completion, UringApi_SqCallback callback);
 } UringApi_CAPI;
 
 /* Import helper for clients. Returns NULL and sets exception on failure. */

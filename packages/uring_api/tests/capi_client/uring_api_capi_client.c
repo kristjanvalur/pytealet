@@ -18,6 +18,7 @@ extern int uring_api_statx_try_read_st_size(const void *buf, Py_ssize_t buflen, 
 
 static const UringApi_CAPI *api = NULL;
 static PyObject *callback_sink = NULL;
+static PyObject *sq_callback_sink = NULL;
 
 static PyObject *prepare_and_drop(PyObject *ring, PyObject *completion) {
     int prepared = 0;
@@ -52,6 +53,21 @@ static int client_c_callback(PyObject *ring, PyObject *completion, void *user_da
         return -1;
     }
     return 0;
+}
+
+static int client_sq_callback(PyObject *ring, PyObject *completion) {
+    (void)ring;
+    if (PyList_Append(sq_callback_sink, completion) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int client_sq_callback_fail(PyObject *ring, PyObject *completion) {
+    (void)ring;
+    (void)completion;
+    PyErr_SetString(PyExc_ValueError, "native completion callback failed");
+    return -1;
 }
 
 static PyObject *client_metadata(PyObject *module, PyObject *Py_UNUSED(ignored)) {
@@ -1152,6 +1168,77 @@ static PyObject *client_set_completion_callback(PyObject *module, PyObject *args
     Py_RETURN_NONE;
 }
 
+static PyObject *client_set_completion_c_callback(PyObject *module, PyObject *args) {
+    PyObject *completion;
+    PyObject *sink;
+    PyObject *old_sink;
+
+    (void)module;
+    if (!api) {
+        PyErr_SetString(PyExc_RuntimeError, "uring-api C API was not imported");
+        return NULL;
+    }
+    if (!PyArg_ParseTuple(args, "OO:set_completion_c_callback", &completion, &sink)) {
+        return NULL;
+    }
+    if (!PyList_Check(sink)) {
+        PyErr_SetString(PyExc_TypeError, "sink must be a list");
+        return NULL;
+    }
+    Py_INCREF(sink);
+    old_sink = sq_callback_sink;
+    sq_callback_sink = sink;
+    if (api->completion_set_c_callback(completion, client_sq_callback) < 0) {
+        sq_callback_sink = old_sink;
+        Py_DECREF(sink);
+        return NULL;
+    }
+    Py_XDECREF(old_sink);
+    Py_RETURN_NONE;
+}
+
+static PyObject *client_set_completion_c_callback_fail(PyObject *module, PyObject *completion) {
+    (void)module;
+    if (!api) {
+        PyErr_SetString(PyExc_RuntimeError, "uring-api C API was not imported");
+        return NULL;
+    }
+    if (api->completion_set_c_callback(completion, client_sq_callback_fail) < 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *client_clear_completion_c_callback(PyObject *module, PyObject *completion) {
+    (void)module;
+    if (!api) {
+        PyErr_SetString(PyExc_RuntimeError, "uring-api C API was not imported");
+        return NULL;
+    }
+    if (api->completion_set_c_callback(completion, NULL) < 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *client_completion_has_c_callback(PyObject *module, PyObject *completion) {
+    UringApi_SqCallback fn;
+
+    (void)module;
+    if (!api) {
+        PyErr_SetString(PyExc_RuntimeError, "uring-api C API was not imported");
+        return NULL;
+    }
+    fn = api->completion_c_callback(completion);
+    if (fn == NULL) {
+        if (PyErr_Occurred()) {
+            return NULL;
+        }
+        Py_RETURN_FALSE;
+    }
+    Py_RETURN_TRUE;
+}
+
 static PyMethodDef client_methods[] = {
     {"metadata", (PyCFunction)client_metadata, METH_NOARGS, NULL},
     {"probe", (PyCFunction)client_probe, METH_NOARGS, NULL},
@@ -1201,6 +1288,10 @@ static PyMethodDef client_methods[] = {
     {"arm_link_timeout", _PyCFunction_CAST(client_arm_link_timeout), METH_VARARGS, NULL},
     {"completion_callback", (PyCFunction)client_completion_callback, METH_O, NULL},
     {"set_completion_callback", _PyCFunction_CAST(client_set_completion_callback), METH_VARARGS, NULL},
+    {"set_completion_c_callback", _PyCFunction_CAST(client_set_completion_c_callback), METH_VARARGS, NULL},
+    {"set_completion_c_callback_fail", (PyCFunction)client_set_completion_c_callback_fail, METH_O, NULL},
+    {"clear_completion_c_callback", (PyCFunction)client_clear_completion_c_callback, METH_O, NULL},
+    {"completion_has_c_callback", (PyCFunction)client_completion_has_c_callback, METH_O, NULL},
     {"construct_read", _PyCFunction_CAST(client_construct_read), METH_VARARGS, NULL},
     {"construct_write", _PyCFunction_CAST(client_construct_write), METH_VARARGS, NULL},
     {"construct_sendto", _PyCFunction_CAST(client_construct_sendto), METH_VARARGS, NULL},
@@ -1253,7 +1344,8 @@ static int client_exec(PyObject *module) {
         !api->ring_set_nowait_error_handler || !api->ring_submit || !api->ring_pending_count ||
         !api->completion_set_sequence || !api->completion_take_user_data || !api->completion_skip_all ||
         !api->completion_set_skip_all || !api->ring_poll || !api->ring_stats || !api->completion_arm_link_timeout ||
-        !api->ring_abort_queue || !api->completion_callback || !api->completion_set_callback) {
+        !api->ring_abort_queue || !api->completion_callback || !api->completion_set_callback ||
+        !api->completion_c_callback || !api->completion_set_c_callback) {
         PyErr_SetString(PyExc_RuntimeError, "uring-api C API function table is incomplete");
         return -1;
     }
@@ -1263,6 +1355,7 @@ static int client_exec(PyObject *module) {
 static void client_free(void *module) {
     (void)module;
     Py_CLEAR(callback_sink);
+    Py_CLEAR(sq_callback_sink);
 }
 
 /* CPython API uses void* in module slots; this conversion is intentional. */

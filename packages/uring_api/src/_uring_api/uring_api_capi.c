@@ -318,17 +318,16 @@ int UringApiCapi_CompletionSetUserData(PyObject *completion, PyObject *value) {
 }
 
 PyObject *UringApiCapi_CompletionCallback(PyObject *completion) {
-    PyObject *value;
+    UringApiCallbackView view;
 
     if (!completion_type_check(completion)) {
         return NULL;
     }
-    value = uring_api_xnewref_locked(((UringApiCompletion *)completion)->aux_lock,
-                                     &((UringApiCompletion *)completion)->callback);
-    if (value == NULL) {
+    view = UringApiCompletion_read_callback((UringApiCompletion *)completion);
+    if (view.py == NULL) {
         Py_RETURN_NONE;
     }
-    return value;
+    return view.py;
 }
 
 int UringApiCapi_CompletionSetCallback(PyObject *completion, PyObject *value) {
@@ -336,6 +335,24 @@ int UringApiCapi_CompletionSetCallback(PyObject *completion, PyObject *value) {
         return -1;
     }
     return UringApiCompletion_assign_callback((UringApiCompletion *)completion, value);
+}
+
+UringApi_SqCallback UringApiCapi_CompletionCCallback(PyObject *completion) {
+    UringApiCallbackView view;
+
+    if (!completion_type_check(completion)) {
+        return NULL;
+    }
+    view = UringApiCompletion_read_callback((UringApiCompletion *)completion);
+    Py_XDECREF(view.py);
+    return (UringApi_SqCallback)view.c;
+}
+
+int UringApiCapi_CompletionSetCCallback(PyObject *completion, UringApi_SqCallback callback) {
+    if (!completion_type_check(completion)) {
+        return -1;
+    }
+    return UringApiCompletion_assign_c_callback((UringApiCompletion *)completion, (UringApiSqCallback)callback);
 }
 
 int UringApiCapi_CompletionRes(PyObject *completion, int *value) {
