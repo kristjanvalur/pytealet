@@ -702,6 +702,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "Binds the buffer, fd, flags, and user_data so reverse links can be armed\n"
      "before ring.prepare(...). flags is MSG_* plus optional POLL_FIRST;\n"
      "bit 0 is also MSG_OOB and is applied as ioprio, not OOB.\n"
+     "callback is an optional per-SQ callable, positional before the\n"
+     "keyword-only timeout. None leaves the slot empty.\n"
      "timeout is keyword-only sugar for Completion.timeout: a relative\n"
      "monotonic link timeout in seconds, or None. Truncated toward zero to\n"
      "nanoseconds. 0 arms an already-expired timer. Set or clear the\n"
@@ -711,7 +713,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "-EINTR, the same as a cancel. Does not make the recv kernel-visible."},
     {"prepare_recv", _PyCFunction_CAST(UringApiRing_prepare_recv), URING_API_METH_KEYWORDS,
      "Construct and prepare a recv (construct_recv + prepare).\n\n"
-     "timeout is the same Completion.timeout sugar as construct_recv.\n"
+     "callback is the same optional positional callable as construct_recv.\n"
+     "timeout stays keyword-only, the same Completion.timeout sugar.\n"
      "A timeout reserves two SQEs before either is filled. Neither is taken\n"
      "until both fit. A ring with fewer than two entries raises RuntimeError\n"
      "immediately. Otherwise making room uses the same stuck RuntimeError as\n"
@@ -732,14 +735,16 @@ static PyMethodDef UringApiRing_methods[] = {
      "Positional only: fd, buf_group, flags=0, user_data=None, base_sequence=0."},
     {"construct_send", _PyCFunction_CAST(UringApiRing_construct_send), METH_FASTCALL,
      "Construct a send Completion without reserving an SQE.\n\n"
-     "Positional only: fd, data, flags=0, user_data=None.\n"
+     "Positional only: fd, data, flags=0, user_data=None, callback=None.\n"
+     "callback is the per-SQ callable. A callable user_data is still only a token.\n"
      "Binds the buffer, fd, flags, and user_data so reverse links can be armed\n"
      "before ring.prepare(...). flags is MSG_* plus optional POLL_FIRST;\n"
      "bit 0 is also MSG_OOB and is applied as ioprio, not OOB.\n"
      "Does not make the send kernel-visible."},
     {"construct_send_all", _PyCFunction_CAST(UringApiRing_construct_send_all), METH_FASTCALL,
      "Construct a send-all Completion without reserving an SQE.\n\n"
-     "Positional only: fd, data, flags=0, user_data=None.\n"
+     "Positional only: fd, data, flags=0, user_data=None, callback=None.\n"
+     "callback is the per-SQ callable. A callable user_data is still only a token.\n"
      "One waitable that drains data with repeated send SQEs until the buffer is\n"
      "exhausted. Partial CQEs are consumed internally. Success res is total bytes.\n"
      "Completion.timeout, if set before prepare, is per leg: each submitted\n"
@@ -767,9 +772,11 @@ static PyMethodDef UringApiRing_methods[] = {
      "enter. Completion.prepared is true only after an SQE fill. On error\n"
      "the prefix of the sequence may already be accepted."},
     {"prepare_send", _PyCFunction_CAST(UringApiRing_prepare_send), METH_FASTCALL,
-     "Construct and prepare a send operation (convenience for construct_send + prepare)."},
+     "Construct and prepare a send operation (convenience for construct_send + prepare).\n\n"
+     "Positional only: fd, data, flags=0, user_data=None, callback=None."},
     {"prepare_send_all", _PyCFunction_CAST(UringApiRing_prepare_send_all), METH_FASTCALL,
-     "Construct and prepare a send-all (convenience for construct_send_all + prepare)."},
+     "Construct and prepare a send-all (convenience for construct_send_all + prepare).\n\n"
+     "Positional only: fd, data, flags=0, user_data=None, callback=None."},
     {"prepare_send_zc", _PyCFunction_CAST(UringApiRing_prepare_send_zc), METH_FASTCALL,
      "Construct and prepare a zero-copy send (convenience for construct_send_zc + prepare).\n\n"
      "The operation CQE is the send result. The buffer stays exported until\n"
