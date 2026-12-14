@@ -415,32 +415,91 @@ def test_stop_serving_does_not_end_a_sole_wait():
         right.close()
 
 
-def test_wait_without_workers_blocks_serve_completions():
+def test_serve_completions_joins_an_active_wait():
+    """Another thread may serve during wait(). The ring is then running."""
+
     require_uring()
 
-    with uring_api.Ring(flags=0) as ring:
-        ring.callback = lambda _completion: None
+    left, right = socket.socketpair()
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
+        delivered = threading.Event()
+
+        def callback(completion: uring_api.Completion) -> None:
+            delivered.set()
+
+        with uring_api.Ring(flags=0) as ring:
+            ring.callback = callback
+            holder: list[object] = []
+            parked = threading.Thread(target=lambda: holder.append(ring.wait(5.0)))
+            parked.start()
+            _wait_driver(ring)
+            assert ring.running is False
+
+            errors: list[BaseException] = []
+
+            def run_worker() -> None:
+                try:
+                    ring.serve_completions()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            worker = threading.Thread(target=run_worker)
+            worker.start()
+            wait_until_running(ring)
+            assert parked.is_alive()
+
+            buf = bytearray(4)
+            ring.prepare_recv(left.fileno(), buf, 0, 1)
+            assert ring.submit() >= 1
+            assert right.send(b"ping") == 4
+            assert delivered.wait(1.0)
+            assert bytes(buf) == b"ping"
+
+            ring.stop_serving()
+            worker.join(1.0)
+            parked.join(1.0)
+            assert errors == []
+            assert worker.is_alive() is False
+            assert parked.is_alive() is False
+            assert holder == [None]
+            assert ring.running is False
+    finally:
+        left.close()
+        right.close()
+
+
+def test_serve_completions_on_the_waiting_thread_is_rejected():
+    require_uring()
+
+    left, right = socket.socketpair()
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
         errors: list[BaseException] = []
 
-        def run_worker() -> None:
+        def callback(completion: uring_api.Completion) -> None:
             try:
                 ring.serve_completions()
             except BaseException as exc:
                 errors.append(exc)
+            ring.break_wait()
 
-        holder: list[object] = []
-        parked = threading.Thread(target=lambda: holder.append(ring.wait(2.0)))
-        parked.start()
-        _wait_driver(ring)
-        worker = threading.Thread(target=run_worker)
-        worker.start()
-        worker.join(1.0)
-        assert worker.is_alive() is False
+        with uring_api.Ring(flags=0) as ring:
+            ring.callback = callback
+            buf = bytearray(4)
+            ring.prepare_recv(left.fileno(), buf, 0, 1)
+            assert right.send(b"ping") == 4
+            assert ring.wait(1.0) is None
+
         assert len(errors) == 1
         assert isinstance(errors[0], RuntimeError)
-        break_wait_from_other_thread(ring)
-        parked.join(1.0)
-        assert holder == [None]
+        assert "another wait is already active" in str(errors[0])
+        assert bytes(buf) == b"ping"
+    finally:
+        left.close()
+        right.close()
 
 
 def test_ring_break_wait_wakes_wait_when_available():

@@ -182,6 +182,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->cqe_unblocked = 1;
         self->min_sleeping = 1;
         self->wait_in_loop = 0;
+        self->wait_thread_id = 0;
         self->owner_in_wait = 0;
         self->wait_leave = 0;
         self->wait_in_enter = 0;
@@ -687,7 +688,10 @@ static PyMethodDef UringApiRing_methods[] = {
      "parked operations or wait for pending_count to reach 0. submit() "
      "publishes SQEs already in the queue."},
     {"serve_completions", (PyCFunction)UringApiRing_serve_completions, METH_NOARGS,
-     "Serve completions until stop_serving is called. A kernel wait that "
+     "Serve completions until stop_serving is called. May start while "
+     "wait() or poll() is already in the loop: the ring is then running, "
+     "and this thread joins that reap. The thread already inside that "
+     "wait or poll raises RuntimeError. A kernel wait that "
      "returns without a completion checks pending signals. On a worker "
      "thread that does nothing. On the main thread SIGINT raises "
      "KeyboardInterrupt."},
@@ -968,8 +972,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "Host entry into the same reap loop as serve_completions(). The kernel "
      "waiter copies every ready completion, then every participant pulls "
      "one copy and runs the callback. With no service thread this call is "
-     "the only participant: the receive slot stays WAITING until it "
-     "returns, so a service thread cannot start. "
+     "the only participant and the receive slot is WAITING. A service "
+     "thread may start during the call and the slot becomes DELIVERING. "
      "A positive timeout is the longest this call may block waiting. "
      "Callback delivery is outside that bound, so the call can run "
      "longer than the timeout. It may also return sooner. "

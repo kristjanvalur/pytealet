@@ -63,8 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   One ``break_wait()`` latch covers ``wait()`` and ``poll()``. The call
   that sees it clears the latch on the way out, including a zero timeout.
 - ``wait()`` competes with ``serve_completions()`` for the harvest
-  and runs callbacks. With no service thread it is the sole reaper, and
-  ``serve_completions()`` cannot start until the call returns. A positive
+  and runs callbacks. With no service thread it is the sole reaper.
+  A ``serve_completions()`` thread may start during that call; the
+  ring is then running. The thread already inside ``wait()`` or
+  ``poll()`` still raises ``RuntimeError``. A positive
   timeout on ``wait()`` or ``poll()`` is the longest that call may block
   waiting. Callback delivery sits outside that bound, so ``wait()`` can
   run longer than the timeout. Either call may return sooner. ``wait(0)``
@@ -74,7 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   creating thread sets that leave flag when the thread is already inside
   ``wait()``. Before the call, and while another thread is the
   waiter, it still does nothing. A call from any other thread sets the
-  same flag. ``stop_serving()`` stops workers only. Blocking sleeps are 100ms
+  same flag. ``stop_serving()`` does not end a sole ``wait()``. Once a
+  service thread has joined, that ``wait()`` returns too. Blocking sleeps are 100ms
   slices, so ``SIGINT`` raises ``KeyboardInterrupt``. A handler that
   returns does not end the call.
 
@@ -118,11 +121,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ``wait()`` returns ``None``. ``break_wait`` and the timeout are the
   same return. A signal handler that raises still propagates.
 - ``wait()`` is the service reap loop even when no worker is
-  running. The caller is then the sole reaper and holds the receive
-  slot until it returns. Sleeps are capped at 100ms so a signal can
+  running. The caller is then the sole reaper. A
+  ``serve_completions()`` thread may join during that call and the
+  ring reports running. The thread already inside the park raises
+  ``RuntimeError``. Sleeps are capped at 100ms so a signal can
   be checked between them. ``break_wait()`` from the creating thread
   sets the leave flag once that thread is inside ``wait()``.
-  ``stop_serving()`` does not end that call.
+  ``stop_serving()`` does not end a sole ``wait()``. Once a service
+  thread has joined, that call sets the leave flag, so the ``wait()``
+  returns too.
 - ``serve_completions()`` checks pending signals when a kernel wait
   returns without a completion. On a worker thread that does nothing.
   On the main thread ``SIGINT`` raises ``KeyboardInterrupt``. A service

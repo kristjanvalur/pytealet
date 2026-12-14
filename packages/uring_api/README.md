@@ -886,7 +886,9 @@ before that other thread parks. Honouring the call only once a waiter is
 already inside the kernel would drop the early wake. Assigning
 `ring.skip_owner_break_wait` raises `AttributeError`. `stop_serving()`
 asks the workers to quit and posts its NOP from the creating thread. A
-sole `wait()` does not watch that call.
+sole `wait()` with no service thread does not watch that call. Once a
+service thread has joined, the same call sets the leave flag, so that
+`wait()` returns too.
 
 An enter the kernel rejects is `OSError` on that worker. `poll()` does
 not publish. A host that only polls calls `submit()`. Which sleep
@@ -895,8 +897,8 @@ publishes is [Auto-submit](docs/AUTO_SUBMIT.md).
 `wait()` is the host's entry into the same reap loop as
 `serve_completions()`. While workers are running the caller competes
 for the harvest and runs callbacks. With no service thread it is the
-sole reaper, and the receive slot stays held so a service thread
-cannot start until the call returns. A positive timeout is the longest
+sole reaper. A service thread may start during that call and the ring
+is then running. A second `wait()` still cannot. A positive timeout is the longest
 the call may block waiting. Callback delivery sits outside that bound,
 so the call can run longer than the timeout. It may also return sooner.
 `wait(0)` does not block: it peeks while the completion queue has
