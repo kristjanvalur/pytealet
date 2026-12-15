@@ -363,6 +363,16 @@ static PyObject *UringApiRing_get_running(UringApiRing *self, void *closure) {
     Py_RETURN_FALSE;
 }
 
+static PyObject *UringApiRing_get_server_count(UringApiRing *self, void *closure) {
+    unsigned int count;
+
+    (void)closure;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    count = self->delivery_active_workers;
+    Py_END_CRITICAL_SECTION();
+    return PyLong_FromUnsignedLong(count);
+}
+
 static PyObject *UringApiRing_pending_count(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     return PyLong_FromUnsignedLong(ring_pending_count(self));
 }
@@ -1011,6 +1021,8 @@ static PyGetSetDef UringApiRing_getset[] = {
     {"closed", (getter)UringApiRing_get_closed, NULL, NULL, NULL},
     {"running", (getter)UringApiRing_get_running, NULL,
      "True while wait(), poll(), or serve_completions() is inside.", NULL},
+    {"server_count", (getter)UringApiRing_get_server_count, NULL,
+     "How many serve_completions() calls are inside. wait() and poll() are not counted.", NULL},
     {"driver_waiting", (getter)UringApiRing_get_driver_waiting, NULL,
      "True while the host is inside wait() or a note_driver_waiting span.", NULL},
     {"driver_blocks", (getter)UringApiRing_get_driver_blocks, NULL,

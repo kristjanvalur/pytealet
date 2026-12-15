@@ -900,7 +900,11 @@ publishes is [Auto-submit](docs/AUTO_SUBMIT.md).
 for the harvest and runs callbacks. With no service thread it is the
 sole reaper. `Ring.running` is true for the whole call, and for
 `poll()` the same way. It stays true while a service thread is inside
-`serve_completions()`. A service thread may start during the call.
+`serve_completions()`. `Ring.server_count` is how many of those calls
+are inside. Wait until it matches the threads you started before
+`stop_serving()`: the flag drops when the last one already inside
+returns, and a thread that has not entered yet would then stay in the
+loop. A service thread may start during the call.
 A second `wait()` still cannot. A callback must not
 call `wait()`, `poll()`, or `serve_completions()`. A positive timeout is the longest
 the call may block waiting. Callback delivery sits outside that bound,

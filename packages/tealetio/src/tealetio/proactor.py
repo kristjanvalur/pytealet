@@ -2961,14 +2961,23 @@ class UringProactor(ProactorBase):
             return
 
     def _wait_until_service_started(self) -> None:
+        """Wait until every service thread is inside serve_completions().
+
+        running becomes true when the first one enters. stop_serving() then
+        lets that one exit and clears the stop flag, and a thread that has
+        not entered yet blocks in serve_completions() forever. close() joins
+        those threads.
+        """
+
+        need = len(self._service_threads)
         deadline = time.monotonic() + 1.0
         while (
-            not self._ring.running
+            self._ring.server_count < need
             and any(thread.is_alive() for thread in self._service_threads)
             and time.monotonic() < deadline
         ):
             time.sleep(0.001)
-        if not self._ring.running:
+        if self._ring.server_count < need:
             raise RuntimeError("uring completion service failed to start")
 
     @property

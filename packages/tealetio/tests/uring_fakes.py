@@ -447,6 +447,11 @@ class _FakeUringRing:
             if last:
                 self._stop_serving_event.clear()
 
+    @property
+    def server_count(self) -> int:
+        with self._cq_lock:
+            return self._serving
+
     def stop_serving(self) -> None:
         self._stop_serving_event.set()
         # wake park so workers observe stop without waiting out the timeout

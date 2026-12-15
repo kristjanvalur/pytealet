@@ -143,6 +143,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The stop flag drops when the last ``serve_completions()`` returns, so
   the next call stays in the loop. A stop while no server is inside stays
   set until one ``serve_completions()`` sees it and returns.
+  ``Ring.server_count`` is how many ``serve_completions()`` calls are
+  inside. Wait for every server to enter before ``stop_serving()``, or a
+  thread that has not entered yet stays in the loop after the flag drops.
 - ``serve_completions()`` checks pending signals when a kernel wait
   returns without a completion. On a worker thread that does nothing.
   On the main thread ``SIGINT`` raises ``KeyboardInterrupt``. A service

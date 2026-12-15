@@ -705,12 +705,10 @@ def test_ring_rejects_concurrent_wait_when_available():
     require_uring()
 
     with uring_api.Ring() as ring:
-        started = threading.Event()
         results: list[object] = []
         errors: list[BaseException] = []
 
         def wait_in_thread():
-            started.set()
             try:
                 results.append(wait_batch(ring, 10.0))
             except BaseException as exc:  # pragma: no cover - reported below
@@ -718,17 +716,11 @@ def test_ring_rejects_concurrent_wait_when_available():
 
         thread = threading.Thread(target=wait_in_thread)
         thread.start()
-        assert started.wait(1.0)
-
-        for _ in range(10000):
-            try:
-                completion = wait_one(ring, 0)
-            except RuntimeError as exc:
-                assert "another wait is already active" in str(exc)
-                break
-            assert completion is None
-        else:
-            pytest.fail("concurrent wait was not rejected")
+        # started before wait() enters is too early: a free-threaded
+        # caller can finish a spin of wait(0) before wait_in_loop is set.
+        wait_until_running(ring)
+        with pytest.raises(RuntimeError, match="another wait is already active"):
+            wait_one(ring, 0)
 
         break_wait_from_other_thread(ring)
         thread.join(1.0)
