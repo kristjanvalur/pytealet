@@ -77,8 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   creating thread sets that leave flag when the thread is already inside
   ``wait()``. Before the call, and while another thread is the
   waiter, it still does nothing. A call from any other thread sets the
-  same flag. ``stop_serving()`` does not end a sole ``wait()``. Once a
-  service thread has joined, that ``wait()`` returns too. Blocking sleeps are 100ms
+  same flag. ``stop_serving()`` does not end ``wait()`` or ``poll()``,
+  including after a service thread has joined. Those calls leave on
+  ``break_wait()`` or their deadline. Blocking sleeps are 100ms
   slices, so ``SIGINT`` raises ``KeyboardInterrupt``. A handler that
   returns does not end the call.
 
@@ -129,9 +130,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``RuntimeError``. Sleeps are capped at 100ms so a signal can
   be checked between them. ``break_wait()`` from the creating thread
   sets the leave flag once that thread is inside ``wait()``.
-  ``stop_serving()`` does not end a sole ``wait()``. Once a service
-  thread has joined, that call sets the leave flag, so the ``wait()``
-  returns too.
+  ``stop_serving()`` stops workers and posts a wake NOP. It does not
+  set the leave flag. ``wait()`` and ``poll()`` ignore it because that
+  stack slices its own sleeps and leaves on ``break_wait()`` or the
+  deadline, whether or not a service thread has joined.
 - ``serve_completions()`` checks pending signals when a kernel wait
   returns without a completion. On a worker thread that does nothing.
   On the main thread ``SIGINT`` raises ``KeyboardInterrupt``. A service

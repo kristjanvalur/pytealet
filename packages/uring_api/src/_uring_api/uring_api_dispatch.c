@@ -251,13 +251,57 @@ static int consume_cqe(UringApiRing *self, struct io_uring_cqe *cqe, UringApiSta
     return CQE_TAKE_READY;
 }
 
+/* Best-effort internal NOP. No Completion: tagged wake user_data.
+ * Does not set wait_leave. SQ full and submit errors are ignored:
+ * a real CQE arrives soon enough. an owner NOP counts with
+ * submit()/wait(); a worker NOP does not. */
+static void submit_wake_nop(UringApiRing *self) {
+    struct io_uring_sqe *sqe;
+    int from_owner;
+    unsigned char saved_kind = 0;
+    int open;
+
+    /* dealloc calls stop_delivery after a failed init. that ValueError
+     * is still set. do not clear it, and do not enter. */
+    Py_BEGIN_CRITICAL_SECTION(self);
+    open = self->initialized;
+    Py_END_CRITICAL_SECTION();
+    if (!open) {
+        return;
+    }
+
+    from_owner = break_wait_from_owner_thread(self);
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (ring_check_open(self) < 0) {
+        PyErr_Clear();
+    } else {
+        if (!from_owner) {
+            saved_kind = ring_submit_kind_push(self, URING_API_SUBMIT_WORKER);
+        }
+        /* a full SQ enters to take the slot. a shortfall or a
+         * submit error skips the NOP. */
+        if (get_sqe_try(self, NULL, &sqe) != 1) {
+            PyErr_Clear();
+        } else {
+            io_uring_prep_nop(sqe);
+            io_uring_sqe_set_data64(sqe, URING_API_WAKE_USER_DATA);
+            if (ring_flush_pending(self, NULL) < 0) {
+                PyErr_Clear();
+            }
+        }
+        if (!from_owner) {
+            ring_submit_kind_pop(self, saved_kind);
+        }
+    }
+    Py_END_CRITICAL_SECTION();
+}
+
 /*
- * Wake entry point:
+ * Wake entry point for break_wait:
  * - one sticky leave for wait() or poll(), plus a broadcast for anyone
  *   blocked on the copy queue. the flag sticks if that call has not
  *   entered the loop yet
  * - best-effort internal NOP when that call is inside io_uring_enter
- *   (or force_nop, for stop_serving)
  *
  * A service worker blocked in the kernel is not NOP'd: the host leaves
  * via the flag and the broadcast. wait() and poll() share the enter
@@ -266,9 +310,11 @@ static int consume_cqe(UringApiRing *self, struct io_uring_cqe *cqe, UringApiSta
  * later call. When the SQ is full, NOP failure is ignored: a real CQE
  * will arrive soon enough. The owner skip returns before the latch,
  * unless that thread is already inside wait() or poll().
+ * stop_serving does not come through here. it always posts this NOP
+ * and does not set this latch. the host ignores that call because
+ * its stack is as_wait, the same way it slices.
  */
-int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
-    struct io_uring_sqe *sqe;
+int UringApiRing_break_wait_impl(UringApiRing *self) {
     int fatal = 0;
     int skip_owner = 0;
     int need_nop;
@@ -293,7 +339,7 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
      * another thread has to see it. while the owner is already inside
      * wait(), the same call sets the leave flag: that thread is
      * the waiter, and the flag is what ends this call. */
-    if (!force_nop && skip_owner && break_wait_from_owner_thread(self)) {
+    if (skip_owner && break_wait_from_owner_thread(self)) {
         int inside_wait = 0;
 
         Py_BEGIN_CRITICAL_SECTION(self);
@@ -304,57 +350,23 @@ int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop) {
         }
     }
 
-    /* stop_serving (force_nop) must kick whoever is blocked in wait_cqe.
-     * a normal break_wait NOPs when wait_in_enter is set. wait() and
-     * poll() share that mark. a service worker is not. the leave flag
-     * makes the next wait() return, and the broadcast wakes a
-     * participant waiting on a copy. */
+    /* NOP when wait_in_enter is set. wait() and poll() share that
+     * mark. a service worker is not. the leave flag makes the next
+     * wait() return, and the broadcast wakes a participant waiting
+     * on a copy. */
     pthread_mutex_lock(&self->cqe_mu);
     self->wait_leave = 1;
-    need_nop = force_nop || self->wait_in_enter;
+    need_nop = self->wait_in_enter;
     pthread_cond_broadcast(&self->cqe_cv);
     pthread_mutex_unlock(&self->cqe_mu);
-    if (!need_nop) {
-        return 0;
+    if (need_nop) {
+        submit_wake_nop(self);
     }
-
-    /* best-effort NOP for wait() reapers; no Completion — tagged wake user_data (…01).
-     * SQ full / submit errors ignored (a real CQE will arrive soon enough).
-     * an owner NOP counts with submit()/wait(); a worker NOP does not. */
-    {
-        int from_owner = break_wait_from_owner_thread(self);
-        unsigned char saved_kind = 0;
-
-        Py_BEGIN_CRITICAL_SECTION(self);
-        if (ring_check_open(self) < 0) {
-            PyErr_Clear();
-        } else {
-            if (!from_owner) {
-                saved_kind = ring_submit_kind_push(self, URING_API_SUBMIT_WORKER);
-            }
-            /* a full SQ enters to take the slot. a shortfall or a
-             * submit error skips the NOP. */
-            if (get_sqe_try(self, NULL, &sqe) != 1) {
-                PyErr_Clear();
-            } else {
-                io_uring_prep_nop(sqe);
-                io_uring_sqe_set_data64(sqe, URING_API_WAKE_USER_DATA);
-                if (ring_flush_pending(self, NULL) < 0) {
-                    PyErr_Clear();
-                }
-            }
-            if (!from_owner) {
-                ring_submit_kind_pop(self, saved_kind);
-            }
-        }
-        Py_END_CRITICAL_SECTION();
-    }
-
     return 0;
 }
 
 PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
-    if (UringApiRing_break_wait_impl(self, 0) < 0) {
+    if (UringApiRing_break_wait_impl(self) < 0) {
         return NULL;
     }
     Py_RETURN_NONE;
@@ -416,10 +428,7 @@ PyObject *UringApiRing_get_driver_blocks(UringApiRing *self, void *Py_UNUSED(clo
 }
 
 int UringApiRing_stop_delivery(UringApiRing *self) {
-    bool running;
-
     Py_BEGIN_CRITICAL_SECTION(self);
-    running = delivery_is_running_locked(self);
     self->delivery_stop_requested = true;
     Py_END_CRITICAL_SECTION();
 
@@ -429,16 +438,13 @@ int UringApiRing_stop_delivery(UringApiRing *self) {
     pthread_mutex_unlock(&self->cqe_mu);
     Py_END_ALLOW_THREADS;
 
-    /* workers only. a sole wait() is the main thread, and it leaves
-     * on break_wait, not on this call. */
-    if (!running) {
-        return 0;
-    }
-
-    /* force NOP: the unique kernel waiter may be blocked in io_uring_wait_cqe */
-    if (UringApiRing_break_wait_impl(self, 1) < 0) {
-        return -1;
-    }
+    /* three wakes, no look at who is asleep. the flag is what a
+     * worker reads. the broadcast covers a condvar sleep. the NOP
+     * covers io_uring_wait_cqe, which does not watch the condvar.
+     * the wake CQE is discarded. wait() and poll() ignore the flag
+     * because their stack is as_wait: they leave on the latch or
+     * the deadline, the same way they slice. */
+    submit_wake_nop(self);
     return 0;
 }
 
@@ -1626,8 +1632,10 @@ static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int ke
  * as_wait is that host participant. reap_only is poll(): leave when a
  * copy is queued, without a callback and without publishing. That
  * sleep stays in the awake count.
- * It leaves on its deadline or on the sticky leave flag. With no service
- * thread it is the only participant. Its condvar wait is one sleep.
+ * It leaves on its deadline or on the sticky leave flag. stop_serving
+ * does not set that flag: this stack ignores it, the same way it
+ * slices. With no service thread it is the only participant. Its
+ * condvar wait is one sleep.
  * Signal checks slice that sleep to 100ms and the awake count stays down
  * across the slices. Its kernel sleeps are 100ms too, so a handler runs
  * even when the enter does not return EINTR. A worker blocks in

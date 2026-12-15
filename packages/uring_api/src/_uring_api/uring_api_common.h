@@ -310,8 +310,10 @@ struct UringApiRing {
      * not a service worker. with no other participant this thread is
      * the reaper. wait_leave is the one break_wait latch. it ends
      * whichever of those calls is in the loop, or the next one if that
-     * call has not entered yet. the call that sees it clears the latch
-     * on the way out, including a zero timeout. it does not stick for
+     * call has not entered yet. stop_serving does not set it. the host
+     * stack leaves on the latch or its deadline, not on the stop flag.
+     * the call that sees it clears the latch on the way out, including
+     * a zero timeout. it does not stick for
      * a later call. wait_in_enter is 1 while that call is inside
      * io_uring_enter. break_wait posts a wake NOP for that enter. */
     int wait_in_loop;

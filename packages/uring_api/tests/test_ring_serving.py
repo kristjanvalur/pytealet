@@ -416,7 +416,7 @@ def test_stop_serving_does_not_end_a_sole_wait():
 
 
 def test_serve_completions_joins_an_active_wait():
-    """Another thread may serve during wait(). The ring is then running."""
+    """Another thread may serve during wait(). stop_serving does not end it."""
 
     require_uring()
 
@@ -457,11 +457,16 @@ def test_serve_completions_joins_an_active_wait():
             assert delivered.wait(1.0)
             assert bytes(buf) == b"ping"
 
-            ring.stop_serving()
-            worker.join(1.0)
-            parked.join(1.0)
-            assert errors == []
-            assert worker.is_alive() is False
+            try:
+                ring.stop_serving()
+                worker.join(1.0)
+                assert errors == []
+                assert worker.is_alive() is False
+                assert parked.is_alive() is True
+            finally:
+                if parked.is_alive():
+                    break_wait_from_other_thread(ring)
+                parked.join(1.0)
             assert parked.is_alive() is False
             assert holder == [None]
             assert ring.running is False

@@ -168,7 +168,7 @@ int UringApiCapi_RingBreakWait(PyObject *ring) {
     if (!ring_type_check(ring)) {
         return -1;
     }
-    return UringApiRing_break_wait_impl((UringApiRing *)ring, 0);
+    return UringApiRing_break_wait_impl((UringApiRing *)ring);
 }
 
 PyObject *UringApiCapi_RingWait(PyObject *ring, double timeout) {

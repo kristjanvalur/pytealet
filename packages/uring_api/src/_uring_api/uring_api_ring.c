@@ -694,7 +694,9 @@ static PyMethodDef UringApiRing_methods[] = {
      "returns without a completion checks pending signals. On a worker "
      "thread that does nothing. On the main thread SIGINT raises "
      "KeyboardInterrupt."},
-    {"stop_serving", (PyCFunction)UringApiRing_stop_serving, METH_NOARGS, "Ask completion workers to stop."},
+    {"stop_serving", (PyCFunction)UringApiRing_stop_serving, METH_NOARGS,
+     "Ask completion workers to stop. Posts a NOP so a worker blocked in the kernel can exit. "
+     "Does not end wait() or poll(): those calls leave on break_wait or their deadline."},
     {"reset_serving", (PyCFunction)UringApiRing_reset_serving, METH_NOARGS, "Clear the completion service stop flag."},
     {"create_buf_group", _PyCFunction_CAST(UringApiRing_create_buf_group), URING_API_METH_KEYWORDS,
      "Create a provided-buffer group for multishot receive operations."},
@@ -947,8 +949,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "looks at queued work before it parks. A call from any other thread sets "
      "the same leave flag. Ring(skip_owner_break_wait=False) keeps the latch, "
      "including a call that arrives before another thread parks. stop_serving posts a "
-     "NOP to kick a worker blocked in the kernel. It does not end a sole "
-     "wait(). NOP failure still succeeds after signalling."},
+     "NOP to kick a worker blocked in the kernel. It does not set this latch, so "
+     "wait() and poll() keep going. NOP failure still succeeds after signalling."},
     {"note_driver_waiting", (PyCFunction)UringApiRing_note_driver_waiting, METH_O,
      "True or False. The host calls True before the submit that precedes a blocking "
      "wait(), and False after that wait returns. Nested with the mark wait() "
@@ -1014,7 +1016,8 @@ static PyGetSetDef UringApiRing_getset[] = {
      "created the ring does nothing unless that thread is already inside wait(). "
      "It looks at queued work before it parks. Pass false when another thread will wait() "
      "and this thread must arm that wake before the other thread parks. The "
-     "latch sticks if it arrives first. stop_serving still posts a NOP for a worker.",
+     "latch sticks if it arrives first. stop_serving still posts a NOP for a worker. "
+     "It does not set the leave flag.",
      NULL},
     {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},
     {"exception_handler", (getter)UringApiRing_get_exception_handler, (setter)UringApiRing_set_exception_handler, NULL,

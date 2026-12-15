@@ -370,8 +370,11 @@ Keep these when changing the loop.
   the main thread the check does nothing.
 - `break_wait()` posts its NOP only when `wait_in_enter` is set. A NOP the
   kernel rejects is cleared, and `break_wait()` does not raise. A service
-  worker blocked in the kernel is not NOP'd. `stop_serving()` forces a NOP
-  so that worker can exit, and it does not end a sole `wait()`.
+  worker blocked in the kernel is not NOP'd by that call. `stop_serving()`
+  always posts the same NOP, so a worker blocked in the kernel can exit,
+  and it does not set `wait_leave`. A `wait()` or `poll()` ignores the stop
+  flag because that stack is the host participant, the same way those
+  sleeps are sliced to 100ms.
 - A delivery-callback exception invokes `exception_handler` when set. A
   handler failure, or no handler, propagates from `serve_completions()` and
   stops only that worker. A user `prepare` that raises inside the callback
