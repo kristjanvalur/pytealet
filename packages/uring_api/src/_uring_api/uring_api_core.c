@@ -398,7 +398,7 @@ void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {
     Py_END_CRITICAL_SECTION();
 }
 
-bool delivery_is_running_locked(UringApiRing *self) { return self->receive_state == URING_API_RECEIVE_DELIVERING; }
+bool delivery_is_running_locked(UringApiRing *self) { return self->delivery_active_workers > 0; }
 
 int delivery_check_not_running(UringApiRing *self) {
     int ret = 0;
@@ -416,11 +416,6 @@ void delivery_mark_exited(UringApiRing *self) {
     Py_BEGIN_CRITICAL_SECTION(self);
     if (self->delivery_active_workers > 0) {
         self->delivery_active_workers--;
-    }
-    if (self->delivery_active_workers == 0 && self->receive_state == URING_API_RECEIVE_DELIVERING) {
-        /* the host is still in the reap loop. WAITING keeps a second wait
-         * out. a service thread may upgrade that slot to DELIVERING. */
-        self->receive_state = self->wait_in_loop ? URING_API_RECEIVE_WAITING : URING_API_RECEIVE_IDLE;
     }
     Py_END_CRITICAL_SECTION();
 }

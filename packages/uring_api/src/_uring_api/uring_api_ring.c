@@ -167,7 +167,6 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         }
     }
     if (!failed) {
-        self->receive_state = URING_API_RECEIVE_IDLE;
         self->delivery_stop_requested = false;
         self->delivery_active_workers = 0;
         self->next_buf_group = 1;
@@ -295,7 +294,6 @@ PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
         }
     }
     if (!failed) {
-        self->receive_state = URING_API_RECEIVE_IDLE;
         self->delivery_stop_requested = false;
         self->delivery_active_workers = 0;
         self->next_buf_group = 1;
@@ -353,7 +351,13 @@ static PyObject *UringApiRing_get_closed(UringApiRing *self, void *closure) {
 }
 
 static PyObject *UringApiRing_get_running(UringApiRing *self, void *closure) {
-    if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
+    int running;
+
+    (void)closure;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    running = self->wait_in_loop || self->delivery_active_workers > 0;
+    Py_END_CRITICAL_SECTION();
+    if (running) {
         Py_RETURN_TRUE;
     }
     Py_RETURN_FALSE;
@@ -688,8 +692,9 @@ static PyMethodDef UringApiRing_methods[] = {
      "publishes SQEs already in the queue."},
     {"serve_completions", (PyCFunction)UringApiRing_serve_completions, METH_NOARGS,
      "Serve completions until stop_serving is called. May start while "
-     "wait() or poll() is already in the loop: the ring is then running, "
-     "and this thread joins that reap. A callback must not call wait, "
+     "wait() or poll() is already in the loop and joins that reap. "
+     "The ring is running while this call, wait(), or poll() is inside. "
+     "A callback must not call wait, "
      "poll, or serve_completions; that raises RuntimeError. A kernel wait that "
      "returns without a completion checks pending signals. On a worker "
      "thread that does nothing. On the main thread SIGINT raises "
@@ -974,8 +979,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "Host entry into the same reap loop as serve_completions(). The kernel "
      "waiter copies every ready completion, then every participant pulls "
      "one copy and runs the callback. With no service thread this call is "
-     "the only participant and the receive slot is WAITING. A service "
-     "thread may start during the call and the slot becomes DELIVERING. "
+     "the only participant. The ring is running for the whole call. A "
+     "service thread may start during it. "
      "A positive timeout is the longest this call may block waiting. "
      "Callback delivery is outside that bound, so the call can run "
      "longer than the timeout. It may also return sooner. "
@@ -1004,7 +1009,8 @@ static PyGetSetDef UringApiRing_getset[] = {
     {"sq_entries", (getter)UringApiRing_get_sq_entries, NULL, NULL, NULL},
     {"cq_entries", (getter)UringApiRing_get_cq_entries, NULL, NULL, NULL},
     {"closed", (getter)UringApiRing_get_closed, NULL, NULL, NULL},
-    {"running", (getter)UringApiRing_get_running, NULL, NULL, NULL},
+    {"running", (getter)UringApiRing_get_running, NULL,
+     "True while wait(), poll(), or serve_completions() is inside.", NULL},
     {"driver_waiting", (getter)UringApiRing_get_driver_waiting, NULL,
      "True while the host is inside wait() or a note_driver_waiting span.", NULL},
     {"driver_blocks", (getter)UringApiRing_get_driver_blocks, NULL,

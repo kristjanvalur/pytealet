@@ -64,8 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that sees it clears the latch on the way out, including a zero timeout.
 - ``wait()`` competes with ``serve_completions()`` for the harvest
   and runs callbacks. With no service thread it is the sole reaper.
-  A ``serve_completions()`` thread may start during that call; the
-  ring is then running. A callback must not call ``wait()``,
+  ``Ring.running`` is true for the whole call, and for ``poll()``.
+  It stays true while a ``serve_completions()`` thread is inside.
+  A service thread may start during the call. A callback must not call ``wait()``,
   ``poll()``, or ``serve_completions()``; that re-entry raises
   ``RuntimeError``. A positive
   timeout on ``wait()`` or ``poll()`` is the longest that call may block
@@ -124,8 +125,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same return. A signal handler that raises still propagates.
 - ``wait()`` is the service reap loop even when no worker is
   running. The caller is then the sole reaper. A
-  ``serve_completions()`` thread may join during that call and the
-  ring reports running. A callback must not call ``wait()``,
+  ``serve_completions()`` thread may join during that call.
+  ``Ring.running`` is true while ``wait()``, ``poll()``, or
+  ``serve_completions()`` is inside. A callback must not call ``wait()``,
   ``poll()``, or ``serve_completions()``; that re-entry raises
   ``RuntimeError``. Sleeps are capped at 100ms so a signal can
   be checked between them. ``break_wait()`` from the creating thread

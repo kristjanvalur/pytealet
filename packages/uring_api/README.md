@@ -898,8 +898,10 @@ publishes is [Auto-submit](docs/AUTO_SUBMIT.md).
 `wait()` is the host's entry into the same reap loop as
 `serve_completions()`. While workers are running the caller competes
 for the harvest and runs callbacks. With no service thread it is the
-sole reaper. A service thread may start during that call and the ring
-is then running. A second `wait()` still cannot. A callback must not
+sole reaper. `Ring.running` is true for the whole call, and for
+`poll()` the same way. It stays true while a service thread is inside
+`serve_completions()`. A service thread may start during the call.
+A second `wait()` still cannot. A callback must not
 call `wait()`, `poll()`, or `serve_completions()`. A positive timeout is the longest
 the call may block waiting. Callback delivery sits outside that bound,
 so the call can run longer than the timeout. It may also return sooner.

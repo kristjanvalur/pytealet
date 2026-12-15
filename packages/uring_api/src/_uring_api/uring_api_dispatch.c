@@ -722,8 +722,8 @@ static void wait_loop_mark(UringApiRing *self) {
     }
 }
 
-/* Drop the sticky leave from this wait() or poll(). Also clears
- * wait_in_loop and, when no service worker remains, the receive slot. */
+/* Drop the sticky leave from this wait() or poll(), and clear
+ * wait_in_loop. */
 static void wait_participant_end(UringApiRing *self) {
     pthread_mutex_lock(&self->cqe_mu);
     self->wait_leave = 0;
@@ -731,9 +731,6 @@ static void wait_participant_end(UringApiRing *self) {
     Py_BEGIN_CRITICAL_SECTION(self);
     self->wait_in_loop = 0;
     self->owner_in_wait = 0;
-    if (self->delivery_active_workers == 0) {
-        self->receive_state = URING_API_RECEIVE_IDLE;
-    }
     Py_END_CRITICAL_SECTION();
 }
 
@@ -741,7 +738,7 @@ static bool delivery_should_stop(UringApiRing *self) {
     bool stop;
 
     Py_BEGIN_CRITICAL_SECTION(self);
-    stop = self->delivery_stop_requested || self->receive_state != URING_API_RECEIVE_DELIVERING || !self->initialized;
+    stop = self->delivery_stop_requested || !self->initialized;
     Py_END_CRITICAL_SECTION();
     return stop;
 }
@@ -1813,16 +1810,10 @@ static int host_reap_enter(UringApiRing *self) {
     } else if (self->wait_in_loop) {
         PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
         failed = 1;
-    } else if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
-        wait_loop_mark(self);
-    } else if (self->receive_state != URING_API_RECEIVE_IDLE) {
-        PyErr_SetString(PyExc_RuntimeError, "another wait is already active");
-        failed = 1;
     } else {
-        /* no workers yet. a service thread on another thread may
-         * upgrade this to DELIVERING. wait_in_loop refuses a second
-         * host. same-thread re-entry is reap_tls_enter, not this state. */
-        self->receive_state = URING_API_RECEIVE_WAITING;
+        /* workers may already be in the loop. this host joins them.
+         * wait_in_loop refuses a second host. same-thread re-entry is
+         * reap_tls_enter. */
         wait_loop_mark(self);
     }
     Py_END_CRITICAL_SECTION();
@@ -1830,9 +1821,8 @@ static int host_reap_enter(UringApiRing *self) {
 }
 
 /* Host joins the reap loop. While workers are running it competes.
- * With no service thread the receive slot becomes WAITING. A
- * serve_completions on another thread upgrades that to DELIVERING
- * and joins this loop. The driving-thread slot is the initial cqe_unblocked and is not
+ * With no service thread it is the sole reaper. A serve_completions
+ * on another thread may join this loop. The driving-thread slot is the initial cqe_unblocked and is not
  * added again. A blocking call drops min_sleeping to 0 before the
  * first sleep. A zero timeout does not. Sleeps inside the loop
  * publish when they land on that floor. A positive timeout is the
@@ -1902,9 +1892,7 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
         PyErr_SetString(PyExc_RuntimeError, "ring is closed");
         failed = true;
     } else {
-        /* IDLE, WAITING, or already DELIVERING. a host park stays in
-         * the loop; this worker is why the slot is DELIVERING. */
-        self->receive_state = URING_API_RECEIVE_DELIVERING;
+        /* a host park may already be in the loop. this worker joins it. */
         self->delivery_active_workers++;
     }
     Py_END_CRITICAL_SECTION();

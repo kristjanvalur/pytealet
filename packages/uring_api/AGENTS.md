@@ -351,18 +351,16 @@ that loop is `docs/AUTO_SUBMIT.md`.
 
 Keep these when changing the loop.
 
-- A lone `wait()` or `poll()` sets `receive_state` to `WAITING`.
-  `serve_completions()` on another thread may start during that call
-  and sets `DELIVERING`. When the last worker leaves and the host is
-  still inside, the slot returns to `WAITING`. A second `wait()` or
-  `poll()` is refused while `wait_in_loop` is set. Same-thread
+- `Ring.running` is true while `wait()`, `poll()`, or
+  `serve_completions()` is inside. That is `wait_in_loop` or
+  `delivery_active_workers`. `close()` refuses either.
+  `reset_serving()` refuses only while a service thread is inside.
+  The callback setter does not. A change while `wait()`, `poll()`,
+  or `serve_completions()` is inside is undefined. A second `wait()`
+  or `poll()` is refused while `wait_in_loop` is set. Same-thread
   re-entry of `wait()`, `poll()`, or `serve_completions()` from a
   callback is a thread-local flag: it raises `RuntimeError`. Join
   worker threads and call `stop_serving()` before `close()`.
-- Set `Ring.callback` or the C ring callback before `wait()` or
-  `serve_completions()`. A change while either call is active is
-  undefined. Delivery snapshots the pointer at entry and does not
-  re-read it. The setter does not reject the change.
 - Host sleeps are 100ms slices because `pthread_cond_wait` does not return
   `EINTR`. A service thread must not slice: a 100ms return would publish
   again whenever it was the last thread awake. `io_uring_wait_cqe` does

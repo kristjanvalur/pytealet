@@ -435,7 +435,7 @@ def test_serve_completions_joins_an_active_wait():
             parked = threading.Thread(target=lambda: holder.append(ring.wait(5.0)))
             parked.start()
             _wait_driver(ring)
-            assert ring.running is False
+            assert ring.running is True
 
             errors: list[BaseException] = []
 
@@ -447,7 +447,6 @@ def test_serve_completions_joins_an_active_wait():
 
             worker = threading.Thread(target=run_worker)
             worker.start()
-            wait_until_running(ring)
             assert parked.is_alive()
 
             buf = bytearray(4)

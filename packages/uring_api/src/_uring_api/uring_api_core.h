@@ -136,6 +136,9 @@ unsigned ring_sq_to_publish(UringApiRing *self);
 int ring_sqpoll_drain_published(UringApiRing *self);
 /* Copy Ring.stats() counters. cqe may be a completion ahead of the rest. */
 void ring_read_stats(UringApiRing *self, UringApiRingStats *out);
+/* Caller holds the ring critical section. True when a service thread
+ * is inside serve_completions. Ring.running also counts a host
+ * wait() or poll(). */
 bool delivery_is_running_locked(UringApiRing *self);
 int delivery_check_not_running(UringApiRing *self);
 void delivery_mark_exited(UringApiRing *self);

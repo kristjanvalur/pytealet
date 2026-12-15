@@ -131,12 +131,6 @@ static inline PyObject *uring_api_xnewref_locked(UringApiMutex *mutex, PyObject 
 #endif
 
 typedef enum {
-    URING_API_RECEIVE_IDLE = 0,
-    URING_API_RECEIVE_WAITING = 1,
-    URING_API_RECEIVE_DELIVERING = 2,
-} UringApiReceiveState;
-
-typedef enum {
     URING_API_PENDING_RECV = URING_API_COMPLETION_KIND_RECV,
     URING_API_PENDING_SEND = URING_API_COMPLETION_KIND_SEND,
     URING_API_PENDING_WAKE = URING_API_COMPLETION_KIND_WAKE,
@@ -327,7 +321,6 @@ struct UringApiRing {
     UringApiMutex refcount_mutex;
     UringApiHostWait host_wait;
     unsigned int delivery_active_workers;
-    unsigned int receive_state;
     unsigned short next_buf_group;
     unsigned short *free_buf_group_ids;
     unsigned int free_buf_group_id_count;
