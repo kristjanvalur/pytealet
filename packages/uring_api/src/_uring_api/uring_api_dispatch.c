@@ -455,24 +455,6 @@ PyObject *UringApiRing_stop_serving(UringApiRing *self, PyObject *Py_UNUSED(igno
     Py_RETURN_NONE;
 }
 
-PyObject *UringApiRing_reset_serving(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
-    int failed = 0;
-
-    Py_BEGIN_CRITICAL_SECTION(self);
-    if (delivery_is_running_locked(self)) {
-        PyErr_SetString(PyExc_RuntimeError, "completion service is active");
-        failed = 1;
-    } else {
-        self->delivery_stop_requested = false;
-    }
-    Py_END_CRITICAL_SECTION();
-
-    if (failed) {
-        return NULL;
-    }
-    Py_RETURN_NONE;
-}
-
 /* negative seconds block. 0 peeks. a positive value fills *timeout. */
 int uring_api_timeout_kind_from_seconds(double seconds, struct __kernel_timespec *timeout) {
     if (seconds < 0.0) {

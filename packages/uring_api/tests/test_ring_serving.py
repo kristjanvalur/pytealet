@@ -837,7 +837,6 @@ def test_ring_serve_completions_invokes_callback_when_available():
             assert not thread.is_alive()
             assert not ring.running
 
-            ring.reset_serving()
             thread = threading.Thread(target=ring.serve_completions)
             thread.start()
             wait_until_running(ring)
@@ -1792,7 +1791,8 @@ def test_ring_wait_without_ring_callback_peeks():
     with uring_api.Ring() as ring:
         assert ring.wait(0) is None
 
-def test_ring_reset_serving_clears_stop_flag_when_available():
+def test_idle_stop_clears_when_the_next_serve_returns():
+    """A stop with no server inside sticks until one serve_completions sees it and leaves."""
     require_uring()
 
     with uring_api.Ring() as ring:
@@ -1806,7 +1806,6 @@ def test_ring_reset_serving_clears_stop_flag_when_available():
         ring.stop_serving()
         ring.serve_completions()
         assert calls == 0
-        ring.reset_serving()
         thread = threading.Thread(target=ring.serve_completions)
         thread.start()
         wait_until_running(ring)

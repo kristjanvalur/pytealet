@@ -701,8 +701,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "KeyboardInterrupt."},
     {"stop_serving", (PyCFunction)UringApiRing_stop_serving, METH_NOARGS,
      "Ask completion workers to stop. Posts a NOP so a worker blocked in the kernel can exit. "
-     "Does not end wait() or poll(): those calls leave on break_wait or their deadline."},
-    {"reset_serving", (PyCFunction)UringApiRing_reset_serving, METH_NOARGS, "Clear the completion service stop flag."},
+     "Does not end wait() or poll(): those calls leave on break_wait or their deadline. "
+     "The stop flag drops when the last serve_completions returns, so a later call stays."},
     {"create_buf_group", _PyCFunction_CAST(UringApiRing_create_buf_group), URING_API_METH_KEYWORDS,
      "Create a provided-buffer group for multishot receive operations."},
     {"create_buf_view", _PyCFunction_CAST(UringApiRing_create_buf_view), URING_API_METH_KEYWORDS,

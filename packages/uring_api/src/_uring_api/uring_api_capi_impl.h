@@ -28,7 +28,6 @@ int UringApiCapi_RingSetNowaitErrorHandler(PyObject *ring, PyObject *handler);
 int UringApiCapi_RingSetCCallback(PyObject *ring, UringApi_CCompletionCallback callback, void *user_data);
 int UringApiCapi_RingServeCompletions(PyObject *ring);
 int UringApiCapi_RingStopServing(PyObject *ring);
-int UringApiCapi_RingResetServing(PyObject *ring);
 int UringApiCapi_RingSubmit(PyObject *ring, int *submitted);
 int UringApiCapi_RingAbortQueue(PyObject *ring, PyObject *completion, int *cancelled);
 int UringApiCapi_RingStats(PyObject *ring, UringApiRingStats *out);

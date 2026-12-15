@@ -240,6 +240,7 @@ class _FakeUringRing:
         self.submit_count = 0
         self.serve_count = 0
         self.stop_serving_count = 0
+        self._serving = 0
         self._stop_serving_event = threading.Event()
         self._wait_event = threading.Event()
         self._idle_event = threading.Event()
@@ -428,6 +429,7 @@ class _FakeUringRing:
         # free-threaded: += is a lost-update race without the GIL
         with self._cq_lock:
             self.serve_count += 1
+            self._serving += 1
         try:
             while not self._stop_serving_event.is_set():
                 completion = self._pop_completion()
@@ -438,16 +440,18 @@ class _FakeUringRing:
                 self._wait_event.wait(timeout=0.05)
                 self._wait_event.clear()
         finally:
+            with self._cq_lock:
+                self._serving -= 1
+                last = self._serving == 0
             self.running = False
+            if last:
+                self._stop_serving_event.clear()
 
     def stop_serving(self) -> None:
         self._stop_serving_event.set()
         # wake park so workers observe stop without waiting out the timeout
         self._wait_event.set()
         self.stop_serving_count += 1
-
-    def reset_serving(self) -> None:
-        self._stop_serving_event.clear()
 
     def break_wait(self) -> None:
         if self.closed:

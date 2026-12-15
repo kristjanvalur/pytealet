@@ -253,19 +253,6 @@ int UringApiCapi_RingStopServing(PyObject *ring) {
     return 0;
 }
 
-int UringApiCapi_RingResetServing(PyObject *ring) {
-    PyObject *result;
-    if (!ring_type_check(ring)) {
-        return -1;
-    }
-    result = UringApiRing_reset_serving((UringApiRing *)ring, NULL);
-    if (!result) {
-        return -1;
-    }
-    Py_DECREF(result);
-    return 0;
-}
-
 int UringApiCapi_RingSubmit(PyObject *ring, int *submitted) {
     UringApiRing *self;
     int count = 0;

@@ -417,6 +417,11 @@ void delivery_mark_exited(UringApiRing *self) {
     if (self->delivery_active_workers > 0) {
         self->delivery_active_workers--;
     }
+    /* the stop request is finished once nobody is left to see it.
+     * a later serve_completions stays in the loop. */
+    if (self->delivery_active_workers == 0) {
+        self->delivery_stop_requested = false;
+    }
     Py_END_CRITICAL_SECTION();
 }
 

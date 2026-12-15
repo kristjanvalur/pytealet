@@ -354,8 +354,8 @@ Keep these when changing the loop.
 - `Ring.running` is true while `wait()`, `poll()`, or
   `serve_completions()` is inside. That is `wait_in_loop` or
   `delivery_active_workers`. `close()` refuses either.
-  `reset_serving()` refuses only while a service thread is inside.
-  The callback setter does not. A change while `wait()`, `poll()`,
+  The stop flag drops when the last `serve_completions()` returns.
+  The callback setter does not refuse a change. A change while `wait()`, `poll()`,
   or `serve_completions()` is inside is undefined. A second `wait()`
   or `poll()` is refused while `wait_in_loop` is set. Same-thread
   re-entry of `wait()`, `poll()`, or `serve_completions()` from a

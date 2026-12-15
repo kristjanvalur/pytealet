@@ -80,7 +80,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waiter, it still does nothing. A call from any other thread sets the
   same flag. ``stop_serving()`` does not end ``wait()`` or ``poll()``,
   including after a service thread has joined. Those calls leave on
-  ``break_wait()`` or their deadline. Blocking sleeps are 100ms
+  ``break_wait()`` or their deadline. The stop flag drops when the last
+  ``serve_completions()`` returns, and ``reset_serving()`` is gone.
+  Blocking sleeps are 100ms
   slices, so ``SIGINT`` raises ``KeyboardInterrupt``. A handler that
   returns does not end the call.
 
@@ -136,6 +138,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   set the leave flag. ``wait()`` and ``poll()`` ignore it because that
   stack slices its own sleeps and leaves on ``break_wait()`` or the
   deadline, whether or not a service thread has joined.
+- ``reset_serving()`` is gone, and so is the C slot ``ring_reset_serving``.
+  Removing the slot shifts later capsule pointers. The ABI stays 1.
+  The stop flag drops when the last ``serve_completions()`` returns, so
+  the next call stays in the loop. A stop while no server is inside stays
+  set until one ``serve_completions()`` sees it and returns.
 - ``serve_completions()`` checks pending signals when a kernel wait
   returns without a completion. On a worker thread that does nothing.
   On the main thread ``SIGINT`` raises ``KeyboardInterrupt``. A service

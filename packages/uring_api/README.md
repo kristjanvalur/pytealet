@@ -948,8 +948,10 @@ to exit. Other threads never enter the completion queue. Under
 NOP so a worker blocked in the kernel wait can observe stop and exit.
 It does not end `wait()` or `poll()`. The caller owns the threads, so the
 caller must join them before closing the ring; `close()` and `__exit__()` raise
-while completion service is still active. `reset_serving()` clears the stop flag
-so a fresh set of workers can enter `serve_completions()` again. If a delivery
+while completion service is still active. The stop flag drops when the last
+`serve_completions()` returns, so a later call stays in the loop. A stop
+while no server is inside stays set until one `serve_completions()` sees it
+and returns. If a delivery
 callback raises, the ring invokes `exception_handler` when one is set. The handler
 receives a context dict with `message`, `exception`, `ring`, and `completion`
 (the CQE being delivered). When the handler returns normally, that worker
@@ -1034,7 +1036,7 @@ The capsule currently exposes:
     a Python `BufGroup` object; manage groups from Python until that surface is
     added (see `ROADMAP.md`);
 - `ring_set_callback()`, `ring_set_exception_handler()`, `ring_set_c_callback()`,
-    `ring_serve_completions()`, `ring_stop_serving()`, and `ring_reset_serving()`
+    `ring_serve_completions()` and `ring_stop_serving()`
     for completion-service control;
 - `completion_check()`, `completion_user_data()`, `completion_set_user_data()`,
     `completion_take_user_data()`, `completion_callback()`,
