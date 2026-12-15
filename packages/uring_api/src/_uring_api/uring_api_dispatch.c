@@ -40,8 +40,8 @@ static int parse_py_timeout(URING_API_PARSE_ARGS, struct __kernel_timespec *time
 
 /* 1 while this thread is inside wait, poll, or serve_completions.
  * a callback that calls one of those would nest the non-recursive
- * condvar. one load on entry. not the receive-state enum, and not
- * tied to one ring: any of those calls from that callback is refused. */
+ * condvar. one load on entry. any of those calls from that callback
+ * is refused, on any ring. */
 static _Thread_local int reap_tls_active;
 
 static int reap_tls_enter(void) {
