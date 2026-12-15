@@ -165,6 +165,7 @@ int UringApiCapi_RingRunning(PyObject *ring) {
         return -1;
     }
     self = (UringApiRing *)ring;
+    /* same snapshot as Ring.running. */
     Py_BEGIN_CRITICAL_SECTION(self);
     running = self->wait_in_loop || self->delivery_active_workers > 0;
     Py_END_CRITICAL_SECTION();

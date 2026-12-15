@@ -269,13 +269,8 @@ int UringApiRing_clear(UringApiRing *self) {
 PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     int failed = 0;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
     if (self->wait_in_loop) {
         PyErr_SetString(PyExc_RuntimeError, "cannot close while a wait is active");
-        failed = 1;
-    }
-    Py_END_CRITICAL_SECTION();
-    if (failed) {
         return NULL;
     }
     if (delivery_check_not_running(self) < 0) {
@@ -354,6 +349,8 @@ static PyObject *UringApiRing_get_running(UringApiRing *self, void *closure) {
     int running;
 
     (void)closure;
+    /* wait_in_loop and the worker count. one snapshot, so a later
+     * store cannot be visible while an earlier one is still missed. */
     Py_BEGIN_CRITICAL_SECTION(self);
     running = self->wait_in_loop || self->delivery_active_workers > 0;
     Py_END_CRITICAL_SECTION();
@@ -364,13 +361,8 @@ static PyObject *UringApiRing_get_running(UringApiRing *self, void *closure) {
 }
 
 static PyObject *UringApiRing_get_server_count(UringApiRing *self, void *closure) {
-    unsigned int count;
-
     (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
-    count = self->delivery_active_workers;
-    Py_END_CRITICAL_SECTION();
-    return PyLong_FromUnsignedLong(count);
+    return PyLong_FromUnsignedLong(self->delivery_active_workers);
 }
 
 static PyObject *UringApiRing_pending_count(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
@@ -378,13 +370,8 @@ static PyObject *UringApiRing_pending_count(UringApiRing *self, PyObject *Py_UNU
 }
 
 static PyObject *UringApiRing_get_skip_owner_break_wait(UringApiRing *self, void *closure) {
-    int enabled;
-
     (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
-    enabled = self->skip_owner_break_wait;
-    Py_END_CRITICAL_SECTION();
-    if (enabled) {
+    if (self->skip_owner_break_wait) {
         Py_RETURN_TRUE;
     }
     Py_RETURN_FALSE;
@@ -1019,8 +1006,8 @@ static PyGetSetDef UringApiRing_getset[] = {
     {"sq_entries", (getter)UringApiRing_get_sq_entries, NULL, NULL, NULL},
     {"cq_entries", (getter)UringApiRing_get_cq_entries, NULL, NULL, NULL},
     {"closed", (getter)UringApiRing_get_closed, NULL, NULL, NULL},
-    {"running", (getter)UringApiRing_get_running, NULL,
-     "True while wait(), poll(), or serve_completions() is inside.", NULL},
+    {"running", (getter)UringApiRing_get_running, NULL, "True while wait(), poll(), or serve_completions() is inside.",
+     NULL},
     {"server_count", (getter)UringApiRing_get_server_count, NULL,
      "How many serve_completions() calls are inside. wait() and poll() are not counted.", NULL},
     {"driver_waiting", (getter)UringApiRing_get_driver_waiting, NULL,

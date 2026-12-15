@@ -37,14 +37,7 @@ void ring_pending_dec(UringApiRing *self) {
     uring_api_refcount_mutex_unlock(&self->refcount_mutex);
 }
 
-unsigned int ring_pending_count(UringApiRing *self) {
-    unsigned int count;
-
-    uring_api_refcount_mutex_lock(&self->refcount_mutex);
-    count = self->pending_count;
-    uring_api_refcount_mutex_unlock(&self->refcount_mutex);
-    return count;
-}
+unsigned int ring_pending_count(UringApiRing *self) { return self->pending_count; }
 
 int normalize_ret_errno(int ret) {
     if (ret < 0) {
@@ -398,18 +391,12 @@ void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {
     Py_END_CRITICAL_SECTION();
 }
 
-bool delivery_is_running_locked(UringApiRing *self) { return self->delivery_active_workers > 0; }
-
 int delivery_check_not_running(UringApiRing *self) {
-    int ret = 0;
-
-    Py_BEGIN_CRITICAL_SECTION(self);
-    if (delivery_is_running_locked(self)) {
+    if (self->delivery_active_workers > 0) {
         PyErr_SetString(PyExc_RuntimeError, "completion service is active");
-        ret = -1;
+        return -1;
     }
-    Py_END_CRITICAL_SECTION();
-    return ret;
+    return 0;
 }
 
 void delivery_mark_exited(UringApiRing *self) {

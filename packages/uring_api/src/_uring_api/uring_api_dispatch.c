@@ -259,14 +259,10 @@ static void submit_wake_nop(UringApiRing *self) {
     struct io_uring_sqe *sqe;
     int from_owner;
     unsigned char saved_kind = 0;
-    int open;
 
     /* dealloc calls stop_delivery after a failed init. that ValueError
      * is still set. do not clear it, and do not enter. */
-    Py_BEGIN_CRITICAL_SECTION(self);
-    open = self->initialized;
-    Py_END_CRITICAL_SECTION();
-    if (!open) {
+    if (!self->initialized) {
         return;
     }
 
@@ -315,21 +311,13 @@ static void submit_wake_nop(UringApiRing *self) {
  * its stack is as_wait, the same way it slices.
  */
 int UringApiRing_break_wait_impl(UringApiRing *self) {
-    int fatal = 0;
-    int skip_owner = 0;
+    int skip_owner;
     int need_nop;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
     if (ring_check_open(self) < 0) {
-        fatal = 1;
-    } else {
-        skip_owner = self->skip_owner_break_wait;
-    }
-    Py_END_CRITICAL_SECTION();
-
-    if (fatal) {
         return -1;
     }
+    skip_owner = self->skip_owner_break_wait;
 
     /* the owning thread inspects queued work before it parks, so a
      * break_wait from that thread before the call, or while another
@@ -339,15 +327,8 @@ int UringApiRing_break_wait_impl(UringApiRing *self) {
      * another thread has to see it. while the owner is already inside
      * wait(), the same call sets the leave flag: that thread is
      * the waiter, and the flag is what ends this call. */
-    if (skip_owner && break_wait_from_owner_thread(self)) {
-        int inside_wait = 0;
-
-        Py_BEGIN_CRITICAL_SECTION(self);
-        inside_wait = self->owner_in_wait;
-        Py_END_CRITICAL_SECTION();
-        if (!inside_wait) {
-            return 0;
-        }
+    if (skip_owner && break_wait_from_owner_thread(self) && !self->owner_in_wait) {
+        return 0;
     }
 
     /* NOP when wait_in_enter is set. wait() and poll() share that
@@ -716,6 +697,8 @@ static void wait_participant_end(UringApiRing *self) {
     Py_END_CRITICAL_SECTION();
 }
 
+/* close and re-init clear the stop flag and initialized in one section.
+ * a split load can see the flag already clear and the ring still open. */
 static bool delivery_should_stop(UringApiRing *self) {
     bool stop;
 
@@ -1309,16 +1292,16 @@ static void cqe_queue_take_all(UringApiRing *self, UringApiCqeFifo *dst) {
 }
 
 /* Service workers plus the wait() participant, when it is in the loop.
- * The last participant drains copies the others will not pick up. */
+ * The last participant drains copies the others will not pick up.
+ * one snapshot: a split sum can count this thread as last while the
+ * other participant is still inside. */
 static unsigned reap_participant_count(UringApiRing *self) {
-    unsigned workers;
-    int wait_in;
+    unsigned count;
 
     Py_BEGIN_CRITICAL_SECTION(self);
-    workers = self->delivery_active_workers;
-    wait_in = self->wait_in_loop;
+    count = self->delivery_active_workers + (self->wait_in_loop ? 1u : 0u);
     Py_END_CRITICAL_SECTION();
-    return workers + (wait_in ? 1u : 0u);
+    return count;
 }
 
 static int finish_leftover_cqes(UringApiRing *self, UringApiCqeFifo *fifo, UringApiCompletionCallback c_callback,
