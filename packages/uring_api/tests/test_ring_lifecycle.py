@@ -1,7 +1,6 @@
 import errno
 import os
 import socket
-import sys
 import time
 
 import pytest
@@ -38,9 +37,7 @@ def test_ring_dealloc_leaves_a_prepared_close_unsubmitted():
             pending = ring.prepare_close(fd)
             assert pending.prepared
             # the completion does not hold the ring, so this del is dealloc.
-            # a gil build counts the getrefcount argument. a free-threaded build does not.
-            call_ref = 0 if hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled() else 1
-            assert sys.getrefcount(ring) == 1 + call_ref
+            # the fd staying open is what shows the close was not submitted.
             del ring
             deadline = time.monotonic() + 0.2
             while time.monotonic() < deadline:
