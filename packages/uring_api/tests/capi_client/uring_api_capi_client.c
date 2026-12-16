@@ -244,6 +244,14 @@ static PyObject *client_stop_serving(PyObject *module, PyObject *ring) {
     Py_RETURN_NONE;
 }
 
+static PyObject *client_reset_serving(PyObject *module, PyObject *ring) {
+    (void)module;
+    if (api->ring_reset_serving(ring) < 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 static PyObject *client_prepare_recvmsg(PyObject *module, PyObject *args) {
     PyObject *ring;
     PyObject *buf;
@@ -1243,6 +1251,7 @@ static PyMethodDef client_methods[] = {
     {"clear_c_callback", (PyCFunction)client_clear_c_callback, METH_O, NULL},
     {"serve_completions", (PyCFunction)client_serve_completions, METH_O, NULL},
     {"stop_serving", (PyCFunction)client_stop_serving, METH_O, NULL},
+    {"reset_serving", (PyCFunction)client_reset_serving, METH_O, NULL},
     {"prepare_recv_multishot", _PyCFunction_CAST(client_prepare_recv_multishot), METH_VARARGS, NULL},
     {"prepare_recv_buf", _PyCFunction_CAST(client_prepare_recv_buf), METH_VARARGS, NULL},
     {"prepare_recvmsg", _PyCFunction_CAST(client_prepare_recvmsg), METH_VARARGS, NULL},
@@ -1329,7 +1338,7 @@ static int client_exec(PyObject *module) {
         !api->statx_st_size || !api->ring_construct_socket || !api->ring_prepare || !api->completion_prepared ||
         !api->completion_skip_success || !api->completion_set_skip_success || !api->ring_break_wait ||
         !api->ring_wait || !api->ring_set_callback || !api->ring_set_exception_handler || !api->ring_set_c_callback ||
-        !api->ring_serve_completions || !api->ring_stop_serving || !api->completion_check ||
+        !api->ring_serve_completions || !api->ring_stop_serving || !api->ring_reset_serving || !api->completion_check ||
         !api->completion_user_data || !api->completion_res || !api->completion_flags || !api->completion_sequence ||
         !api->completion_result || !api->completion_kind || !api->completion_set_user_data ||
         !api->ring_set_nowait_error_handler || !api->ring_submit || !api->ring_pending_count ||

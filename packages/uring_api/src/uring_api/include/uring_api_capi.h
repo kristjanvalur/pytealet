@@ -245,6 +245,7 @@ typedef struct UringApi_CAPI {
     int (*ring_set_c_callback)(PyObject *ring, UringApi_CCompletionCallback callback, void *user_data);
     int (*ring_serve_completions)(PyObject *ring);
     int (*ring_stop_serving)(PyObject *ring);
+    int (*ring_reset_serving)(PyObject *ring);
 
     /* Completion helpers. Return borrowed scalars via output pointers and new references for PyObject *. */
     int (*completion_check)(PyObject *completion);

@@ -40,6 +40,7 @@ PyObject *UringApiRing_get_driver_waiting(UringApiRing *self, void *closure);
 PyObject *UringApiRing_get_driver_blocks(UringApiRing *self, void *closure);
 int UringApiRing_stop_delivery(UringApiRing *self);
 PyObject *UringApiRing_stop_serving(UringApiRing *self, PyObject *ignored);
+PyObject *UringApiRing_reset_serving(UringApiRing *self, PyObject *ignored);
 void cqe_fifo_clear(UringApiCqeFifo *fifo);
 PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *ignored);
 int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallback callback, void *user_data);

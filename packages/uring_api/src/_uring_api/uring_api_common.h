@@ -330,6 +330,8 @@ struct UringApiRing {
      * submit stats and skip_owner_break_wait use it. a setup flag that
      * forbids io_uring_enter is the kernel's EEXIST, not a check here. */
     unsigned long long owner_thread_id;
+    /* sticky until reset_serving. a serve that has not entered yet
+     * still sees it and returns. */
     bool delivery_stop_requested;
     bool initialized;
     /* fixed at init (default true). break_wait from the creating thread

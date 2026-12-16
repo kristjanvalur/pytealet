@@ -230,6 +230,7 @@ static const UringApi_CAPI uring_api_capi_table = {
     UringApiCapi_RingSetCCallback,
     UringApiCapi_RingServeCompletions,
     UringApiCapi_RingStopServing,
+    UringApiCapi_RingResetServing,
     UringApiCapi_CompletionCheck,
     UringApiCapi_CompletionUserData,
     UringApiCapi_CompletionRes,

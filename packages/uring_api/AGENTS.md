@@ -355,7 +355,8 @@ Keep these when changing the loop.
   `serve_completions()` is inside. That is `wait_in_loop` or
   `delivery_active_workers`. `Ring.server_count` is
   `delivery_active_workers` only. `close()` refuses either.
-  The stop flag drops when the last `serve_completions()` returns.
+  The stop flag stays set until `reset_serving()`. A
+  `serve_completions()` that enters later sees it and returns.
   The callback setter does not refuse a change. A change while `wait()`, `poll()`,
   or `serve_completions()` is inside is undefined. A second `wait()`
   or `poll()` is refused while `wait_in_loop` is set. Same-thread

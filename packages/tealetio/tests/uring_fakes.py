@@ -441,10 +441,7 @@ class _FakeUringRing:
         finally:
             with self._cq_lock:
                 self._serving -= 1
-                last = self._serving == 0
             self.running = False
-            if last:
-                self._stop_serving_event.clear()
 
     @property
     def server_count(self) -> int:
@@ -455,6 +452,12 @@ class _FakeUringRing:
         # wake park so workers observe stop without waiting out the timeout
         self._wait_event.set()
         self.stop_serving_count += 1
+
+    def reset_serving(self) -> None:
+        with self._cq_lock:
+            if self._serving:
+                raise RuntimeError("completion service is active")
+            self._stop_serving_event.clear()
 
     def break_wait(self) -> None:
         if self.closed:

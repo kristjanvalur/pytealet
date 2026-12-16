@@ -699,7 +699,10 @@ static PyMethodDef UringApiRing_methods[] = {
     {"stop_serving", (PyCFunction)UringApiRing_stop_serving, METH_NOARGS,
      "Ask completion workers to stop. Posts a NOP so a worker blocked in the kernel can exit. "
      "Does not end wait() or poll(): those calls leave on break_wait or their deadline. "
-     "The stop flag drops when the last serve_completions returns, so a later call stays."},
+     "The flag stays set until reset_serving(). A serve that enters later returns."},
+    {"reset_serving", (PyCFunction)UringApiRing_reset_serving, METH_NOARGS,
+     "Clear the stop flag so serve_completions can block again. "
+     "Raises RuntimeError while a worker is still inside."},
     {"create_buf_group", _PyCFunction_CAST(UringApiRing_create_buf_group), URING_API_METH_KEYWORDS,
      "Create a provided-buffer group for multishot receive operations."},
     {"create_buf_view", _PyCFunction_CAST(UringApiRing_create_buf_view), URING_API_METH_KEYWORDS,
