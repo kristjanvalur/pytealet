@@ -231,7 +231,10 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
 
 void UringApiRing_dealloc(UringApiRing *self) {
     PyObject_GC_UnTrack(self);
-    (void)UringApiRing_stop_delivery(self);
+    /* do not stop_delivery. it submits the unpublished tail to post a
+     * wake NOP. a prepared SQE does not hold the ring, and this runs
+     * only after wait and serve have released it, so that submit would
+     * issue those SQEs as the object dies. queue_exit drops the tail. */
     if (self->initialized) {
         Py_BEGIN_CRITICAL_SECTION(self);
         if (self->initialized) {

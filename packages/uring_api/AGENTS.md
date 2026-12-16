@@ -374,7 +374,9 @@ Keep these when changing the loop.
   kernel rejects is cleared, and `break_wait()` does not raise. A service
   worker blocked in the kernel is not NOP'd by that call. `stop_serving()`
   always posts the same NOP, so a worker blocked in the kernel can exit,
-  and it does not set `wait_leave`. A `wait()` or `poll()` ignores the stop
+  and it does not set `wait_leave`. Dealloc does not call it. That
+  submit would publish the unpublished tail, and a prepared SQE does
+  not hold the ring. A `wait()` or `poll()` ignores the stop
   flag because that stack is the host participant, the same way those
   sleeps are sliced to 100ms.
 - A delivery-callback exception invokes `exception_handler` when set. A

@@ -260,8 +260,8 @@ static void submit_wake_nop(UringApiRing *self) {
     int from_owner;
     unsigned char saved_kind = 0;
 
-    /* dealloc calls stop_delivery after a failed init. that ValueError
-     * is still set. do not clear it, and do not enter. */
+    /* closed or never initialised: nothing to wake. do not enter, and
+     * do not clear an exception already set. */
     if (!self->initialized) {
         return;
     }

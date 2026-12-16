@@ -1,6 +1,8 @@
 import errno
 import os
 import socket
+import sys
+import time
 
 import pytest
 
@@ -22,6 +24,35 @@ def test_ring_lifecycle_when_available():
 
     assert ring.fd == -1
     assert ring.closed
+
+
+def test_ring_dealloc_leaves_a_prepared_close_unsubmitted():
+    """A prepared close does not hold the ring. Dropping the ring must not issue it."""
+
+    require_uring()
+    for flags in (0, uring_api.IORING_SETUP_SQPOLL):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        fd = sock.detach()
+        try:
+            ring = uring_api.Ring(entries=8, flags=flags)
+            pending = ring.prepare_close(fd)
+            assert pending.prepared
+            # the completion does not hold the ring, so this del is dealloc.
+            # a gil build counts the getrefcount argument. a free-threaded build does not.
+            call_ref = 0 if hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled() else 1
+            assert sys.getrefcount(ring) == 1 + call_ref
+            del ring
+            deadline = time.monotonic() + 0.2
+            while time.monotonic() < deadline:
+                os.fstat(fd)
+                time.sleep(0.01)
+            del pending
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            sock.close()
 
 
 def test_ring_cq_entries_defaults_to_about_twice_sq():
