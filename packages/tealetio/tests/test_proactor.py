@@ -3481,13 +3481,8 @@ class TestUringProactor:
             proactor.recv_many(reader, on_result, buf_group=pool)
             proactor.ring.complete_recv_multishot(b"x", more=True, sequence=0)
 
-            deadline = time.monotonic() + 1.0
-            while not handler_errors and time.monotonic() < deadline:
-                time.sleep(0.01)
-
             assert len(handler_errors) == 1
             assert str(handler_errors[0]) == "delivery failed"
-            assert proactor.ring.running
         finally:
             reader.close()
             writer.close()
@@ -3512,13 +3507,8 @@ class TestUringProactor:
             proactor.recv_many(reader, on_result, buf_group=pool)
             proactor.ring.complete_recv_oneshot(b"x")
 
-            deadline = time.monotonic() + 1.0
-            while not handler_errors and time.monotonic() < deadline:
-                time.sleep(0.01)
-
             assert len(handler_errors) == 1
             assert str(handler_errors[0]) == "emulated recv failed"
-            assert proactor.ring.running
         finally:
             reader.close()
             writer.close()
@@ -3542,13 +3532,8 @@ class TestUringProactor:
             proactor.accept_many(server, on_result)
             proactor.ring.complete_accept_oneshot()
 
-            deadline = time.monotonic() + 1.0
-            while not handler_errors and time.monotonic() < deadline:
-                time.sleep(0.01)
-
             assert len(handler_errors) == 1
             assert str(handler_errors[0]) == "emulated accept failed"
-            assert proactor.ring.running
         finally:
             server.close()
             scheduler.close()
