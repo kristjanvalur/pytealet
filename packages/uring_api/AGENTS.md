@@ -354,7 +354,8 @@ Keep these when changing the loop.
 - `Ring.running` is true while `wait()`, `poll()`, or
   `serve_completions()` is inside. That is `wait_in_loop` or
   `delivery_active_workers`. `Ring.server_count` is
-  `delivery_active_workers` only. `close()` refuses either.
+  `delivery_active_workers` only. `close()` and re-init refuse
+  either in the same critical section as the unmap.
   The stop flag stays set until `reset_serving()`. A
   `serve_completions()` that enters later sees it and returns.
   The callback setter does not refuse a change. A change while `wait()`, `poll()`,

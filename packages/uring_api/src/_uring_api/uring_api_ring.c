@@ -92,6 +92,24 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     return (PyObject *)self;
 }
 
+/* Caller holds the ring critical section. 0 when this section may
+ * unmap. -1 when wait(), poll(), or a service thread is inside.
+ * those calls publish the two fields under this same section, so a
+ * load before queue_exit can miss one and unmap under it.
+ * closing selects the wait message. re-init uses the other. */
+static int ring_unmap_refused(UringApiRing *self, int closing) {
+    if (self->wait_in_loop) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        closing ? "cannot close while a wait is active" : "cannot reinitialise while a wait is active");
+        return -1;
+    }
+    if (self->delivery_active_workers > 0) {
+        PyErr_SetString(PyExc_RuntimeError, "completion service is active");
+        return -1;
+    }
+    return 0;
+}
+
 int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     static char *keywords[] = {"entries", "flags", "cq_entries", "skip_owner_break_wait", NULL};
     struct io_uring_params params;
@@ -153,12 +171,10 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         cq_entries_value = 0;
     }
 
-    if (delivery_check_not_running(self) < 0) {
-        return -1;
-    }
-
     Py_BEGIN_CRITICAL_SECTION(self);
-    if (self->initialized) {
+    if (ring_unmap_refused(self, 0) < 0) {
+        failed = 1;
+    } else if (self->initialized) {
         if (ring_sqpoll_drain_published(self) < 0) {
             failed = 1;
         } else {
@@ -269,15 +285,10 @@ int UringApiRing_clear(UringApiRing *self) {
 PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     int failed = 0;
 
-    if (self->wait_in_loop) {
-        PyErr_SetString(PyExc_RuntimeError, "cannot close while a wait is active");
-        return NULL;
-    }
-    if (delivery_check_not_running(self) < 0) {
-        return NULL;
-    }
     Py_BEGIN_CRITICAL_SECTION(self);
-    if (self->initialized) {
+    if (ring_unmap_refused(self, 1) < 0) {
+        failed = 1;
+    } else if (self->initialized) {
         /* SQPOLL: queue_exit drops a tail the poller has not consumed.
          * wait for that issued tail. an unpublished sqe_tail stays dropped.
          * on timeout the ring stays open so the caller can retry. */

@@ -136,9 +136,6 @@ unsigned ring_sq_to_publish(UringApiRing *self);
 int ring_sqpoll_drain_published(UringApiRing *self);
 /* Copy Ring.stats() counters. cqe may be a completion ahead of the rest. */
 void ring_read_stats(UringApiRing *self, UringApiRingStats *out);
-/* service threads only. a host wait() or poll() does not count.
- * Ring.running is that wider check. */
-int delivery_check_not_running(UringApiRing *self);
 void delivery_mark_exited(UringApiRing *self);
 /* 0 if the ring has at least need submission entries. -1 with RuntimeError
  * when it does not: flushing cannot create a slot the queue lacks. Does not

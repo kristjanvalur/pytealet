@@ -391,14 +391,6 @@ void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {
     Py_END_CRITICAL_SECTION();
 }
 
-int delivery_check_not_running(UringApiRing *self) {
-    if (self->delivery_active_workers > 0) {
-        PyErr_SetString(PyExc_RuntimeError, "completion service is active");
-        return -1;
-    }
-    return 0;
-}
-
 void delivery_mark_exited(UringApiRing *self) {
     Py_BEGIN_CRITICAL_SECTION(self);
     if (self->delivery_active_workers > 0) {

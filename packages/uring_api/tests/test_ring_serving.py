@@ -732,6 +732,39 @@ def test_ring_rejects_concurrent_wait_when_available():
     assert errors == []
     assert results == [[]]
 
+
+def test_ring_close_and_reinit_refuse_while_inside():
+    """The idle check shares the critical section that unmaps."""
+
+    require_uring()
+
+    with uring_api.Ring(flags=0) as ring:
+        thread = threading.Thread(target=ring.serve_completions)
+        thread.start()
+        wait_until_running(ring)
+        with pytest.raises(RuntimeError, match="completion service is active"):
+            ring.close()
+        with pytest.raises(RuntimeError, match="completion service is active"):
+            ring.__init__(8, 0)
+        assert ring.running
+        ring.stop_serving()
+        thread.join(1.0)
+        assert not thread.is_alive()
+
+    with uring_api.Ring(flags=0) as ring:
+        thread = threading.Thread(target=lambda: ring.wait(10.0))
+        thread.start()
+        wait_until_running(ring)
+        with pytest.raises(RuntimeError, match="cannot close while a wait is active"):
+            ring.close()
+        with pytest.raises(RuntimeError, match="cannot reinitialise while a wait is active"):
+            ring.__init__(8, 0)
+        assert ring.running
+        break_wait_from_other_thread(ring)
+        thread.join(1.0)
+        assert not thread.is_alive()
+
+
 def test_ring_wait_with_callback_delivers_each_ready_cqe_when_available():
     """Peek extras still drain in one wait, but the callback runs once per CQE."""
 
