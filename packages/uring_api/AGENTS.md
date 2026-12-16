@@ -361,8 +361,9 @@ Keep these when changing the loop.
   or `serve_completions()` is inside is undefined. A second `wait()`
   or `poll()` is refused while `wait_in_loop` is set. Same-thread
   re-entry of `wait()`, `poll()`, or `serve_completions()` from a
-  callback is a thread-local flag: it raises `RuntimeError`. Join
-  worker threads and call `stop_serving()` before `close()`.
+  callback is a thread-local flag: it raises `RuntimeError`.
+  `stop_serving()`, then join the workers, then `close()`.
+  `reset_serving()` is after that join.
 - Host sleeps are 100ms slices because `pthread_cond_wait` does not return
   `EINTR`. A service thread must not slice: a 100ms return would publish
   again whenever it was the last thread awake. `io_uring_wait_cqe` does

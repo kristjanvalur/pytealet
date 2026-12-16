@@ -419,12 +419,6 @@ int UringApiRing_stop_delivery(UringApiRing *self) {
     pthread_mutex_unlock(&self->cqe_mu);
     Py_END_ALLOW_THREADS;
 
-    /* three wakes, no look at who is asleep. the flag is what a
-     * worker reads. the broadcast covers a condvar sleep. the NOP
-     * covers io_uring_wait_cqe, which does not watch the condvar.
-     * the wake CQE is discarded. wait() and poll() ignore the flag
-     * because their stack is as_wait: they leave on the latch or
-     * the deadline, the same way they slice. */
     submit_wake_nop(self);
     return 0;
 }

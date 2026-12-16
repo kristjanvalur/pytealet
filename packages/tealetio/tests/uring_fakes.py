@@ -233,7 +233,6 @@ class _FakeUringRing:
         self.sq_entries = entries
         self.cq_entries = cq_entries if cq_entries is not None else entries * 2
         self.closed = False
-        self.running = False
         self.callback = None
         self.exception_handler = None
         self.nowait_error_handler = None
@@ -241,6 +240,7 @@ class _FakeUringRing:
         self.serve_count = 0
         self.stop_serving_count = 0
         self._serving = 0
+        self._host_inside = 0
         self._stop_serving_event = threading.Event()
         self._wait_event = threading.Event()
         self._idle_event = threading.Event()
@@ -424,7 +424,6 @@ class _FakeUringRing:
 
         if self.closed:
             raise RuntimeError("ring is closed")
-        self.running = True
         # free-threaded: += is a lost-update race without the GIL
         with self._cq_lock:
             self.serve_count += 1
@@ -441,7 +440,14 @@ class _FakeUringRing:
         finally:
             with self._cq_lock:
                 self._serving -= 1
-            self.running = False
+
+    @property
+    def running(self) -> bool:
+        """True while ``wait()`` or ``serve_completions()`` is inside."""
+
+        # one snapshot: a split read can miss a wait already inside
+        with self._cq_lock:
+            return self._serving > 0 or self._host_inside > 0
 
     @property
     def server_count(self) -> int:
@@ -1444,6 +1450,15 @@ class _FakeUringRing:
 
         if self.closed:
             raise RuntimeError("ring is closed")
+        with self._cq_lock:
+            self._host_inside += 1
+        try:
+            return self._wait_body(timeout)
+        finally:
+            with self._cq_lock:
+                self._host_inside -= 1
+
+    def _wait_body(self, timeout: float | None) -> list[SimpleNamespace] | None:
         if self.driver_waiting:
             if timeout != 0:
                 self._driver_blocks = True
