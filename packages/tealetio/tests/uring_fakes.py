@@ -233,13 +233,14 @@ class _FakeUringRing:
         self.sq_entries = entries
         self.cq_entries = cq_entries if cq_entries is not None else entries * 2
         self.closed = False
-        self.running = False
         self.callback = None
         self.exception_handler = None
         self.nowait_error_handler = None
         self.submit_count = 0
         self.serve_count = 0
         self.stop_serving_count = 0
+        self._serving = 0
+        self._host_inside = 0
         self._stop_serving_event = threading.Event()
         self._wait_event = threading.Event()
         self._idle_event = threading.Event()
@@ -330,6 +331,8 @@ class _FakeUringRing:
     def pending_count(self) -> int:
         """In-flight armed Completions (matches ``Ring.pending_count()``)."""
 
+        # strictly not necessary. kept for hygienic purposes, so the
+        # read uses the same lock as the updates.
         with self._cq_lock:
             return self._pending_count
 
@@ -424,10 +427,10 @@ class _FakeUringRing:
 
         if self.closed:
             raise RuntimeError("ring is closed")
-        self.running = True
         # free-threaded: += is a lost-update race without the GIL
         with self._cq_lock:
             self.serve_count += 1
+            self._serving += 1
         try:
             while not self._stop_serving_event.is_set():
                 completion = self._pop_completion()
@@ -438,7 +441,20 @@ class _FakeUringRing:
                 self._wait_event.wait(timeout=0.05)
                 self._wait_event.clear()
         finally:
-            self.running = False
+            with self._cq_lock:
+                self._serving -= 1
+
+    @property
+    def running(self) -> bool:
+        """True while ``wait()`` or ``serve_completions()`` is inside."""
+
+        # one snapshot: a split read can miss a wait already inside
+        with self._cq_lock:
+            return self._serving > 0 or self._host_inside > 0
+
+    @property
+    def server_count(self) -> int:
+        return self._serving
 
     def stop_serving(self) -> None:
         self._stop_serving_event.set()
@@ -447,7 +463,10 @@ class _FakeUringRing:
         self.stop_serving_count += 1
 
     def reset_serving(self) -> None:
-        self._stop_serving_event.clear()
+        with self._cq_lock:
+            if self._serving:
+                raise RuntimeError("completion service is active")
+            self._stop_serving_event.clear()
 
     def break_wait(self) -> None:
         if self.closed:
@@ -1434,6 +1453,15 @@ class _FakeUringRing:
 
         if self.closed:
             raise RuntimeError("ring is closed")
+        with self._cq_lock:
+            self._host_inside += 1
+        try:
+            return self._wait_body(timeout)
+        finally:
+            with self._cq_lock:
+                self._host_inside -= 1
+
+    def _wait_body(self, timeout: float | None) -> list[SimpleNamespace] | None:
         if self.driver_waiting:
             if timeout != 0:
                 self._driver_blocks = True

@@ -15,14 +15,15 @@ enum {
 int uring_api_timeout_kind_from_seconds(double seconds, struct __kernel_timespec *timeout);
 
 /*
- * Sets the leave flag and broadcasts. Submits a wake NOP when force_nop
- * is set, or when wait_in_enter is set. wait() and poll() share that
- * mark. A service worker is not NOP'd. A blocking poll() clears the
- * flag on return so it does not stick for a later wait(). The owner
- * skip returns before the latch.
+ * Sets the leave flag and broadcasts. Submits a wake NOP when
+ * wait_in_enter is set. wait() and poll() share that mark. A service
+ * worker is not NOP'd. A blocking poll() clears the flag on return so
+ * it does not stick for a later wait(). The owner skip returns before
+ * the latch. stop_serving always posts its own NOP and does not set
+ * the latch.
  * Returns 0 or -1 with exception set.
  */
-int UringApiRing_break_wait_impl(UringApiRing *self, int force_nop);
+int UringApiRing_break_wait_impl(UringApiRing *self);
 PyObject *UringApiRing_break_wait(UringApiRing *self, PyObject *ignored);
 PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS);
 /* wait() entry. Same reap loop with or without service threads.

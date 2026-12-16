@@ -37,6 +37,8 @@ void ring_pending_dec(UringApiRing *self) {
     uring_api_refcount_mutex_unlock(&self->refcount_mutex);
 }
 
+/* strictly not necessary. an aligned word does not tear. kept for
+ * hygienic purposes, so the read uses the same mutex as the updates. */
 unsigned int ring_pending_count(UringApiRing *self) {
     unsigned int count;
 
@@ -398,29 +400,10 @@ void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {
     Py_END_CRITICAL_SECTION();
 }
 
-bool delivery_is_running_locked(UringApiRing *self) { return self->receive_state == URING_API_RECEIVE_DELIVERING; }
-
-int delivery_check_not_running(UringApiRing *self) {
-    int ret = 0;
-
-    Py_BEGIN_CRITICAL_SECTION(self);
-    if (delivery_is_running_locked(self)) {
-        PyErr_SetString(PyExc_RuntimeError, "completion service is active");
-        ret = -1;
-    }
-    Py_END_CRITICAL_SECTION();
-    return ret;
-}
-
 void delivery_mark_exited(UringApiRing *self) {
     Py_BEGIN_CRITICAL_SECTION(self);
     if (self->delivery_active_workers > 0) {
         self->delivery_active_workers--;
-    }
-    if (self->delivery_active_workers == 0 && self->receive_state == URING_API_RECEIVE_DELIVERING) {
-        /* the host is still in the reap loop. hold the slot until it leaves
-         * so another wait() or serve_completions cannot start on top of it. */
-        self->receive_state = self->wait_in_loop ? URING_API_RECEIVE_WAITING : URING_API_RECEIVE_IDLE;
     }
     Py_END_CRITICAL_SECTION();
 }

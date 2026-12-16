@@ -351,13 +351,20 @@ that loop is `docs/AUTO_SUBMIT.md`.
 
 Keep these when changing the loop.
 
-- A lone `wait()` sets `receive_state` to `WAITING`, so
-  `serve_completions()` cannot start until `wait_participant_end`. Join
-  worker threads and call `stop_serving()` before `close()`.
-- Set `Ring.callback` or the C ring callback before `wait()` or
-  `serve_completions()`. A change while either call is active is
-  undefined. Delivery snapshots the pointer at entry and does not
-  re-read it. The setter does not reject the change.
+- `Ring.running` is true while `wait()`, `poll()`, or
+  `serve_completions()` is inside. That is `wait_in_loop` or
+  `delivery_active_workers`. `Ring.server_count` is
+  `delivery_active_workers` only. `close()` and re-init refuse
+  either in the same critical section as the unmap.
+  The stop flag stays set until `reset_serving()`. A
+  `serve_completions()` that enters later sees it and returns.
+  The callback setter does not refuse a change. A change while `wait()`, `poll()`,
+  or `serve_completions()` is inside is undefined. A second `wait()`
+  or `poll()` is refused while `wait_in_loop` is set. Same-thread
+  re-entry of `wait()`, `poll()`, or `serve_completions()` from a
+  callback is a thread-local flag: it raises `RuntimeError`.
+  `stop_serving()`, then join the workers, then `close()`.
+  `reset_serving()` is after that join.
 - Host sleeps are 100ms slices because `pthread_cond_wait` does not return
   `EINTR`. A service thread must not slice: a 100ms return would publish
   again whenever it was the last thread awake. `io_uring_wait_cqe` does
@@ -365,8 +372,13 @@ Keep these when changing the loop.
   the main thread the check does nothing.
 - `break_wait()` posts its NOP only when `wait_in_enter` is set. A NOP the
   kernel rejects is cleared, and `break_wait()` does not raise. A service
-  worker blocked in the kernel is not NOP'd. `stop_serving()` forces a NOP
-  so that worker can exit, and it does not end a sole `wait()`.
+  worker blocked in the kernel is not NOP'd by that call. `stop_serving()`
+  always posts the same NOP, so a worker blocked in the kernel can exit,
+  and it does not set `wait_leave`. Dealloc does not call it. That
+  submit would publish the unpublished tail, and a prepared SQE does
+  not hold the ring. A `wait()` or `poll()` ignores the stop
+  flag because that stack is the host participant, the same way those
+  sleeps are sliced to 100ms.
 - A delivery-callback exception invokes `exception_handler` when set. A
   handler failure, or no handler, propagates from `serve_completions()` and
   stops only that worker. A user `prepare` that raises inside the callback

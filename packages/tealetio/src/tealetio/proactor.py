@@ -2793,7 +2793,6 @@ class UringProactor(ProactorBase):
         try:
             for thread in self._service_threads:
                 thread.start()
-            self._wait_until_service_started()
         except BaseException:
             self._ring.stop_serving()
             for thread in self._service_threads:
@@ -2959,17 +2958,6 @@ class UringProactor(ProactorBase):
             os.setpriority(os.PRIO_PROCESS, 0, nice)
         except (AttributeError, OSError, PermissionError, ValueError):
             return
-
-    def _wait_until_service_started(self) -> None:
-        deadline = time.monotonic() + 1.0
-        while (
-            not self._ring.running
-            and any(thread.is_alive() for thread in self._service_threads)
-            and time.monotonic() < deadline
-        ):
-            time.sleep(0.001)
-        if not self._ring.running:
-            raise RuntimeError("uring completion service failed to start")
 
     @property
     def inline_completions(self) -> bool:

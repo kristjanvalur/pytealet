@@ -158,17 +158,25 @@ int UringApiCapi_RingPoll(PyObject *ring, double timeout, int *ready) {
 }
 
 int UringApiCapi_RingRunning(PyObject *ring) {
+    UringApiRing *self;
+    int running;
+
     if (!ring_type_check(ring)) {
         return -1;
     }
-    return ((UringApiRing *)ring)->receive_state == URING_API_RECEIVE_DELIVERING;
+    self = (UringApiRing *)ring;
+    /* same snapshot as Ring.running. */
+    Py_BEGIN_CRITICAL_SECTION(self);
+    running = self->wait_in_loop || self->delivery_active_workers > 0;
+    Py_END_CRITICAL_SECTION();
+    return running ? 1 : 0;
 }
 
 int UringApiCapi_RingBreakWait(PyObject *ring) {
     if (!ring_type_check(ring)) {
         return -1;
     }
-    return UringApiRing_break_wait_impl((UringApiRing *)ring, 0);
+    return UringApiRing_break_wait_impl((UringApiRing *)ring);
 }
 
 PyObject *UringApiCapi_RingWait(PyObject *ring, double timeout) {

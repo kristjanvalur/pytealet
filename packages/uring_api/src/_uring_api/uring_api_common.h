@@ -131,12 +131,6 @@ static inline PyObject *uring_api_xnewref_locked(UringApiMutex *mutex, PyObject 
 #endif
 
 typedef enum {
-    URING_API_RECEIVE_IDLE = 0,
-    URING_API_RECEIVE_WAITING = 1,
-    URING_API_RECEIVE_DELIVERING = 2,
-} UringApiReceiveState;
-
-typedef enum {
     URING_API_PENDING_RECV = URING_API_COMPLETION_KIND_RECV,
     URING_API_PENDING_SEND = URING_API_COMPLETION_KIND_SEND,
     URING_API_PENDING_WAKE = URING_API_COMPLETION_KIND_WAKE,
@@ -310,8 +304,10 @@ struct UringApiRing {
      * not a service worker. with no other participant this thread is
      * the reaper. wait_leave is the one break_wait latch. it ends
      * whichever of those calls is in the loop, or the next one if that
-     * call has not entered yet. the call that sees it clears the latch
-     * on the way out, including a zero timeout. it does not stick for
+     * call has not entered yet. stop_serving does not set it. the host
+     * stack leaves on the latch or its deadline, not on the stop flag.
+     * the call that sees it clears the latch on the way out, including
+     * a zero timeout. it does not stick for
      * a later call. wait_in_enter is 1 while that call is inside
      * io_uring_enter. break_wait posts a wake NOP for that enter. */
     int wait_in_loop;
@@ -325,7 +321,6 @@ struct UringApiRing {
     UringApiMutex refcount_mutex;
     UringApiHostWait host_wait;
     unsigned int delivery_active_workers;
-    unsigned int receive_state;
     unsigned short next_buf_group;
     unsigned short *free_buf_group_ids;
     unsigned int free_buf_group_id_count;
@@ -335,6 +330,8 @@ struct UringApiRing {
      * submit stats and skip_owner_break_wait use it. a setup flag that
      * forbids io_uring_enter is the kernel's EEXIST, not a check here. */
     unsigned long long owner_thread_id;
+    /* sticky until reset_serving. a serve that has not entered yet
+     * still sees it and returns. */
     bool delivery_stop_requested;
     bool initialized;
     /* fixed at init (default true). break_wait from the creating thread

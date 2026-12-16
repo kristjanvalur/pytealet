@@ -92,6 +92,24 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     return (PyObject *)self;
 }
 
+/* Caller holds the ring critical section. 0 when this section may
+ * unmap. -1 when wait(), poll(), or a service thread is inside.
+ * those calls publish the two fields under this same section, so a
+ * load before queue_exit can miss one and unmap under it.
+ * closing selects the wait message. re-init uses the other. */
+static int ring_unmap_refused(UringApiRing *self, int closing) {
+    if (self->wait_in_loop) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        closing ? "cannot close while a wait is active" : "cannot reinitialise while a wait is active");
+        return -1;
+    }
+    if (self->delivery_active_workers > 0) {
+        PyErr_SetString(PyExc_RuntimeError, "completion service is active");
+        return -1;
+    }
+    return 0;
+}
+
 int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     static char *keywords[] = {"entries", "flags", "cq_entries", "skip_owner_break_wait", NULL};
     struct io_uring_params params;
@@ -153,12 +171,10 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         cq_entries_value = 0;
     }
 
-    if (delivery_check_not_running(self) < 0) {
-        return -1;
-    }
-
     Py_BEGIN_CRITICAL_SECTION(self);
-    if (self->initialized) {
+    if (ring_unmap_refused(self, 0) < 0) {
+        failed = 1;
+    } else if (self->initialized) {
         if (ring_sqpoll_drain_published(self) < 0) {
             failed = 1;
         } else {
@@ -167,7 +183,6 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         }
     }
     if (!failed) {
-        self->receive_state = URING_API_RECEIVE_IDLE;
         self->delivery_stop_requested = false;
         self->delivery_active_workers = 0;
         self->next_buf_group = 1;
@@ -216,7 +231,10 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
 
 void UringApiRing_dealloc(UringApiRing *self) {
     PyObject_GC_UnTrack(self);
-    (void)UringApiRing_stop_delivery(self);
+    /* do not stop_delivery. it submits the unpublished tail to post a
+     * wake NOP. a prepared SQE does not hold the ring, and this runs
+     * only after wait and serve have released it, so that submit would
+     * issue those SQEs as the object dies. queue_exit drops the tail. */
     if (self->initialized) {
         Py_BEGIN_CRITICAL_SECTION(self);
         if (self->initialized) {
@@ -271,19 +289,9 @@ PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     int failed = 0;
 
     Py_BEGIN_CRITICAL_SECTION(self);
-    if (self->wait_in_loop) {
-        PyErr_SetString(PyExc_RuntimeError, "cannot close while a wait is active");
+    if (ring_unmap_refused(self, 1) < 0) {
         failed = 1;
-    }
-    Py_END_CRITICAL_SECTION();
-    if (failed) {
-        return NULL;
-    }
-    if (delivery_check_not_running(self) < 0) {
-        return NULL;
-    }
-    Py_BEGIN_CRITICAL_SECTION(self);
-    if (self->initialized) {
+    } else if (self->initialized) {
         /* SQPOLL: queue_exit drops a tail the poller has not consumed.
          * wait for that issued tail. an unpublished sqe_tail stays dropped.
          * on timeout the ring stays open so the caller can retry. */
@@ -295,7 +303,6 @@ PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
         }
     }
     if (!failed) {
-        self->receive_state = URING_API_RECEIVE_IDLE;
         self->delivery_stop_requested = false;
         self->delivery_active_workers = 0;
         self->next_buf_group = 1;
@@ -353,10 +360,23 @@ static PyObject *UringApiRing_get_closed(UringApiRing *self, void *closure) {
 }
 
 static PyObject *UringApiRing_get_running(UringApiRing *self, void *closure) {
-    if (self->receive_state == URING_API_RECEIVE_DELIVERING) {
+    int running;
+
+    (void)closure;
+    /* wait_in_loop and the worker count. one snapshot, so a later
+     * store cannot be visible while an earlier one is still missed. */
+    Py_BEGIN_CRITICAL_SECTION(self);
+    running = self->wait_in_loop || self->delivery_active_workers > 0;
+    Py_END_CRITICAL_SECTION();
+    if (running) {
         Py_RETURN_TRUE;
     }
     Py_RETURN_FALSE;
+}
+
+static PyObject *UringApiRing_get_server_count(UringApiRing *self, void *closure) {
+    (void)closure;
+    return PyLong_FromUnsignedLong(self->delivery_active_workers);
 }
 
 static PyObject *UringApiRing_pending_count(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
@@ -364,13 +384,8 @@ static PyObject *UringApiRing_pending_count(UringApiRing *self, PyObject *Py_UNU
 }
 
 static PyObject *UringApiRing_get_skip_owner_break_wait(UringApiRing *self, void *closure) {
-    int enabled;
-
     (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
-    enabled = self->skip_owner_break_wait;
-    Py_END_CRITICAL_SECTION();
-    if (enabled) {
+    if (self->skip_owner_break_wait) {
         Py_RETURN_TRUE;
     }
     Py_RETURN_FALSE;
@@ -687,12 +702,21 @@ static PyMethodDef UringApiRing_methods[] = {
      "parked operations or wait for pending_count to reach 0. submit() "
      "publishes SQEs already in the queue."},
     {"serve_completions", (PyCFunction)UringApiRing_serve_completions, METH_NOARGS,
-     "Serve completions until stop_serving is called. A kernel wait that "
+     "Serve completions until stop_serving is called. May start while "
+     "wait() or poll() is already in the loop and joins that reap. "
+     "The ring is running while this call, wait(), or poll() is inside. "
+     "A callback must not call wait, "
+     "poll, or serve_completions; that raises RuntimeError. A kernel wait that "
      "returns without a completion checks pending signals. On a worker "
      "thread that does nothing. On the main thread SIGINT raises "
      "KeyboardInterrupt."},
-    {"stop_serving", (PyCFunction)UringApiRing_stop_serving, METH_NOARGS, "Ask completion workers to stop."},
-    {"reset_serving", (PyCFunction)UringApiRing_reset_serving, METH_NOARGS, "Clear the completion service stop flag."},
+    {"stop_serving", (PyCFunction)UringApiRing_stop_serving, METH_NOARGS,
+     "Ask completion workers to stop. Posts a NOP so a worker blocked in the kernel can exit. "
+     "Does not end wait() or poll(): those calls leave on break_wait or their deadline. "
+     "The flag stays set until reset_serving(). A serve that enters later returns."},
+    {"reset_serving", (PyCFunction)UringApiRing_reset_serving, METH_NOARGS,
+     "Clear the stop flag so serve_completions can block again. "
+     "Raises RuntimeError while a worker is still inside."},
     {"create_buf_group", _PyCFunction_CAST(UringApiRing_create_buf_group), URING_API_METH_KEYWORDS,
      "Create a provided-buffer group for multishot receive operations."},
     {"create_buf_view", _PyCFunction_CAST(UringApiRing_create_buf_view), URING_API_METH_KEYWORDS,
@@ -944,8 +968,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "looks at queued work before it parks. A call from any other thread sets "
      "the same leave flag. Ring(skip_owner_break_wait=False) keeps the latch, "
      "including a call that arrives before another thread parks. stop_serving posts a "
-     "NOP to kick a worker blocked in the kernel. It does not end a sole "
-     "wait(). NOP failure still succeeds after signalling."},
+     "NOP to kick a worker blocked in the kernel. It does not set this latch, so "
+     "wait() and poll() keep going. NOP failure still succeeds after signalling."},
     {"note_driver_waiting", (PyCFunction)UringApiRing_note_driver_waiting, METH_O,
      "True or False. The host calls True before the submit that precedes a blocking "
      "wait(), and False after that wait returns. Nested with the mark wait() "
@@ -962,14 +986,15 @@ static PyMethodDef UringApiRing_methods[] = {
      "no workers, calls submit(). timeout None has no deadline, 0 peeks, and a "
      "positive value is the longest the call may block. It may return sooner. "
      "Uses the same reap loop as wait(), so the two cannot run together. It can "
-     "run beside serve_completions(). A peek that does not enter does not fail a "
+     "run beside serve_completions(). A callback must not call wait, poll, or "
+     "serve_completions. A peek that does not enter does not fail a "
      "setup flag. An enter the kernel rejects is OSError."},
     {"wait", _PyCFunction_CAST(UringApiRing_wait), URING_API_METH_KEYWORDS,
      "Host entry into the same reap loop as serve_completions(). The kernel "
      "waiter copies every ready completion, then every participant pulls "
      "one copy and runs the callback. With no service thread this call is "
-     "the only participant: the receive slot stays WAITING until it "
-     "returns, so a service thread cannot start. "
+     "the only participant. The ring is running for the whole call. A "
+     "service thread may start during it. "
      "A positive timeout is the longest this call may block waiting. "
      "Callback delivery is outside that bound, so the call can run "
      "longer than the timeout. It may also return sooner. "
@@ -983,6 +1008,7 @@ static PyMethodDef UringApiRing_methods[] = {
      "A completion with its own callback is delivered to that callable. "
      "Otherwise the ring callback runs. A completion with neither raises "
      "RuntimeError when it is delivered. "
+     "A callback must not call wait, poll, or serve_completions. "
      "At most one host wait can be in the loop. "
      "A timeout of None or greater than zero latches driver_blocks and drops "
      "the publish floor to 0. That drop sticks. A zero timeout "
@@ -997,7 +1023,10 @@ static PyGetSetDef UringApiRing_getset[] = {
     {"sq_entries", (getter)UringApiRing_get_sq_entries, NULL, NULL, NULL},
     {"cq_entries", (getter)UringApiRing_get_cq_entries, NULL, NULL, NULL},
     {"closed", (getter)UringApiRing_get_closed, NULL, NULL, NULL},
-    {"running", (getter)UringApiRing_get_running, NULL, NULL, NULL},
+    {"running", (getter)UringApiRing_get_running, NULL, "True while wait(), poll(), or serve_completions() is inside.",
+     NULL},
+    {"server_count", (getter)UringApiRing_get_server_count, NULL,
+     "How many serve_completions() calls are inside. wait() and poll() are not counted.", NULL},
     {"driver_waiting", (getter)UringApiRing_get_driver_waiting, NULL,
      "True while the host is inside wait() or a note_driver_waiting span.", NULL},
     {"driver_blocks", (getter)UringApiRing_get_driver_blocks, NULL,
@@ -1009,7 +1038,8 @@ static PyGetSetDef UringApiRing_getset[] = {
      "created the ring does nothing unless that thread is already inside wait(). "
      "It looks at queued work before it parks. Pass false when another thread will wait() "
      "and this thread must arm that wake before the other thread parks. The "
-     "latch sticks if it arrives first. stop_serving still posts a NOP for a worker.",
+     "latch sticks if it arrives first. stop_serving still posts a NOP for a worker. "
+     "It does not set the leave flag.",
      NULL},
     {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},
     {"exception_handler", (getter)UringApiRing_get_exception_handler, (setter)UringApiRing_set_exception_handler, NULL,

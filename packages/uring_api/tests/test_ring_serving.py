@@ -415,32 +415,139 @@ def test_stop_serving_does_not_end_a_sole_wait():
         right.close()
 
 
-def test_wait_without_workers_blocks_serve_completions():
+def test_serve_completions_joins_an_active_wait():
+    """Another thread may serve during wait(). stop_serving does not end it."""
+
     require_uring()
 
-    with uring_api.Ring(flags=0) as ring:
-        ring.callback = lambda _completion: None
+    left, right = socket.socketpair()
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
+        delivered = threading.Event()
+
+        def callback(completion: uring_api.Completion) -> None:
+            delivered.set()
+
+        with uring_api.Ring(flags=0) as ring:
+            ring.callback = callback
+            holder: list[object] = []
+            parked = threading.Thread(target=lambda: holder.append(ring.wait(5.0)))
+            parked.start()
+            _wait_driver(ring)
+            assert ring.running is True
+
+            errors: list[BaseException] = []
+
+            def run_worker() -> None:
+                try:
+                    ring.serve_completions()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            worker = threading.Thread(target=run_worker)
+            worker.start()
+            assert parked.is_alive()
+            deadline = time.monotonic() + 1.0
+            while ring.server_count < 1 and time.monotonic() < deadline:
+                time.sleep(0.001)
+            assert ring.server_count >= 1
+
+            buf = bytearray(4)
+            ring.prepare_recv(left.fileno(), buf, 0, 1)
+            assert ring.submit() >= 1
+            assert right.send(b"ping") == 4
+            assert delivered.wait(1.0)
+            assert bytes(buf) == b"ping"
+
+            try:
+                ring.stop_serving()
+                worker.join(1.0)
+                assert errors == []
+                assert worker.is_alive() is False
+                assert parked.is_alive() is True
+            finally:
+                if parked.is_alive():
+                    break_wait_from_other_thread(ring)
+                parked.join(1.0)
+            assert parked.is_alive() is False
+            assert holder == [None]
+            assert ring.running is False
+    finally:
+        left.close()
+        right.close()
+
+
+def test_serve_completions_on_the_waiting_thread_is_rejected():
+    require_uring()
+
+    left, right = socket.socketpair()
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
         errors: list[BaseException] = []
 
-        def run_worker() -> None:
+        def callback(completion: uring_api.Completion) -> None:
             try:
                 ring.serve_completions()
             except BaseException as exc:
                 errors.append(exc)
+            ring.break_wait()
 
-        holder: list[object] = []
-        parked = threading.Thread(target=lambda: holder.append(ring.wait(2.0)))
-        parked.start()
-        _wait_driver(ring)
-        worker = threading.Thread(target=run_worker)
-        worker.start()
-        worker.join(1.0)
-        assert worker.is_alive() is False
+        with uring_api.Ring(flags=0) as ring:
+            ring.callback = callback
+            buf = bytearray(4)
+            ring.prepare_recv(left.fileno(), buf, 0, 1)
+            assert right.send(b"ping") == 4
+            assert ring.wait(1.0) is None
+
         assert len(errors) == 1
         assert isinstance(errors[0], RuntimeError)
-        break_wait_from_other_thread(ring)
-        parked.join(1.0)
-        assert holder == [None]
+        assert "cannot re-enter the ring from a callback" in str(errors[0])
+        assert bytes(buf) == b"ping"
+    finally:
+        left.close()
+        right.close()
+
+
+def test_wait_from_a_serve_callback_is_rejected():
+    require_uring()
+
+    left, right = socket.socketpair()
+    try:
+        left.setblocking(False)
+        right.setblocking(False)
+        errors: list[BaseException] = []
+
+        def callback(completion: uring_api.Completion) -> None:
+            try:
+                ring.wait(0)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with uring_api.Ring(flags=0) as ring:
+            ring.callback = callback
+            worker = threading.Thread(target=ring.serve_completions)
+            worker.start()
+            wait_until_running(ring)
+            buf = bytearray(4)
+            ring.prepare_recv(left.fileno(), buf, 0, 1)
+            assert ring.submit() >= 1
+            assert right.send(b"ping") == 4
+            deadline = time.monotonic() + 1.0
+            while not errors and time.monotonic() < deadline:
+                time.sleep(0.001)
+            ring.stop_serving()
+            worker.join(1.0)
+            assert worker.is_alive() is False
+
+        assert len(errors) == 1
+        assert isinstance(errors[0], RuntimeError)
+        assert "cannot re-enter the ring from a callback" in str(errors[0])
+        assert bytes(buf) == b"ping"
+    finally:
+        left.close()
+        right.close()
 
 
 def test_ring_break_wait_wakes_wait_when_available():
@@ -602,12 +709,10 @@ def test_ring_rejects_concurrent_wait_when_available():
     require_uring()
 
     with uring_api.Ring() as ring:
-        started = threading.Event()
         results: list[object] = []
         errors: list[BaseException] = []
 
         def wait_in_thread():
-            started.set()
             try:
                 results.append(wait_batch(ring, 10.0))
             except BaseException as exc:  # pragma: no cover - reported below
@@ -615,17 +720,11 @@ def test_ring_rejects_concurrent_wait_when_available():
 
         thread = threading.Thread(target=wait_in_thread)
         thread.start()
-        assert started.wait(1.0)
-
-        for _ in range(10000):
-            try:
-                completion = wait_one(ring, 0)
-            except RuntimeError as exc:
-                assert "another wait is already active" in str(exc)
-                break
-            assert completion is None
-        else:
-            pytest.fail("concurrent wait was not rejected")
+        # started before wait() enters is too early: a free-threaded
+        # caller can finish a spin of wait(0) before wait_in_loop is set.
+        wait_until_running(ring)
+        with pytest.raises(RuntimeError, match="another wait is already active"):
+            wait_one(ring, 0)
 
         break_wait_from_other_thread(ring)
         thread.join(1.0)
@@ -636,6 +735,39 @@ def test_ring_rejects_concurrent_wait_when_available():
     assert thread.is_alive() is False
     assert errors == []
     assert results == [[]]
+
+
+def test_ring_close_and_reinit_refuse_while_inside():
+    """The idle check shares the critical section that unmaps."""
+
+    require_uring()
+
+    with uring_api.Ring(flags=0) as ring:
+        thread = threading.Thread(target=ring.serve_completions)
+        thread.start()
+        wait_until_running(ring)
+        with pytest.raises(RuntimeError, match="completion service is active"):
+            ring.close()
+        with pytest.raises(RuntimeError, match="completion service is active"):
+            ring.__init__(8, 0)
+        assert ring.running
+        ring.stop_serving()
+        thread.join(1.0)
+        assert not thread.is_alive()
+
+    with uring_api.Ring(flags=0) as ring:
+        thread = threading.Thread(target=lambda: ring.wait(10.0))
+        thread.start()
+        wait_until_running(ring)
+        with pytest.raises(RuntimeError, match="cannot close while a wait is active"):
+            ring.close()
+        with pytest.raises(RuntimeError, match="cannot reinitialise while a wait is active"):
+            ring.__init__(8, 0)
+        assert ring.running
+        break_wait_from_other_thread(ring)
+        thread.join(1.0)
+        assert not thread.is_alive()
+
 
 def test_ring_wait_with_callback_delivers_each_ready_cqe_when_available():
     """Peek extras still drain in one wait, but the callback runs once per CQE."""
@@ -1690,6 +1822,7 @@ def test_ring_wait_without_ring_callback_peeks():
         assert ring.wait(0) is None
 
 def test_ring_reset_serving_clears_stop_flag_when_available():
+    """The stop flag stays set until reset_serving(), including after a serve sees it."""
     require_uring()
 
     with uring_api.Ring() as ring:
@@ -1703,10 +1836,14 @@ def test_ring_reset_serving_clears_stop_flag_when_available():
         ring.stop_serving()
         ring.serve_completions()
         assert calls == 0
+        ring.serve_completions()
+        assert calls == 0
         ring.reset_serving()
         thread = threading.Thread(target=ring.serve_completions)
         thread.start()
         wait_until_running(ring)
+        with pytest.raises(RuntimeError, match="completion service is active"):
+            ring.reset_serving()
         ring.stop_serving()
         thread.join(1.0)
         assert not thread.is_alive()

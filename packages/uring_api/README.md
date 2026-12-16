@@ -870,10 +870,11 @@ what lets the reaper return on an empty CQ. `poll()` and `wait()`
 share the flag and the enter mark. Whichever call runs clears the
 flag on the way out, including a zero timeout, so a pending break
 does not survive into the next call.
-A `serve_completions()` worker blocked in the kernel is not NOP'd: the
-leave flag is enough for the host park, and the workers keep reaping.
-`stop_serving()` still forces a NOP so a worker blocked in the kernel
-can observe stop.
+A `serve_completions()` worker blocked in the kernel is not NOP'd by
+`break_wait()`: the leave flag is enough for the host park, and the
+workers keep reaping. `stop_serving()` posts that NOP itself so a
+worker blocked in the kernel can observe stop. The NOP does not set
+the leave flag.
 
 `skip_owner_break_wait` is fixed when the ring is created (default true).
 A `break_wait()` from the creating thread does nothing unless that thread
@@ -885,8 +886,10 @@ inline `wait_async` host: the creating thread must be able to arm the wake
 before that other thread parks. Honouring the call only once a waiter is
 already inside the kernel would drop the early wake. Assigning
 `ring.skip_owner_break_wait` raises `AttributeError`. `stop_serving()`
-asks the workers to quit and posts its NOP from the creating thread. A
-sole `wait()` does not watch that call.
+asks the workers to quit and posts its NOP from the creating thread.
+`wait()` and `poll()` ignore that call. They leave on `break_wait()`
+or their deadline, the same way those sleeps are sliced, whether or
+not a service thread has joined.
 
 An enter the kernel rejects is `OSError` on that worker. `poll()` does
 not publish. A host that only polls calls `submit()`. Which sleep
@@ -895,8 +898,14 @@ publishes is [Auto-submit](docs/AUTO_SUBMIT.md).
 `wait()` is the host's entry into the same reap loop as
 `serve_completions()`. While workers are running the caller competes
 for the harvest and runs callbacks. With no service thread it is the
-sole reaper, and the receive slot stays held so a service thread
-cannot start until the call returns. A positive timeout is the longest
+sole reaper. `Ring.running` is true for the whole call, and for
+`poll()` the same way. It stays true while a service thread is inside
+`serve_completions()`. `Ring.server_count` is how many of those calls
+are inside. `wait()` and `poll()` are not counted. The stop flag stays
+set until `reset_serving()`, so a worker that has not entered yet still
+returns. A service thread may start during the call.
+A second `wait()` still cannot. A callback must not
+call `wait()`, `poll()`, or `serve_completions()`. A positive timeout is the longest
 the call may block waiting. Callback delivery sits outside that bound,
 so the call can run longer than the timeout. It may also return sooner.
 `wait(0)` does not block: it peeks while the completion queue has
@@ -938,12 +947,15 @@ Each worker calls
 to exit. Other threads never enter the completion queue. Under
 `SINGLE_ISSUER` without `SQPOLL`, a worker that publishes gets `OSError`
 (see the setup-flags caveat).
-`stop_serving()` sets the
-stop flag, wakes queue waiters, and uses `break_wait()` so a worker blocked
-in the kernel wait can observe stop and exit. The caller owns the threads, so the
+`stop_serving()` sets the stop flag, wakes queue waiters, and posts a
+NOP so a worker blocked in the kernel wait can observe stop and exit.
+It does not end `wait()` or `poll()`. The caller owns the threads, so the
 caller must join them before closing the ring; `close()` and `__exit__()` raise
-while completion service is still active. `reset_serving()` clears the stop flag
-so a fresh set of workers can enter `serve_completions()` again. If a delivery
+while completion service is still active. The stop flag stays set until
+`reset_serving()`, so a worker that has not entered yet still returns.
+Join the workers you stopped, then `reset_serving()`, before starting
+another set. `reset_serving()` raises `RuntimeError` while a worker is
+still inside. If a delivery
 callback raises, the ring invokes `exception_handler` when one is set. The handler
 receives a context dict with `message`, `exception`, `ring`, and `completion`
 (the CQE being delivered). When the handler returns normally, that worker

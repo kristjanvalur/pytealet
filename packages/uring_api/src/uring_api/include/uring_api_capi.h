@@ -149,6 +149,7 @@ typedef struct UringApi_CAPI {
     unsigned int (*ring_sq_entries)(PyObject *ring);
     unsigned int (*ring_cq_entries)(PyObject *ring);
     int (*ring_closed)(PyObject *ring);
+    /* 1 while wait(), poll(), or serve_completions() is inside. */
     int (*ring_running)(PyObject *ring);
 
     /*
