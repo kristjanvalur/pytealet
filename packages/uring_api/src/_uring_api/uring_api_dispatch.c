@@ -307,8 +307,7 @@ static void submit_wake_nop(UringApiRing *self) {
  * will arrive soon enough. The owner skip returns before the latch,
  * unless that thread is already inside wait() or poll().
  * stop_serving does not come through here. it always posts this NOP
- * and does not set this latch. the host ignores that call because
- * its stack is as_wait, the same way it slices.
+ * and does not set this latch.
  */
 int UringApiRing_break_wait_impl(UringApiRing *self) {
     int skip_owner;

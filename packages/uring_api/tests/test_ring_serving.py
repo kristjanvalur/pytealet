@@ -448,6 +448,10 @@ def test_serve_completions_joins_an_active_wait():
             worker = threading.Thread(target=run_worker)
             worker.start()
             assert parked.is_alive()
+            deadline = time.monotonic() + 1.0
+            while ring.server_count < 1 and time.monotonic() < deadline:
+                time.sleep(0.001)
+            assert ring.server_count >= 1
 
             buf = bytearray(4)
             ring.prepare_recv(left.fileno(), buf, 0, 1)
