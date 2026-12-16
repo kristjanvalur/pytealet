@@ -37,7 +37,16 @@ void ring_pending_dec(UringApiRing *self) {
     uring_api_refcount_mutex_unlock(&self->refcount_mutex);
 }
 
-unsigned int ring_pending_count(UringApiRing *self) { return self->pending_count; }
+/* strictly not necessary. an aligned word does not tear. kept for
+ * hygienic purposes, so the read uses the same mutex as the updates. */
+unsigned int ring_pending_count(UringApiRing *self) {
+    unsigned int count;
+
+    uring_api_refcount_mutex_lock(&self->refcount_mutex);
+    count = self->pending_count;
+    uring_api_refcount_mutex_unlock(&self->refcount_mutex);
+    return count;
+}
 
 int normalize_ret_errno(int ret) {
     if (ret < 0) {

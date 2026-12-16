@@ -331,7 +331,10 @@ class _FakeUringRing:
     def pending_count(self) -> int:
         """In-flight armed Completions (matches ``Ring.pending_count()``)."""
 
-        return self._pending_count
+        # strictly not necessary. kept for hygienic purposes, so the
+        # read uses the same lock as the updates.
+        with self._cq_lock:
+            return self._pending_count
 
     def _note_armed(self) -> None:
         with self._cq_lock:
