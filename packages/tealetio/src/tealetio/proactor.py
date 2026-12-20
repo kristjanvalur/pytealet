@@ -3326,7 +3326,7 @@ class UringProactor(ProactorBase):
         # failures after this are usage or internal errors; we do not recover the fd.
         completion = self._ring.construct_send_all(fd, data, flags)
         completion.skip_all = True
-        close = self._ring.construct_close_nowait(fd)
+        close = self._ring.construct_close(fd, callback=False)
         self._ring.prepare([completion, close])
 
     def sendto(self, sock: socket.socket, data: Any, address: Any, callback: _OneshotCallback) -> OpHandle:

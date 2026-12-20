@@ -1,6 +1,9 @@
 """Per-SQ callback delivery. The slot wins; user_data stays a token."""
 
+import errno
+import os
 import socket
+import time
 
 import pytest
 
@@ -180,8 +183,10 @@ def test_accept_multishot_shell_copies_callback():
             seen.append(completion.callback)
 
         with uring_api.Ring(flags=0) as ring:
-            armed = ring.prepare_accept_multishot(listener.fileno(), socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC, None)
-            armed.callback = on_accept
+            armed = ring.prepare_accept_multishot(
+                listener.fileno(), socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC, None, 0, on_accept
+            )
+            assert armed.callback is on_accept
             assert ring.submit() >= 1
             client.connect(listener.getsockname())
             ring.wait(2.0)
@@ -190,3 +195,113 @@ def test_accept_multishot_shell_copies_callback():
     finally:
         client.close()
         listener.close()
+
+
+def test_prepare_accept_takes_callback():
+    require_uring()
+    listener = socket.socket()
+    client = socket.socket()
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.setblocking(False)
+        seen = []
+
+        def on_accept(completion):
+            seen.append(completion.res)
+            os.close(completion.res)
+
+        with uring_api.Ring(flags=0) as ring:
+            pending = ring.prepare_accept(
+                listener.fileno(), socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC, None, on_accept
+            )
+            assert pending.callback is on_accept
+            assert ring.submit() >= 1
+            client.connect(listener.getsockname())
+            ring.wait(2.0)
+        assert seen
+        assert seen[0] >= 0
+    finally:
+        client.close()
+        listener.close()
+
+
+def test_callback_false_sets_skip_all_and_keeps_the_handle():
+    require_uring()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    fd = sock.detach()
+    try:
+        with uring_api.Ring(flags=0) as ring:
+            close = ring.prepare_close(fd, callback=False)
+            assert close.skip_all is True
+            assert close.skip_success is True
+            assert close.callback is None
+            assert ring.submit() >= 1
+            ring.wait(0.2)
+            assert close.prepared is True
+        with pytest.raises(OSError) as excinfo:
+            os.fstat(fd)
+        assert excinfo.value.errno == errno.EBADF
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def test_callback_false_rejected_on_recv_and_send():
+    require_uring()
+    left, right = _pair()
+    try:
+        with uring_api.Ring(flags=0) as ring:
+            buf = bytearray(4)
+            with pytest.raises(ValueError, match="skip_all"):
+                ring.prepare_recv(left.fileno(), buf, 0, None, False)
+            with pytest.raises(ValueError, match="skip_all"):
+                ring.prepare_send(left.fileno(), b"x", 0, None, False)
+    finally:
+        left.close()
+        right.close()
+
+
+def test_send_all_callback_false_is_silent():
+    require_uring()
+    left, right = _pair()
+    try:
+        with uring_api.Ring(flags=0) as ring:
+            pending = ring.prepare_send_all(left.fileno(), b"hello", 0, None, False)
+            assert pending.skip_all is True
+            assert pending.callback is None
+            assert ring.submit() >= 1
+            ring.wait(0.2)
+            assert pending.res == 5
+            assert right.recv(8) == b"hello"
+    finally:
+        left.close()
+        right.close()
+
+
+def test_send_all_callback_false_keeps_a_cancellable_handle():
+    require_uring()
+    left, right = _pair()
+    try:
+        left.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024)
+        right.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+        payload = b"x" * (256 * 1024)
+        with uring_api.Ring(flags=0) as ring:
+            pending = ring.prepare_send_all(left.fileno(), payload, 0, None, False)
+            cancel = ring.prepare_cancel(pending, callback=False)
+            assert pending.skip_all is True
+            assert cancel.skip_all is True
+            assert ring.submit() >= 1
+            deadline = time.monotonic() + 2.0
+            while ring.pending_count() and time.monotonic() < deadline:
+                ring.wait(0.05)
+            if pending.res == len(payload):
+                pytest.skip("kernel accepted the whole payload before cancel")
+            assert pending.res < 0
+            assert -pending.res == errno.ECANCELED
+    finally:
+        left.close()
+        right.close()

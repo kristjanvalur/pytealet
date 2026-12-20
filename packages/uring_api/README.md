@@ -52,10 +52,20 @@ A completion can name the function that should run when it finishes.
 Delivery calls `completion.callback` with the completion when that slot is
 set, and otherwise calls the ring callback. `user_data` stays a token
 either way, including when that token is itself callable.
-`prepare_recv`, `prepare_send`, and `prepare_send_all` take the callable
-after `user_data`. On recv, `timeout` stays keyword-only. Other operations
-assign `Completion.callback` before `prepare`, because a service thread can
-reap as soon as the SQE is visible.
+The common `construct_*` and `prepare_*` methods take that callable after
+`user_data`. Multishot methods keep `base_sequence` before the callback, so
+existing positional calls stay valid. On recv, `timeout` stays keyword-only.
+Close `abortive` and cancel `no_deliver_multi` stay keyword-only. File
+operations, datagrams, and zero-copy send still assign `Completion.callback`
+before `prepare`, because a service thread can reap as soon as the SQE is
+visible.
+
+`callback=False` is skip-all. It is valid on close, shutdown, cancel,
+poll_remove, and `send_all`. The slot stays empty, no callback runs, and
+the method still returns the `Completion`, so a parked close or a
+`send_all` can still be cancelled. Kinds that must deliver, including
+recv and send, raise `ValueError`. `prepare_*_nowait` remains the
+lightweight path: it returns `None` and does not keep a handle.
 
 The same slot can hold a native function instead of that callable. The C
 API installs it with `completion_set_c_callback`. The function is
@@ -456,8 +466,8 @@ and do not show up in `wait()`. Accept, poll, and oneshot targets are not
 affected. The cancel does not have to enter the kernel for that to take
 effect. The cancel request itself, when you used the waitable helper, is
 still delivered.
-To batch with waitable ops, use `construct_close_nowait(fd)` (or set
-`completion.skip_all = True` on a constructed close/shutdown/cancel/poll_remove)
+To batch with waitable ops, construct the close, shutdown, cancel, or
+poll_remove with `callback=False` (or set `completion.skip_all = True`)
 and pass it to `prepare`. On kernels with
 `IORING_FEAT_CQE_SKIP`, successful nowait ops post no CQE
 (`IOSQE_CQE_SKIP_SUCCESS`). Failed nowait CQEs (`res < 0`) invoke optional
