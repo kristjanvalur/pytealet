@@ -6,11 +6,12 @@ server: a failed prepare drops the connection object and can leave the
 accepted fd open, and the exception handler keeps accepting.
 
 One multishot accept feeds a connection object. That object is a state
-machine driven only by the ring callback: recv into a caller-owned buffer
-until the header block ends, send one fixed response, then recv again.
-Bytes already read past that header stay buffered, so a second request on
-the same connection is answered without waiting. A recv of 0 closes the fd
-with ``prepare_close_nowait``, which does not deliver a callback.
+machine driven by a per-completion callback on each prepare: recv into a
+caller-owned buffer until the header block ends, send one fixed response,
+then recv again. Bytes already read past that header stay buffered, so a
+second request on the same connection is answered without waiting. A recv
+of 0 closes the fd with ``prepare_close_nowait``, which does not deliver a
+callback. The ring itself has no fallback callback.
 
 The body matches the tealetio light bench. ``--keep-alive`` (the default)
 sends ``Connection: keep-alive`` and, after that response, recvs the next
@@ -102,7 +103,8 @@ class Conn:
         self._live = True
 
     def arm_recv(self) -> None:
-        self.ring.prepare_recv(self.fd, self.scratch, 0, self)
+        # a fresh bound method each arm. the callback carries this connection.
+        self.ring.prepare_recv(self.fd, self.scratch, 0, self, self.on_recv)
 
     def arm_send(self) -> None:
         # the full response is the common case. a short write keeps the tail alive
@@ -111,9 +113,9 @@ class Conn:
         self._send_buf = buf
         # send_all consumes short writes inside the ring and completes once
         if self.send_all:
-            self.ring.prepare_send_all(self.fd, buf, 0, self)
+            self.ring.prepare_send_all(self.fd, buf, 0, self, self.on_send)
             return
-        self.ring.prepare_send(self.fd, buf, 0, self)
+        self.ring.prepare_send(self.fd, buf, 0, self, self.on_send)
 
     def close(self) -> None:
         if not self._live:
@@ -165,7 +167,7 @@ class Conn:
 
 
 class Server:
-    """Multishot accept plus the per-connection callback."""
+    """Multishot accept. Each accepted fd owns its own recv and send callbacks."""
 
     def __init__(
         self,
@@ -182,22 +184,11 @@ class Server:
         self._stopped = False
 
     def arm_accept(self) -> None:
-        self.ring.prepare_accept_multishot(self.listener.fileno(), _ACCEPT_FLAGS, None)
+        # MORE shells copy this callback. the terminal completion uses it too.
+        self.ring.prepare_accept_multishot(self.listener.fileno(), _ACCEPT_FLAGS, None, 0, self._on_accept)
 
     def stop(self) -> None:
         self._stopped = True
-
-    def on_completion(self, completion: uring_api.Completion) -> None:
-        kind = completion.kind
-        if kind == uring_api.COMPLETION_KIND_ACCEPT:
-            self._on_accept(completion)
-            return
-        conn = completion.user_data
-        if kind == uring_api.COMPLETION_KIND_RECV:
-            conn.on_recv(completion)
-            return
-        if kind in (uring_api.COMPLETION_KIND_SEND, uring_api.COMPLETION_KIND_SEND_ALL):
-            conn.on_send(completion)
 
     def _on_accept(self, completion: uring_api.Completion) -> None:
         if completion.res >= 0:
@@ -227,7 +218,6 @@ def _ring_flags(*, sqpoll: bool, single_issuer: bool) -> int:
 
 
 def _serve(ring: uring_api.Ring, server: Server, workers: int) -> None:
-    ring.callback = server.on_completion
     ring.exception_handler = _report_exception
     server.arm_accept()
     ring.submit()
