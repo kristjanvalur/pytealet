@@ -1,6 +1,6 @@
 from collections.abc import Callable, Sequence
 from types import TracebackType
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 # Non-negative byte offset for prepare_read/prepare_write (negative values raise ValueError).
 FileOffset: TypeAlias = int
@@ -133,6 +133,11 @@ class Completion:
     @timeout.setter
     def timeout(self, value: float | None) -> None: ...
 
+# None or omitted: ring fallback. A callable is the per-SQ slot.
+SqCallback: TypeAlias = Callable[[Completion], object] | None
+# False is skip_all: no callback, handle still returned. Only skip_all kinds accept it.
+SkipAllCallback: TypeAlias = SqCallback | Literal[False]
+
 class Ring:
     def __init__(
         self,
@@ -191,7 +196,6 @@ class Ring:
         buf: Any,
         flags: int = 0,
         user_data: object = None,
-        callback: Callable[[Completion], object] | None = None,
         *,
         timeout: float | None = None,
     ) -> Completion: ...
@@ -201,15 +205,24 @@ class Ring:
         buf: Any,
         flags: int = 0,
         user_data: object = None,
-        callback: Callable[[Completion], object] | None = None,
+        callback: SqCallback = None,
         *,
         timeout: float | None = None,
     ) -> Completion: ...
     def construct_recv_buf(
-        self, fd: int, buf_group: BufGroup, flags: int = 0, user_data: object = None
+        self,
+        fd: int,
+        buf_group: BufGroup,
+        flags: int = 0,
+        user_data: object = None,
     ) -> Completion: ...
     def prepare_recv_buf(
-        self, fd: int, buf_group: BufGroup, flags: int = 0, user_data: object = None
+        self,
+        fd: int,
+        buf_group: BufGroup,
+        flags: int = 0,
+        user_data: object = None,
+        callback: SqCallback = None,
     ) -> Completion: ...
     # METH_FASTCALL at the C layer: keyword arguments are not accepted.
     def construct_recv_multishot(
@@ -228,6 +241,7 @@ class Ring:
         flags: int = 0,
         user_data: object = None,
         base_sequence: int = 0,
+        callback: SqCallback = None,
         /,
     ) -> Completion: ...
     def construct_send(
@@ -236,7 +250,6 @@ class Ring:
         data: Any,
         flags: int = 0,
         user_data: object = None,
-        callback: Callable[[Completion], object] | None = None,
         /,
     ) -> Completion: ...
     def construct_send_all(
@@ -245,7 +258,6 @@ class Ring:
         data: Any,
         flags: int = 0,
         user_data: object = None,
-        callback: Callable[[Completion], object] | None = None,
         /,
     ) -> Completion: ...
     def construct_send_zc(
@@ -258,7 +270,7 @@ class Ring:
         data: Any,
         flags: int = 0,
         user_data: object = None,
-        callback: Callable[[Completion], object] | None = None,
+        callback: SqCallback = None,
         /,
     ) -> Completion: ...
     def prepare_send_all(
@@ -267,94 +279,185 @@ class Ring:
         data: Any,
         flags: int = 0,
         user_data: object = None,
-        callback: Callable[[Completion], object] | None = None,
+        callback: SkipAllCallback = None,
         /,
     ) -> Completion: ...
     def prepare_send_zc(
-        self, fd: int, data: Any, flags: int = 0, zc_flags: int = 0, user_data: object = None, /
+        self,
+        fd: int,
+        data: Any,
+        flags: int = 0,
+        zc_flags: int = 0,
+        user_data: object = None,
+        callback: SqCallback = None,
+        /,
     ) -> Completion: ...
     def construct_recvmsg(self, fd: int, buf: Any, flags: int = 0, user_data: object = None) -> Completion: ...
-    def prepare_recvmsg(self, fd: int, buf: Any, flags: int = 0, user_data: object = None) -> Completion: ...
+    def prepare_recvmsg(
+        self, fd: int, buf: Any, flags: int = 0, user_data: object = None, callback: SqCallback = None
+    ) -> Completion: ...
     def construct_sendto(
         self, fd: int, data: Any, address: Any, flags: int = 0, user_data: object = None
     ) -> Completion: ...
     def prepare_sendto(
-        self, fd: int, data: Any, address: Any, flags: int = 0, user_data: object = None
+        self,
+        fd: int,
+        data: Any,
+        address: Any,
+        flags: int = 0,
+        user_data: object = None,
+        callback: SqCallback = None,
     ) -> Completion: ...
     def construct_sendmsg(
         self, fd: int, data: Any, address: Any = None, flags: int = 0, user_data: object = None
     ) -> Completion: ...
     def prepare_sendmsg(
-        self, fd: int, data: Any, address: Any = None, flags: int = 0, user_data: object = None
+        self,
+        fd: int,
+        data: Any,
+        address: Any = None,
+        flags: int = 0,
+        user_data: object = None,
+        callback: SqCallback = None,
     ) -> Completion: ...
     def construct_sendmsg_zc(
         self, fd: int, data: Any, address: Any = None, flags: int = 0, user_data: object = None
     ) -> Completion: ...
     def prepare_sendmsg_zc(
-        self, fd: int, data: Any, address: Any = None, flags: int = 0, user_data: object = None
+        self,
+        fd: int,
+        data: Any,
+        address: Any = None,
+        flags: int = 0,
+        user_data: object = None,
+        callback: SqCallback = None,
     ) -> Completion: ...
     def construct_accept(self, fd: int, flags: int = 0, user_data: object = None, /) -> Completion: ...
-    def prepare_accept(self, fd: int, flags: int = 0, user_data: object = None, /) -> Completion: ...
+    def prepare_accept(
+        self, fd: int, flags: int = 0, user_data: object = None, callback: SqCallback = None, /
+    ) -> Completion: ...
     def construct_accept_multishot(
-        self, fd: int, flags: int = 0, user_data: object = None, base_sequence: int = 0, /
+        self,
+        fd: int,
+        flags: int = 0,
+        user_data: object = None,
+        base_sequence: int = 0,
+        /,
     ) -> Completion: ...
     def prepare_accept_multishot(
-        self, fd: int, flags: int = 0, user_data: object = None, base_sequence: int = 0, /
+        self,
+        fd: int,
+        flags: int = 0,
+        user_data: object = None,
+        base_sequence: int = 0,
+        callback: SqCallback = None,
+        /,
     ) -> Completion: ...
     def construct_connect(self, fd: int, address: Any, user_data: object = None) -> Completion: ...
-    def prepare_connect(self, fd: int, address: Any, user_data: object = None) -> Completion: ...
+    def prepare_connect(
+        self, fd: int, address: Any, user_data: object = None, callback: SqCallback = None
+    ) -> Completion: ...
     def construct_poll(self, fd: int, mask: int, user_data: object = None, /) -> Completion: ...
-    def prepare_poll(self, fd: int, mask: int, user_data: object = None, /) -> Completion: ...
+    def prepare_poll(
+        self, fd: int, mask: int, user_data: object = None, callback: SqCallback = None, /
+    ) -> Completion: ...
     def construct_poll_multishot(
-        self, fd: int, mask: int, user_data: object = None, base_sequence: int = 0, /
+        self,
+        fd: int,
+        mask: int,
+        user_data: object = None,
+        base_sequence: int = 0,
+        /,
     ) -> Completion: ...
     def prepare_poll_multishot(
-        self, fd: int, mask: int, user_data: object = None, base_sequence: int = 0, /
+        self,
+        fd: int,
+        mask: int,
+        user_data: object = None,
+        base_sequence: int = 0,
+        callback: SqCallback = None,
+        /,
     ) -> Completion: ...
     def construct_poll_remove(self, completion: Completion, user_data: object = None, /) -> Completion: ...
-    def prepare_poll_remove(self, completion: Completion, user_data: object = None, /) -> Completion: ...
-    def construct_poll_remove_nowait(self, completion: Completion, /) -> Completion: ...
+    def prepare_poll_remove(
+        self, completion: Completion, user_data: object = None, callback: SkipAllCallback = None, /
+    ) -> Completion: ...
     def prepare_poll_remove_nowait(self, completion: Completion, /) -> None: ...
     def construct_cancel(
-        self, completion: Completion, user_data: object = None, /, *, no_deliver_multi: bool = False
+        self,
+        completion: Completion,
+        user_data: object = None,
+        /,
+        *,
+        no_deliver_multi: bool = False,
     ) -> Completion: ...
     def prepare_cancel(
-        self, completion: Completion, user_data: object = None, /, *, no_deliver_multi: bool = False
+        self,
+        completion: Completion,
+        user_data: object = None,
+        callback: SkipAllCallback = None,
+        /,
+        *,
+        no_deliver_multi: bool = False,
     ) -> Completion: ...
-    def construct_cancel_nowait(self, completion: Completion, /, *, no_deliver_multi: bool = False) -> Completion: ...
     def prepare_cancel_nowait(self, completion: Completion, /, *, no_deliver_multi: bool = False) -> None: ...
     def abort_queue(self, completion: Completion, /) -> bool: ...
     def construct_shutdown(self, fd: int, how: int, user_data: object = None, /) -> Completion: ...
-    def prepare_shutdown(self, fd: int, how: int, user_data: object = None, /) -> Completion: ...
-    def construct_shutdown_nowait(self, fd: int, how: int, /) -> Completion: ...
+    def prepare_shutdown(
+        self, fd: int, how: int, user_data: object = None, callback: SkipAllCallback = None, /
+    ) -> Completion: ...
     def prepare_shutdown_nowait(self, fd: int, how: int, /) -> None: ...
-    def construct_close(self, fd: int, user_data: object = None, /, *, abortive: bool = False) -> Completion: ...
-    def prepare_close(self, fd: int, user_data: object = None, /, *, abortive: bool = False) -> Completion: ...
-    def construct_close_nowait(self, fd: int, /, *, abortive: bool = False) -> Completion: ...
+    def construct_close(self, fd: int, user_data: object = None, *, abortive: bool = False) -> Completion: ...
+    def prepare_close(
+        self, fd: int, user_data: object = None, callback: SkipAllCallback = None, *, abortive: bool = False
+    ) -> Completion: ...
     def prepare_close_nowait(self, fd: int, /, *, abortive: bool = False) -> None: ...
     def construct_read(self, fd: int, buf: Any, offset: FileOffset, user_data: object = None) -> Completion: ...
-    def prepare_read(self, fd: int, buf: Any, offset: FileOffset, user_data: object = None) -> Completion: ...
+    def prepare_read(
+        self, fd: int, buf: Any, offset: FileOffset, user_data: object = None, callback: SqCallback = None
+    ) -> Completion: ...
     def construct_write(self, fd: int, data: Any, offset: FileOffset, user_data: object = None) -> Completion: ...
-    def prepare_write(self, fd: int, data: Any, offset: FileOffset, user_data: object = None) -> Completion: ...
+    def prepare_write(
+        self, fd: int, data: Any, offset: FileOffset, user_data: object = None, callback: SqCallback = None
+    ) -> Completion: ...
     def construct_openat(
         self, dfd: int, path: str, flags: int, mode: int = 0, user_data: object = None
     ) -> Completion: ...
     def prepare_openat(
-        self, dfd: int, path: str, flags: int, mode: int = 0, user_data: object = None
+        self,
+        dfd: int,
+        path: str,
+        flags: int,
+        mode: int = 0,
+        user_data: object = None,
+        callback: SqCallback = None,
     ) -> Completion: ...
     def construct_statx(
         self, dfd: int, path: str, flags: int, mask: int, buf: Any, user_data: object = None
     ) -> Completion: ...
     def prepare_statx(
-        self, dfd: int, path: str, flags: int, mask: int, buf: Any, user_data: object = None
+        self,
+        dfd: int,
+        path: str,
+        flags: int,
+        mask: int,
+        buf: Any,
+        user_data: object = None,
+        callback: SqCallback = None,
     ) -> Completion: ...
     def construct_statx_fdsize(self, fd: int, user_data: object = None) -> Completion: ...
-    def prepare_statx_fdsize(self, fd: int, user_data: object = None) -> Completion: ...
+    def prepare_statx_fdsize(self, fd: int, user_data: object = None, callback: SqCallback = None) -> Completion: ...
     def construct_socket(
         self, domain: int, type: int, protocol: int = 0, flags: int = 0, user_data: object = None
     ) -> Completion: ...
     def prepare_socket(
-        self, domain: int, type: int, protocol: int = 0, flags: int = 0, user_data: object = None
+        self,
+        domain: int,
+        type: int,
+        protocol: int = 0,
+        flags: int = 0,
+        user_data: object = None,
+        callback: SqCallback = None,
     ) -> Completion: ...
     def wait(self, timeout: float | None = None) -> None: ...
     def __enter__(self) -> Ring: ...

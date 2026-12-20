@@ -549,7 +549,7 @@ def test_construct_poll_remove_of_unprepared_target():
         writer.close()
 
 
-def test_construct_close_nowait_is_hold_only():
+def test_construct_close_skip_all_is_hold_only():
     require_uring()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -559,10 +559,12 @@ def test_construct_close_nowait_is_hold_only():
         reader.setblocking(False)
         writer.setblocking(False)
         with uring_api.Ring() as ring:
-            close = ring.construct_close_nowait(fd)
+            close = ring.construct_close(fd)
+            close.skip_all = True
             send = ring.construct_send(writer.fileno(), b"hi")
             assert close.skip_all is True
             assert close.skip_success is True
+            assert close.callback is None
             assert close.prepared is False
             assert ring.prepare([send, close]) == 2
             assert close.prepared is True

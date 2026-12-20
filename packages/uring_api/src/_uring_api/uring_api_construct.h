@@ -64,10 +64,6 @@ PyObject *UringApiRing_construct_socket_impl(UringApiRing *self, int domain, int
                                              PyObject *user_data);
 PyObject *UringApiRing_construct_poll_remove_impl(UringApiRing *self, PyObject *target_completion, PyObject *user_data);
 PyObject *UringApiRing_construct_cancel_impl(UringApiRing *self, PyObject *target_completion, PyObject *user_data);
-PyObject *UringApiRing_construct_close_nowait_impl(UringApiRing *self, int fd, int abortive);
-PyObject *UringApiRing_construct_shutdown_nowait_impl(UringApiRing *self, int fd, int how);
-PyObject *UringApiRing_construct_cancel_nowait_impl(UringApiRing *self, PyObject *target_completion);
-PyObject *UringApiRing_construct_poll_remove_nowait_impl(UringApiRing *self, PyObject *target_completion);
 PyObject *UringApiRing_prepare_send_impl(UringApiRing *self, int fd, Py_buffer *view, unsigned int flags,
                                          PyObject *user_data);
 PyObject *UringApiRing_prepare_send_zc_impl(UringApiRing *self, int fd, Py_buffer *view, unsigned int flags,
@@ -133,10 +129,6 @@ PyObject *UringApiRing_construct_close(UringApiRing *self, URING_API_PARSE_ARGS)
 PyObject *UringApiRing_construct_socket(UringApiRing *self, URING_API_PARSE_ARGS);
 PyObject *UringApiRing_construct_poll_remove(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs);
 PyObject *UringApiRing_construct_cancel(UringApiRing *self, URING_API_PARSE_ARGS);
-PyObject *UringApiRing_construct_close_nowait(UringApiRing *self, URING_API_PARSE_ARGS);
-PyObject *UringApiRing_construct_shutdown_nowait(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs);
-PyObject *UringApiRing_construct_cancel_nowait(UringApiRing *self, URING_API_PARSE_ARGS);
-PyObject *UringApiRing_construct_poll_remove_nowait(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs);
 PyObject *UringApiRing_prepare(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs);
 PyObject *UringApiRing_prepare_send(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs);
 PyObject *UringApiRing_prepare_send_all(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs);
