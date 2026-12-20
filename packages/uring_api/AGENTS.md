@@ -228,14 +228,15 @@ and the next leg are separate from that publish is `docs/SEND_ALL.md`.
 Keep these when changing the C path. They are not restated in those docs.
 
 - **Argument order:** `construct_*` / `prepare_*` take SQE cargo first and
-  `user_data` last. The common methods then take an optional callback.
-  Multishot methods keep `base_sequence` before that callback. Recv
-  `timeout` stays keyword-only. Close `abortive` and cancel
-  `no_deliver_multi` stay keyword-only. `None` or omitted leaves the slot
-  empty. `False` sets `skip_all` and still returns the handle; kinds that
-  reject `skip_all` raise. File ops, datagrams, and zero-copy send still
-  set `Completion.callback` before the SQE can be reaped. METH_FASTCALL
-  three-arg send/accept is flags, not a token. `openat` is
+  `user_data` last. `prepare_*` then takes an optional callback.
+  `construct_*` does not: after construct the handle is not
+  kernel-visible, so `Completion.callback`, `skip_all`, `sequence`, and
+  reverse links can be set before `Ring.prepare`. Multishot methods keep
+  `base_sequence` before that callback. Recv `timeout` stays keyword-only.
+  Close `abortive` and cancel `no_deliver_multi` stay keyword-only.
+  `None` or omitted leaves the slot empty. `False` sets `skip_all` and
+  still returns the handle; kinds that reject `skip_all` raise.
+  METH_FASTCALL three-arg send/accept is flags, not a token. `openat` is
   `dfd, path, flags, mode, user_data`.
 - **Per-SQ callback:** one word on the completion. Bit 12
   (`URING_API_C_CALLBACK_NATIVE`) means a C function
@@ -285,8 +286,8 @@ Keep these when changing the C path. They are not restated in those docs.
   `nowait_post_or_defer`. A free slot that need not park posts a tagged
   SQE. Otherwise they construct a temporary `skip_all` completion, prepare
   it, and drop the handle, so the conflict FIFO is the same path.
-  `construct_*_nowait` is gone: `construct_*(..., callback=False)` is the
-  hold-and-batch form.
+  `construct_*_nowait` is gone: construct the op, set `skip_all`, then
+  `prepare` is the hold-and-batch form.
   `nowait_error_handler` runs after the CQ drain, not under the drain
   lock. Handler errors go through `exception_handler`. The drain does not
   fail for nowait. Nowait cancel `-ENOENT` / `-EALREADY` stay silent.

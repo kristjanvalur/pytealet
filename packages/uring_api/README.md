@@ -52,13 +52,14 @@ A completion can name the function that should run when it finishes.
 Delivery calls `completion.callback` with the completion when that slot is
 set, and otherwise calls the ring callback. `user_data` stays a token
 either way, including when that token is itself callable.
-The common `construct_*` and `prepare_*` methods take that callable after
-`user_data`. Multishot methods keep `base_sequence` before the callback, so
-existing positional calls stay valid. On recv, `timeout` stays keyword-only.
-Close `abortive` and cancel `no_deliver_multi` stay keyword-only. File
-operations, datagrams, and zero-copy send still assign `Completion.callback`
-before `prepare`, because a service thread can reap as soon as the SQE is
-visible.
+The `prepare_*` methods take that callable after `user_data`. Multishot
+methods keep `base_sequence` before the callback, so existing positional
+calls stay valid. On recv, `timeout` stays keyword-only. Close `abortive`
+and cancel `no_deliver_multi` stay keyword-only. `construct_*` stays
+cargo-only: after construct the handle is not kernel-visible, so
+`Completion.callback`, `skip_all`, `sequence`, and reverse links can be
+set before `Ring.prepare`. Setting `Completion.callback` after `prepare_*`
+returns is unsafe once `serve_completions` is running.
 
 `callback=False` is skip-all. It is valid on close, shutdown, cancel,
 poll_remove, and `send_all`. The slot stays empty, no callback runs, and
@@ -467,8 +468,8 @@ affected. The cancel does not have to enter the kernel for that to take
 effect. The cancel request itself, when you used the waitable helper, is
 still delivered.
 To batch with waitable ops, construct the close, shutdown, cancel, or
-poll_remove with `callback=False` (or set `completion.skip_all = True`)
-and pass it to `prepare`. On kernels with
+poll_remove, set `completion.skip_all = True`, and pass it to `prepare`.
+On kernels with
 `IORING_FEAT_CQE_SKIP`, successful nowait ops post no CQE
 (`IOSQE_CQE_SKIP_SUCCESS`). Failed nowait CQEs (`res < 0`) invoke optional
 `Ring.nowait_error_handler` (successful CQEs, when posted without

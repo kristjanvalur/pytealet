@@ -726,9 +726,7 @@ static PyMethodDef UringApiRing_methods[] = {
      "Binds the buffer, fd, flags, and user_data so reverse links can be armed\n"
      "before ring.prepare(...). flags is MSG_* plus optional POLL_FIRST;\n"
      "bit 0 is also MSG_OOB and is applied as ioprio, not OOB.\n"
-     "callback is an optional per-SQ callable, positional before the\n"
-     "keyword-only timeout. None leaves the slot empty. False is rejected:\n"
-     "recv cannot skip delivery.\n"
+     "Set Completion.callback after construct and before prepare.\n"
      "timeout is keyword-only sugar for Completion.timeout: a relative\n"
      "monotonic link timeout in seconds, or None. Truncated toward zero to\n"
      "nanoseconds. 0 arms an already-expired timer. Set or clear the\n"
@@ -738,7 +736,8 @@ static PyMethodDef UringApiRing_methods[] = {
      "-EINTR, the same as a cancel. Does not make the recv kernel-visible."},
     {"prepare_recv", _PyCFunction_CAST(UringApiRing_prepare_recv), URING_API_METH_KEYWORDS,
      "Construct and prepare a recv (construct_recv + prepare).\n\n"
-     "callback is the same optional positional callable as construct_recv.\n"
+     "callback is an optional per-SQ callable after user_data. None leaves\n"
+     "the slot empty. False is rejected: recv cannot skip delivery.\n"
      "timeout stays keyword-only, the same Completion.timeout sugar.\n"
      "A timeout reserves two SQEs before either is filled. Neither is taken\n"
      "until both fit. A ring with fewer than two entries raises RuntimeError\n"
@@ -748,33 +747,29 @@ static PyMethodDef UringApiRing_methods[] = {
      "A full queue submits to free both slots, then both are filled. A\n"
      "failed enter does not take either new slot and is OSError."},
     {"construct_recv_buf", _PyCFunction_CAST(UringApiRing_construct_recv_buf), URING_API_METH_KEYWORDS,
-     "Construct a one-shot provided-buffer recv Completion without reserving an SQE.\n\n"
-     "callback is the optional per-SQ callable after user_data. None leaves the slot empty."},
+     "Construct a one-shot provided-buffer recv Completion without reserving an SQE."},
     {"prepare_recv_buf", _PyCFunction_CAST(UringApiRing_prepare_recv_buf), URING_API_METH_KEYWORDS,
      "Construct and prepare a provided-buffer recv (convenience for construct_recv_buf + prepare).\n\n"
-     "callback is the same optional callable as construct_recv_buf."},
+     "callback is the optional per-SQ callable after user_data. None leaves the slot empty."},
     {"construct_recv_multishot", _PyCFunction_CAST(UringApiRing_construct_recv_multishot), METH_FASTCALL,
      "Construct a multishot provided-buffer recv Completion without reserving an SQE.\n\n"
-     "Positional only: fd, buf_group, flags=0, user_data=None, base_sequence=0, callback=None.\n"
-     "base_sequence seeds completion.sequence before prepare fills the SQE.\n"
-     "callback stays after base_sequence so existing five-arg calls keep working."},
+     "Positional only: fd, buf_group, flags=0, user_data=None, base_sequence=0.\n"
+     "base_sequence seeds completion.sequence before prepare fills the SQE."},
     {"prepare_recv_multishot", _PyCFunction_CAST(UringApiRing_prepare_recv_multishot), METH_FASTCALL,
      "Construct and prepare a multishot provided-buffer recv (convenience for construct_recv_multishot + prepare).\n\n"
-     "Positional only: fd, buf_group, flags=0, user_data=None, base_sequence=0, callback=None."},
+     "Positional only: fd, buf_group, flags=0, user_data=None, base_sequence=0, callback=None.\n"
+     "callback stays after base_sequence so existing five-arg calls keep working."},
     {"construct_send", _PyCFunction_CAST(UringApiRing_construct_send), METH_FASTCALL,
      "Construct a send Completion without reserving an SQE.\n\n"
-     "Positional only: fd, data, flags=0, user_data=None, callback=None.\n"
-     "callback is the per-SQ callable. A callable user_data is still only a token.\n"
-     "False is rejected: send cannot skip delivery.\n"
+     "Positional only: fd, data, flags=0, user_data=None.\n"
      "Binds the buffer, fd, flags, and user_data so reverse links can be armed\n"
      "before ring.prepare(...). flags is MSG_* plus optional POLL_FIRST;\n"
      "bit 0 is also MSG_OOB and is applied as ioprio, not OOB.\n"
-     "Does not make the send kernel-visible."},
+     "Does not make the send kernel-visible. Set Completion.callback before prepare."},
     {"construct_send_all", _PyCFunction_CAST(UringApiRing_construct_send_all), METH_FASTCALL,
      "Construct a send-all Completion without reserving an SQE.\n\n"
-     "Positional only: fd, data, flags=0, user_data=None, callback=None.\n"
-     "callback is the per-SQ callable. A callable user_data is still only a token.\n"
-     "False sets skip_all: no callback, and the handle is still returned.\n"
+     "Positional only: fd, data, flags=0, user_data=None.\n"
+     "Set Completion.callback or skip_all after construct and before prepare.\n"
      "One waitable that drains data with repeated send SQEs until the buffer is\n"
      "exhausted. Partial CQEs are consumed internally. Success res is total bytes.\n"
      "Completion.timeout, if set before prepare, is per leg: each submitted\n"
@@ -803,12 +798,16 @@ static PyMethodDef UringApiRing_methods[] = {
      "the prefix of the sequence may already be accepted."},
     {"prepare_send", _PyCFunction_CAST(UringApiRing_prepare_send), METH_FASTCALL,
      "Construct and prepare a send operation (convenience for construct_send + prepare).\n\n"
-     "Positional only: fd, data, flags=0, user_data=None, callback=None."},
+     "Positional only: fd, data, flags=0, user_data=None, callback=None.\n"
+     "callback is the per-SQ callable. A callable user_data is still only a token.\n"
+     "False is rejected: send cannot skip delivery."},
     {"prepare_send_all", _PyCFunction_CAST(UringApiRing_prepare_send_all), METH_FASTCALL,
      "Construct and prepare a send-all (convenience for construct_send_all + prepare).\n\n"
-     "Positional only: fd, data, flags=0, user_data=None, callback=None."},
+     "Positional only: fd, data, flags=0, user_data=None, callback=None.\n"
+     "False sets skip_all: no callback, and the handle is still returned."},
     {"prepare_send_zc", _PyCFunction_CAST(UringApiRing_prepare_send_zc), METH_FASTCALL,
      "Construct and prepare a zero-copy send (convenience for construct_send_zc + prepare).\n\n"
+     "Positional only: fd, data, flags=0, zc_flags=0, user_data=None, callback=None.\n"
      "The operation CQE is the send result. The buffer stays exported until\n"
      "the Completion is destroyed, after the internal NOTIF, so\n"
      "memoryview.release() can fail once the send has completed. bytes cannot\n"
@@ -816,15 +815,18 @@ static PyMethodDef UringApiRing_methods[] = {
     {"construct_recvmsg", _PyCFunction_CAST(UringApiRing_construct_recvmsg), URING_API_METH_KEYWORDS,
      "Construct a recvmsg Completion without reserving an SQE."},
     {"prepare_recvmsg", _PyCFunction_CAST(UringApiRing_prepare_recvmsg), URING_API_METH_KEYWORDS,
-     "Construct and prepare a recvmsg (convenience for construct_recvmsg + prepare)."},
+     "Construct and prepare a recvmsg (convenience for construct_recvmsg + prepare).\n\n"
+     "callback is the optional per-SQ callable after user_data."},
     {"construct_sendto", _PyCFunction_CAST(UringApiRing_construct_sendto), URING_API_METH_KEYWORDS,
      "Construct a sendto Completion without reserving an SQE."},
     {"prepare_sendto", _PyCFunction_CAST(UringApiRing_prepare_sendto), URING_API_METH_KEYWORDS,
-     "Construct and prepare a sendto (convenience for construct_sendto + prepare)."},
+     "Construct and prepare a sendto (convenience for construct_sendto + prepare).\n\n"
+     "callback is the optional per-SQ callable after user_data."},
     {"construct_sendmsg", _PyCFunction_CAST(UringApiRing_construct_sendmsg), URING_API_METH_KEYWORDS,
      "Construct a sendmsg Completion without reserving an SQE."},
     {"prepare_sendmsg", _PyCFunction_CAST(UringApiRing_prepare_sendmsg), URING_API_METH_KEYWORDS,
-     "Construct and prepare a sendmsg (convenience for construct_sendmsg + prepare)."},
+     "Construct and prepare a sendmsg (convenience for construct_sendmsg + prepare).\n\n"
+     "callback is the optional per-SQ callable after user_data."},
     {"construct_sendmsg_zc", _PyCFunction_CAST(UringApiRing_construct_sendmsg_zc), URING_API_METH_KEYWORDS,
      "Construct a zero-copy sendmsg Completion without reserving an SQE.\n\n"
      "The buffer stays exported until this Completion is destroyed, after\n"
@@ -832,12 +834,13 @@ static PyMethodDef UringApiRing_methods[] = {
      "result has been delivered. Leave a mutable buffer unchanged until then."},
     {"prepare_sendmsg_zc", _PyCFunction_CAST(UringApiRing_prepare_sendmsg_zc), URING_API_METH_KEYWORDS,
      "Construct and prepare a zero-copy sendmsg (convenience for construct_sendmsg_zc + prepare).\n\n"
+     "callback is the optional per-SQ callable after user_data.\n"
      "The buffer stays exported until the Completion is destroyed, after\n"
      "the internal NOTIF. memoryview.release() can fail once the send\n"
      "result has been delivered. Leave a mutable buffer unchanged until then."},
     {"construct_accept", _PyCFunction_CAST(UringApiRing_construct_accept), METH_FASTCALL,
      "Construct an accept Completion without reserving an SQE.\n\n"
-     "Positional only: fd, flags=0, user_data=None, callback=None."},
+     "Positional only: fd, flags=0, user_data=None."},
     {"prepare_accept", _PyCFunction_CAST(UringApiRing_prepare_accept), METH_FASTCALL,
      "Construct and prepare an accept (convenience for construct_accept + prepare).\n\n"
      "Positional only: fd, flags=0, user_data=None, callback=None.\n"
@@ -846,54 +849,54 @@ static PyMethodDef UringApiRing_methods[] = {
      "sets TCP_NODELAY before the fd is delivered."},
     {"construct_accept_multishot", _PyCFunction_CAST(UringApiRing_construct_accept_multishot), METH_FASTCALL,
      "Construct a multishot accept Completion without reserving an SQE.\n\n"
-     "Positional only: fd, flags=0, user_data=None, base_sequence=0, callback=None.\n"
-     "base_sequence seeds completion.sequence before prepare fills the SQE.\n"
-     "callback stays after base_sequence so existing four-arg calls keep working."},
+     "Positional only: fd, flags=0, user_data=None, base_sequence=0.\n"
+     "base_sequence seeds completion.sequence before prepare fills the SQE."},
     {"prepare_accept_multishot", _PyCFunction_CAST(UringApiRing_prepare_accept_multishot), METH_FASTCALL,
      "Construct and prepare a multishot accept (convenience for construct_accept_multishot + prepare).\n\n"
      "Positional only: fd, flags=0, user_data=None, base_sequence=0, callback=None.\n"
+     "callback stays after base_sequence so existing four-arg calls keep working.\n"
      "ACCEPT_TCP_NODELAY in flags sets TCP_NODELAY on each accepted fd,\n"
      "including a MORE leg, and is not passed to accept4."},
     {"construct_connect", _PyCFunction_CAST(UringApiRing_construct_connect), URING_API_METH_KEYWORDS,
-     "Construct a connect Completion without reserving an SQE.\n\n"
-     "callback is the optional per-SQ callable after user_data."},
+     "Construct a connect Completion without reserving an SQE."},
     {"prepare_connect", _PyCFunction_CAST(UringApiRing_prepare_connect), URING_API_METH_KEYWORDS,
      "Construct and prepare a connect (convenience for construct_connect + prepare).\n\n"
-     "callback is the same optional callable as construct_connect."},
+     "callback is the optional per-SQ callable after user_data."},
     {"construct_poll", _PyCFunction_CAST(UringApiRing_construct_poll), METH_FASTCALL,
      "Construct a one-shot poll Completion without reserving an SQE.\n\n"
-     "Positional only: fd, mask, user_data=None, callback=None."},
+     "Positional only: fd, mask, user_data=None."},
     {"prepare_poll", _PyCFunction_CAST(UringApiRing_prepare_poll), METH_FASTCALL,
      "Construct and prepare a one-shot poll (convenience for construct_poll + prepare).\n\n"
      "Positional only: fd, mask, user_data=None, callback=None."},
     {"construct_poll_multishot", _PyCFunction_CAST(UringApiRing_construct_poll_multishot), METH_FASTCALL,
      "Construct a multishot poll Completion without reserving an SQE.\n\n"
-     "Positional only: fd, mask, user_data=None, base_sequence=0, callback=None."},
+     "Positional only: fd, mask, user_data=None, base_sequence=0."},
     {"prepare_poll_multishot", _PyCFunction_CAST(UringApiRing_prepare_poll_multishot), METH_FASTCALL,
      "Construct and prepare a multishot poll (convenience for construct_poll_multishot + prepare).\n\n"
      "Positional only: fd, mask, user_data=None, base_sequence=0, callback=None."},
     {"construct_poll_remove", _PyCFunction_CAST(UringApiRing_construct_poll_remove), METH_FASTCALL,
      "Construct a poll_remove Completion without reserving an SQE.\n\n"
-     "Positional only: completion, user_data=None, callback=None. False sets\n"
-     "skip_all and still returns the handle. The target poll identity\n"
+     "Positional only: completion, user_data=None. Set skip_all after construct\n"
+     "and before prepare if the poll_remove should stay silent. The target poll identity\n"
      "need not be prepared yet; prepare the poll first if you want one flush\n"
      "to publish both in order."},
     {"prepare_poll_remove", _PyCFunction_CAST(UringApiRing_prepare_poll_remove), METH_FASTCALL,
      "Construct and prepare a poll_remove (convenience for construct_poll_remove + prepare).\n\n"
-     "Positional only: completion, user_data=None, callback=None."},
+     "Positional only: completion, user_data=None, callback=None. False sets skip_all."},
     {"prepare_poll_remove_nowait", _PyCFunction_CAST(UringApiRing_prepare_poll_remove_nowait), METH_FASTCALL,
      "Construct, prepare, and drop a nowait poll_remove. Returns None. Positional only."},
     {"construct_cancel", _PyCFunction_CAST(UringApiRing_construct_cancel), URING_API_METH_KEYWORDS,
      "Construct a cancel Completion without reserving an SQE.\n\n"
-     "Positional: completion, user_data=None, callback=None. False sets skip_all\n"
-     "and still returns the handle. Keyword-only no_deliver_multi=False sets\n"
-     "Completion.no_deliver_multi on the target before the cancel is built.\n"
-     "That silences later CQEs only when the target is recv_multishot.\n"
-     "The target identity is the constructed Completion; it need not be prepared\n"
-     "or kernel-visible yet."},
+     "Positional: completion, user_data=None. Set skip_all after construct and\n"
+     "before prepare if the cancel should stay silent. Keyword-only\n"
+     "no_deliver_multi=False sets Completion.no_deliver_multi on the target\n"
+     "before the cancel is built. That silences later CQEs only when the\n"
+     "target is recv_multishot. The target identity is the constructed\n"
+     "Completion; it need not be prepared or kernel-visible yet."},
     {"prepare_cancel", _PyCFunction_CAST(UringApiRing_prepare_cancel), URING_API_METH_KEYWORDS,
      "Construct and prepare a cancel (convenience for construct_cancel + prepare).\n\n"
-     "callback is the same optional argument as construct_cancel.\n"
+     "callback is the optional argument after user_data. False sets skip_all\n"
+     "and still returns the handle.\n"
      "Keyword-only no_deliver_multi=False sets Completion.no_deliver_multi on the\n"
      "target before the cancel SQE is submitted. Only a recv_multishot target drops\n"
      "later CQEs."},
@@ -914,24 +917,26 @@ static PyMethodDef UringApiRing_methods[] = {
      "post the cancel raises, with the mark and the option already set."},
     {"construct_shutdown", _PyCFunction_CAST(UringApiRing_construct_shutdown), METH_FASTCALL,
      "Construct a shutdown Completion without reserving an SQE.\n\n"
-     "Positional only: fd, how, user_data=None, callback=None. False sets skip_all\n"
-     "and still returns the handle."},
+     "Positional only: fd, how, user_data=None. Set skip_all after construct\n"
+     "and before prepare if the shutdown should stay silent."},
     {"prepare_shutdown", _PyCFunction_CAST(UringApiRing_prepare_shutdown), METH_FASTCALL,
      "Construct and prepare a shutdown (convenience for construct_shutdown + prepare).\n\n"
-     "Positional only: fd, how, user_data=None, callback=None."},
+     "Positional only: fd, how, user_data=None, callback=None. False sets skip_all."},
     {"prepare_shutdown_nowait", _PyCFunction_CAST(UringApiRing_prepare_shutdown_nowait), METH_FASTCALL,
      "Construct, prepare, and drop a nowait shutdown. Returns None. Positional only."},
     {"construct_close", _PyCFunction_CAST(UringApiRing_construct_close), URING_API_METH_KEYWORDS,
      "Construct a close Completion without reserving an SQE.\n\n"
-     "Positional: fd, user_data=None, callback=None. False sets skip_all and\n"
-     "still returns the handle, which can cancel a parked close. Keyword-only\n"
-     "abortive=False records an abortive close. That is a convenience for setsockopt(SOL_SOCKET,\n"
+     "Positional: fd, user_data=None. Set skip_all after construct and before\n"
+     "prepare if the close should stay silent; the handle can still cancel a\n"
+     "parked close. Keyword-only abortive=False records an abortive close.\n"
+     "That is a convenience for setsockopt(SOL_SOCKET,\n"
      "SO_LINGER) with l_onoff 1 and l_linger 0. The socket is unchanged until\n"
      "that close is accepted onto the conflict FIFO or an SQE. The caller can\n"
      "set the same option and use a normal close. This does not mark the fd."},
     {"prepare_close", _PyCFunction_CAST(UringApiRing_prepare_close), URING_API_METH_KEYWORDS,
      "Construct and prepare a close (convenience for construct_close + prepare).\n\n"
-     "callback is the same optional argument as construct_close.\n"
+     "callback is the optional argument after user_data. False sets skip_all\n"
+     "and still returns the handle.\n"
      "Keyword-only abortive=False. abortive=True is a convenience for\n"
      "setsockopt(SOL_SOCKET, SO_LINGER) with l_onoff 1 and l_linger 0, applied\n"
      "when the close is accepted onto the conflict FIFO or an SQE. The caller\n"
@@ -947,27 +952,33 @@ static PyMethodDef UringApiRing_methods[] = {
     {"construct_read", _PyCFunction_CAST(UringApiRing_construct_read), URING_API_METH_KEYWORDS,
      "Construct a file read Completion without reserving an SQE."},
     {"prepare_read", _PyCFunction_CAST(UringApiRing_prepare_read), URING_API_METH_KEYWORDS,
-     "Construct and prepare a file read (convenience for construct_read + prepare)."},
+     "Construct and prepare a file read (convenience for construct_read + prepare).\n\n"
+     "callback is the optional per-SQ callable after user_data."},
     {"construct_write", _PyCFunction_CAST(UringApiRing_construct_write), URING_API_METH_KEYWORDS,
      "Construct a file write Completion without reserving an SQE."},
     {"prepare_write", _PyCFunction_CAST(UringApiRing_prepare_write), URING_API_METH_KEYWORDS,
-     "Construct and prepare a file write (convenience for construct_write + prepare)."},
+     "Construct and prepare a file write (convenience for construct_write + prepare).\n\n"
+     "callback is the optional per-SQ callable after user_data."},
     {"construct_openat", _PyCFunction_CAST(UringApiRing_construct_openat), URING_API_METH_KEYWORDS,
      "Construct an openat Completion without reserving an SQE."},
     {"prepare_openat", _PyCFunction_CAST(UringApiRing_prepare_openat), URING_API_METH_KEYWORDS,
-     "Construct and prepare an openat (convenience for construct_openat + prepare)."},
+     "Construct and prepare an openat (convenience for construct_openat + prepare).\n\n"
+     "callback is the optional per-SQ callable after user_data."},
     {"construct_statx", _PyCFunction_CAST(UringApiRing_construct_statx), URING_API_METH_KEYWORDS,
      "Construct a statx Completion without reserving an SQE."},
     {"prepare_statx", _PyCFunction_CAST(UringApiRing_prepare_statx), URING_API_METH_KEYWORDS,
-     "Construct and prepare a statx (convenience for construct_statx + prepare)."},
+     "Construct and prepare a statx (convenience for construct_statx + prepare).\n\n"
+     "callback is the optional per-SQ callable after user_data."},
     {"construct_statx_fdsize", _PyCFunction_CAST(UringApiRing_construct_statx_fdsize), URING_API_METH_KEYWORDS,
      "Construct an fd-only statx Completion without reserving an SQE."},
     {"prepare_statx_fdsize", _PyCFunction_CAST(UringApiRing_prepare_statx_fdsize), URING_API_METH_KEYWORDS,
-     "Construct and prepare fd-only statx (convenience for construct_statx_fdsize + prepare)."},
+     "Construct and prepare fd-only statx (convenience for construct_statx_fdsize + prepare).\n\n"
+     "callback is the optional per-SQ callable after user_data."},
     {"construct_socket", _PyCFunction_CAST(UringApiRing_construct_socket), URING_API_METH_KEYWORDS,
      "Construct a socket-creation Completion without reserving an SQE."},
     {"prepare_socket", _PyCFunction_CAST(UringApiRing_prepare_socket), URING_API_METH_KEYWORDS,
-     "Construct and prepare a socket creation (convenience for construct_socket + prepare)."},
+     "Construct and prepare a socket creation (convenience for construct_socket + prepare).\n\n"
+     "callback is the optional per-SQ callable after user_data."},
     {"break_wait", (PyCFunction)UringApiRing_break_wait, METH_NOARGS,
      "Latch the one leave flag for the host park, wait() or poll(), including "
      "a sole wait(). Broadcast, and post a NOP if that call is already inside "

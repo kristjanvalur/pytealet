@@ -9,10 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Highlights
 
-- Common `construct_*` and `prepare_*` methods take a per-completion
-  callback. ``callback=False`` is skip-all: no callback runs, and the
-  method still returns the ``Completion``. ``construct_*_nowait`` is
-  gone. ``prepare_*_nowait`` remains the path that returns ``None``.
+- ``prepare_*`` methods take a per-completion callback.
+  ``callback=False`` is skip-all: no callback runs, and the method
+  still returns the ``Completion``. ``construct_*`` stays cargo-only:
+  set ``Completion.callback`` or ``skip_all`` after construct and
+  before ``prepare``. ``construct_*_nowait`` is gone.
+  ``prepare_*_nowait`` remains the path that returns ``None``.
 - The per-completion callback slot can hold a native function instead of
   a Python callable. ``completion_set_c_callback`` installs
   ``int (*)(PyObject *ring, PyObject *completion)``. Return 0, or set an
@@ -25,11 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   completion. ``user_data`` stays the token, even when the token is
   callable. An empty slot falls through to the ring callback: a C
   callback when one is registered, otherwise ``Ring.callback``.
-  ``prepare_recv``, ``prepare_send``, and ``prepare_send_all`` take
-  the callable after ``user_data``. On recv, ``timeout`` stays
-  keyword-only. Other operations set ``Completion.callback`` before
-  prepare, because a service thread can reap as soon as the SQE is
-  visible. The C API appends ``completion_callback`` and
+  ``prepare_*`` takes the callable after ``user_data``. On recv,
+  ``timeout`` stays keyword-only. ``construct_*`` stays cargo-only;
+  set ``Completion.callback`` after construct and before prepare.
+  The C API appends ``completion_callback`` and
   ``completion_set_callback`` (ABI version stays 1). A completion
   with neither callback raises ``RuntimeError`` when it is delivered.
   ``wait()`` and ``serve_completions()`` no longer require a ring
@@ -94,8 +95,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - ``construct_close_nowait``, ``construct_shutdown_nowait``,
   ``construct_cancel_nowait``, and ``construct_poll_remove_nowait``.
-  Use the matching ``construct_*`` with ``callback=False``, or set
-  ``completion.skip_all``. ``prepare_*_nowait`` is unchanged.
+  Construct the matching op and set ``completion.skip_all``, or use
+  ``prepare_*`` with ``callback=False``. ``prepare_*_nowait`` is
+  unchanged.
 
 ### Changed
 
@@ -164,11 +166,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Common ``construct_*`` and ``prepare_*`` methods take an optional
-  callback after ``user_data``. Multishot methods keep ``base_sequence``
-  before that callback. ``callback=False`` sets ``skip_all`` on close,
-  shutdown, cancel, poll_remove, and ``send_all``, and still returns the
-  handle. Other kinds raise ``ValueError``.
+- ``prepare_*`` methods take an optional callback after ``user_data``.
+  Multishot methods keep ``base_sequence`` before that callback.
+  ``callback=False`` sets ``skip_all`` on close, shutdown, cancel,
+  poll_remove, and ``send_all``, and still returns the handle. Other
+  kinds raise ``ValueError``. ``construct_*`` does not take a callback.
 - ``bench/http_server.py`` serves one fixed HTTP/1.1 response from ring
   callbacks: multishot accept, a caller-owned recv buffer, and either
   ``send`` or ``send_all``. ``--keep-alive`` (the default) reads the

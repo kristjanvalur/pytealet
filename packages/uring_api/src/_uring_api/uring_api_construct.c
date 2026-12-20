@@ -81,6 +81,8 @@ static PyObject *seed_multishot_sequence(PyObject *completion, unsigned long lon
 static int parse_recv_multishot_args(const char *name, PyObject *const *args, Py_ssize_t nargs, int *fd_out,
                                      PyObject **buf_group_out, unsigned int *flags_out, PyObject **user_data_out,
                                      unsigned long long *sequence_out, PyObject **callback_out) {
+    Py_ssize_t max_nargs = callback_out != NULL ? 6 : 5;
+
     if (callback_out != NULL) {
         *callback_out = NULL;
     }
@@ -88,8 +90,9 @@ static int parse_recv_multishot_args(const char *name, PyObject *const *args, Py
         PyErr_Format(PyExc_TypeError, "%s() missing required arguments 'fd' and 'buf_group'", name);
         return -1;
     }
-    if (nargs > 6) {
-        PyErr_Format(PyExc_TypeError, "%s() takes at most 6 positional arguments (%zd given)", name, nargs);
+    if (nargs > max_nargs) {
+        PyErr_Format(PyExc_TypeError, "%s() takes at most %zd positional arguments (%zd given)", name, max_nargs,
+                     nargs);
         return -1;
     }
 
@@ -159,10 +162,13 @@ static int parse_send_args(const char *name, PyObject *const *args, Py_ssize_t n
         if (nargs > 4) {
             *user_data_out = args[4];
         }
+        /* prepare_send_zc: callback after user_data. construct_send_zc stops at user_data. */
+        if (callback_out != NULL && nargs > 5) {
+            *callback_out = args[5];
+        }
     } else if (nargs > 3) {
         *user_data_out = args[3];
-        /* optional callable beside the token. zero-copy keeps its fifth
-         * positional as user_data and does not take this. */
+        /* optional callable beside the token. */
         if (callback_out != NULL && nargs > 4) {
             *callback_out = args[4];
         }
@@ -173,10 +179,11 @@ static int parse_send_args(const char *name, PyObject *const *args, Py_ssize_t n
 static int parse_accept_listener_args(const char *name, PyObject *const *args, Py_ssize_t nargs, int *fd_out,
                                       unsigned int *flags_out, PyObject **user_data_out,
                                       unsigned long long *sequence_out, PyObject **callback_out) {
-    Py_ssize_t max_nargs = sequence_out != NULL ? 5 : 4;
+    Py_ssize_t max_nargs = sequence_out != NULL ? 4 : 3;
 
     if (callback_out != NULL) {
         *callback_out = NULL;
+        max_nargs += 1;
     }
     if (nargs < 1) {
         PyErr_Format(PyExc_TypeError, "%s() missing required argument 'fd'", name);
@@ -217,6 +224,8 @@ static int parse_accept_listener_args(const char *name, PyObject *const *args, P
 static int parse_poll_multishot_args(const char *name, PyObject *const *args, Py_ssize_t nargs, int *fd_out,
                                      unsigned int *mask_out, PyObject **user_data_out, unsigned long long *sequence_out,
                                      PyObject **callback_out) {
+    Py_ssize_t max_nargs = callback_out != NULL ? 5 : 4;
+
     if (callback_out != NULL) {
         *callback_out = NULL;
     }
@@ -224,8 +233,9 @@ static int parse_poll_multishot_args(const char *name, PyObject *const *args, Py
         PyErr_Format(PyExc_TypeError, "%s() missing required arguments 'fd' and 'mask'", name);
         return -1;
     }
-    if (nargs > 5) {
-        PyErr_Format(PyExc_TypeError, "%s() takes at most 5 positional arguments (%zd given)", name, nargs);
+    if (nargs > max_nargs) {
+        PyErr_Format(PyExc_TypeError, "%s() takes at most %zd positional arguments (%zd given)", name, max_nargs,
+                     nargs);
         return -1;
     }
     if (parse_socket_fd(args[0], fd_out) < 0) {
@@ -978,13 +988,14 @@ PyObject *UringApiRing_prepare_socket_impl(UringApiRing *self, int domain, int t
 }
 
 PyObject *UringApiRing_prepare_read(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "buf", "offset", "user_data", NULL};
+    static char *keywords[] = {"fd", "buf", "offset", "user_data", "callback", NULL};
     Py_buffer view;
     int fd;
     long long offset;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("iw*L|O", keywords, &fd, &view, &offset, &user_data)) {
+    if (!URING_API_PARSE_KEYWORDS("iw*L|OO", keywords, &fd, &view, &offset, &user_data, &callback)) {
         return NULL;
     }
     if (offset < 0) {
@@ -992,17 +1003,20 @@ PyObject *UringApiRing_prepare_read(UringApiRing *self, URING_API_PARSE_ARGS) {
         PyErr_SetString(PyExc_ValueError, "offset must be non-negative");
         return NULL;
     }
-    return UringApiRing_prepare_read_impl(self, fd, &view, (unsigned long long)offset, user_data);
+    return prepare_after_construct(
+        self, attach_sq_callback(
+                  UringApiRing_construct_read_impl(self, fd, &view, (unsigned long long)offset, user_data), callback));
 }
 
 PyObject *UringApiRing_prepare_write(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "data", "offset", "user_data", NULL};
+    static char *keywords[] = {"fd", "data", "offset", "user_data", "callback", NULL};
     Py_buffer view;
     int fd;
     long long offset;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("iy*L|O", keywords, &fd, &view, &offset, &user_data)) {
+    if (!URING_API_PARSE_KEYWORDS("iy*L|OO", keywords, &fd, &view, &offset, &user_data, &callback)) {
         return NULL;
     }
     if (offset < 0) {
@@ -1010,36 +1024,44 @@ PyObject *UringApiRing_prepare_write(UringApiRing *self, URING_API_PARSE_ARGS) {
         PyErr_SetString(PyExc_ValueError, "offset must be non-negative");
         return NULL;
     }
-    return UringApiRing_prepare_write_impl(self, fd, &view, (unsigned long long)offset, user_data);
+    return prepare_after_construct(
+        self, attach_sq_callback(
+                  UringApiRing_construct_write_impl(self, fd, &view, (unsigned long long)offset, user_data), callback));
 }
 
 PyObject *UringApiRing_prepare_openat(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"dfd", "path", "flags", "mode", "user_data", NULL};
+    static char *keywords[] = {"dfd", "path", "flags", "mode", "user_data", "callback", NULL};
     PyObject *path;
     int flags;
     unsigned int mode = 0;
     int dfd;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("iOi|IO", keywords, &dfd, &path, &flags, &mode, &user_data)) {
+    if (!URING_API_PARSE_KEYWORDS("iOi|IOO", keywords, &dfd, &path, &flags, &mode, &user_data, &callback)) {
         return NULL;
     }
-    return UringApiRing_prepare_openat_impl(self, dfd, path, flags, mode, user_data);
+    return prepare_after_construct(
+        self,
+        attach_sq_callback(UringApiRing_construct_openat_impl(self, dfd, path, flags, mode, user_data), callback));
 }
 
 PyObject *UringApiRing_prepare_statx(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"dfd", "path", "flags", "mask", "buf", "user_data", NULL};
+    static char *keywords[] = {"dfd", "path", "flags", "mask", "buf", "user_data", "callback", NULL};
     Py_buffer view;
     PyObject *path;
     int dfd;
     int flags;
     unsigned int mask;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("iOIIw*|O", keywords, &dfd, &path, &flags, &mask, &view, &user_data)) {
+    if (!URING_API_PARSE_KEYWORDS("iOIIw*|OO", keywords, &dfd, &path, &flags, &mask, &view, &user_data, &callback)) {
         return NULL;
     }
-    return UringApiRing_prepare_statx_impl(self, dfd, path, flags, mask, &view, user_data);
+    return prepare_after_construct(
+        self, attach_sq_callback(UringApiRing_construct_statx_impl(self, dfd, path, flags, mask, &view, user_data),
+                                 callback));
 }
 
 PyObject *UringApiRing_prepare_statx_fdsize_impl(UringApiRing *self, int fd, PyObject *user_data) {
@@ -1047,14 +1069,16 @@ PyObject *UringApiRing_prepare_statx_fdsize_impl(UringApiRing *self, int fd, PyO
 }
 
 PyObject *UringApiRing_prepare_statx_fdsize(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "user_data", NULL};
+    static char *keywords[] = {"fd", "user_data", "callback", NULL};
     int fd;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("i|O", keywords, &fd, &user_data)) {
+    if (!URING_API_PARSE_KEYWORDS("i|OO", keywords, &fd, &user_data, &callback)) {
         return NULL;
     }
-    return UringApiRing_prepare_statx_fdsize_impl(self, fd, user_data);
+    return prepare_after_construct(
+        self, attach_sq_callback(UringApiRing_construct_statx_fdsize_impl(self, fd, user_data), callback));
 }
 
 /* timeout= on construct/prepare is Completion.timeout. omitted or None leaves it clear. */
@@ -1113,26 +1137,24 @@ PyObject *UringApiRing_construct_send(UringApiRing *self, PyObject *const *args,
     int fd = -1;
     Py_buffer view;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
     unsigned int flags = 0;
 
-    if (parse_send_args("construct_send", args, nargs, 5, &fd, &view, &user_data, &flags, NULL, 0, &callback) < 0) {
+    if (parse_send_args("construct_send", args, nargs, 4, &fd, &view, &user_data, &flags, NULL, 0, NULL) < 0) {
         return NULL;
     }
-    return attach_sq_callback(UringApiRing_construct_send_impl(self, fd, &view, flags, user_data), callback);
+    return UringApiRing_construct_send_impl(self, fd, &view, flags, user_data);
 }
 
 PyObject *UringApiRing_construct_send_all(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
     int fd = -1;
     Py_buffer view;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
     unsigned int flags = 0;
 
-    if (parse_send_args("construct_send_all", args, nargs, 5, &fd, &view, &user_data, &flags, NULL, 0, &callback) < 0) {
+    if (parse_send_args("construct_send_all", args, nargs, 4, &fd, &view, &user_data, &flags, NULL, 0, NULL) < 0) {
         return NULL;
     }
-    return attach_sq_callback(UringApiRing_construct_send_all_impl(self, fd, &view, flags, user_data), callback);
+    return UringApiRing_construct_send_all_impl(self, fd, &view, flags, user_data);
 }
 
 PyObject *UringApiRing_construct_send_zc(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -1149,35 +1171,31 @@ PyObject *UringApiRing_construct_send_zc(UringApiRing *self, PyObject *const *ar
 }
 
 PyObject *UringApiRing_construct_recv(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "buf", "flags", "user_data", "callback", "timeout", NULL};
+    static char *keywords[] = {"fd", "buf", "flags", "user_data", "timeout", NULL};
     Py_buffer view;
     int fd;
     unsigned int flags = 0;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
     PyObject *timeout = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("iw*|IOO$O", keywords, &fd, &view, &flags, &user_data, &callback, &timeout)) {
+    if (!URING_API_PARSE_KEYWORDS("iw*|IO$O", keywords, &fd, &view, &flags, &user_data, &timeout)) {
         return NULL;
     }
-    return attach_sq_callback(
-        arm_recv_link_timeout(UringApiRing_construct_recv_impl(self, fd, &view, flags, user_data), timeout), callback);
+    return arm_recv_link_timeout(UringApiRing_construct_recv_impl(self, fd, &view, flags, user_data), timeout);
 }
 
 PyObject *UringApiRing_construct_recv_buf(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "buf_group", "flags", "user_data", "callback", NULL};
+    static char *keywords[] = {"fd", "buf_group", "flags", "user_data", NULL};
     int fd;
     unsigned int flags = 0;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
     PyObject *buf_group_obj;
 
-    if (!URING_API_PARSE_KEYWORDS("iO!|IOO", keywords, &fd, &UringApiBufGroup_Type, &buf_group_obj, &flags, &user_data,
-                                  &callback)) {
+    if (!URING_API_PARSE_KEYWORDS("iO!|IO", keywords, &fd, &UringApiBufGroup_Type, &buf_group_obj, &flags,
+                                  &user_data)) {
         return NULL;
     }
-    return attach_sq_callback(UringApiRing_construct_recv_buf_impl(self, fd, buf_group_obj, flags, user_data),
-                              callback);
+    return UringApiRing_construct_recv_buf_impl(self, fd, buf_group_obj, flags, user_data);
 }
 
 PyObject *UringApiRing_construct_recv_multishot(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -1186,16 +1204,13 @@ PyObject *UringApiRing_construct_recv_multishot(UringApiRing *self, PyObject *co
     unsigned long long base_sequence = 0;
     PyObject *user_data = Py_None;
     PyObject *buf_group_obj;
-    PyObject *callback = NULL;
 
     if (parse_recv_multishot_args("construct_recv_multishot", args, nargs, &fd, &buf_group_obj, &flags, &user_data,
-                                  &base_sequence, &callback) < 0) {
+                                  &base_sequence, NULL) < 0) {
         return NULL;
     }
-    return attach_sq_callback(
-        seed_multishot_sequence(UringApiRing_construct_recv_multishot_impl(self, fd, buf_group_obj, flags, user_data),
-                                base_sequence),
-        callback);
+    return seed_multishot_sequence(
+        UringApiRing_construct_recv_multishot_impl(self, fd, buf_group_obj, flags, user_data), base_sequence);
 }
 
 PyObject *UringApiRing_construct_read(UringApiRing *self, URING_API_PARSE_ARGS) {
@@ -1330,28 +1345,26 @@ PyObject *UringApiRing_construct_sendmsg_zc(UringApiRing *self, URING_API_PARSE_
 }
 
 PyObject *UringApiRing_construct_connect(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "address", "user_data", "callback", NULL};
+    static char *keywords[] = {"fd", "address", "user_data", NULL};
     int fd;
     PyObject *address;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("iO|OO", keywords, &fd, &address, &user_data, &callback)) {
+    if (!URING_API_PARSE_KEYWORDS("iO|O", keywords, &fd, &address, &user_data)) {
         return NULL;
     }
-    return attach_sq_callback(UringApiRing_construct_connect_impl(self, fd, address, user_data), callback);
+    return UringApiRing_construct_connect_impl(self, fd, address, user_data);
 }
 
 PyObject *UringApiRing_construct_accept(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
     int fd;
     unsigned int flags = 0;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
 
-    if (parse_accept_listener_args("construct_accept", args, nargs, &fd, &flags, &user_data, NULL, &callback) < 0) {
+    if (parse_accept_listener_args("construct_accept", args, nargs, &fd, &flags, &user_data, NULL, NULL) < 0) {
         return NULL;
     }
-    return attach_sq_callback(UringApiRing_construct_accept_impl(self, fd, flags, user_data), callback);
+    return UringApiRing_construct_accept_impl(self, fd, flags, user_data);
 }
 
 PyObject *UringApiRing_construct_accept_multishot(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -1359,30 +1372,26 @@ PyObject *UringApiRing_construct_accept_multishot(UringApiRing *self, PyObject *
     unsigned int flags = 0;
     unsigned long long base_sequence = 0;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
 
     if (parse_accept_listener_args("construct_accept_multishot", args, nargs, &fd, &flags, &user_data, &base_sequence,
-                                   &callback) < 0) {
+                                   NULL) < 0) {
         return NULL;
     }
-    return attach_sq_callback(
-        seed_multishot_sequence(UringApiRing_construct_accept_multishot_impl(self, fd, flags, user_data),
-                                base_sequence),
-        callback);
+    return seed_multishot_sequence(UringApiRing_construct_accept_multishot_impl(self, fd, flags, user_data),
+                                   base_sequence);
 }
 
 PyObject *UringApiRing_construct_poll(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
     int fd;
     unsigned int poll_mask;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
 
     if (nargs < 2) {
         PyErr_SetString(PyExc_TypeError, "construct_poll() missing required arguments 'fd' and 'mask'");
         return NULL;
     }
-    if (nargs > 4) {
-        PyErr_Format(PyExc_TypeError, "construct_poll() takes at most 4 positional arguments (%zd given)", nargs);
+    if (nargs > 3) {
+        PyErr_Format(PyExc_TypeError, "construct_poll() takes at most 3 positional arguments (%zd given)", nargs);
         return NULL;
     }
     if (parse_socket_fd(args[0], &fd) < 0) {
@@ -1394,10 +1403,7 @@ PyObject *UringApiRing_construct_poll(UringApiRing *self, PyObject *const *args,
     if (nargs > 2) {
         user_data = args[2];
     }
-    if (nargs > 3) {
-        callback = args[3];
-    }
-    return attach_sq_callback(UringApiRing_construct_poll_impl(self, fd, poll_mask, user_data), callback);
+    return UringApiRing_construct_poll_impl(self, fd, poll_mask, user_data);
 }
 
 PyObject *UringApiRing_construct_poll_multishot(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -1405,30 +1411,26 @@ PyObject *UringApiRing_construct_poll_multishot(UringApiRing *self, PyObject *co
     unsigned int poll_mask;
     unsigned long long base_sequence = 0;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
 
     if (parse_poll_multishot_args("construct_poll_multishot", args, nargs, &fd, &poll_mask, &user_data, &base_sequence,
-                                  &callback) < 0) {
+                                  NULL) < 0) {
         return NULL;
     }
-    return attach_sq_callback(
-        seed_multishot_sequence(UringApiRing_construct_poll_multishot_impl(self, fd, poll_mask, user_data),
-                                base_sequence),
-        callback);
+    return seed_multishot_sequence(UringApiRing_construct_poll_multishot_impl(self, fd, poll_mask, user_data),
+                                   base_sequence);
 }
 
 PyObject *UringApiRing_construct_shutdown(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
     int fd;
     int how;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
 
     if (nargs < 2) {
         PyErr_SetString(PyExc_TypeError, "construct_shutdown() missing required arguments 'fd' and 'how'");
         return NULL;
     }
-    if (nargs > 4) {
-        PyErr_Format(PyExc_TypeError, "construct_shutdown() takes at most 4 positional arguments (%zd given)", nargs);
+    if (nargs > 3) {
+        PyErr_Format(PyExc_TypeError, "construct_shutdown() takes at most 3 positional arguments (%zd given)", nargs);
         return NULL;
     }
     if (parse_socket_fd(args[0], &fd) < 0) {
@@ -1440,10 +1442,7 @@ PyObject *UringApiRing_construct_shutdown(UringApiRing *self, PyObject *const *a
     if (nargs > 2) {
         user_data = args[2];
     }
-    if (nargs > 3) {
-        callback = args[3];
-    }
-    return attach_sq_callback(UringApiRing_construct_shutdown_impl(self, fd, how, user_data), callback);
+    return UringApiRing_construct_shutdown_impl(self, fd, how, user_data);
 }
 
 static int parse_close_args(const char *format, char **keywords, int nowait, int *fd, PyObject **user_data,
@@ -1457,7 +1456,11 @@ static int parse_close_args(const char *format, char **keywords, int nowait, int
         if (!URING_API_PARSE_KEYWORDS(format, keywords, &fd_obj, &abort)) {
             return -1;
         }
-    } else if (!URING_API_PARSE_KEYWORDS(format, keywords, &fd_obj, &data, &cb, &abort)) {
+    } else if (callback != NULL) {
+        if (!URING_API_PARSE_KEYWORDS(format, keywords, &fd_obj, &data, &cb, &abort)) {
+            return -1;
+        }
+    } else if (!URING_API_PARSE_KEYWORDS(format, keywords, &fd_obj, &data, &abort)) {
         return -1;
     }
     if (parse_socket_fd(fd_obj, fd) < 0) {
@@ -1474,17 +1477,16 @@ static int parse_close_args(const char *format, char **keywords, int nowait, int
 }
 
 PyObject *UringApiRing_construct_close(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "user_data", "callback", "abortive", NULL};
+    static char *keywords[] = {"fd", "user_data", "abortive", NULL};
     int fd;
     int abortive = 0;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
 
-    if (parse_close_args("O|OO$p:construct_close", keywords, 0, &fd, &user_data, &callback, &abortive,
-                         URING_API_PARSE_PASS) < 0) {
+    if (parse_close_args("O|O$p:construct_close", keywords, 0, &fd, &user_data, NULL, &abortive, URING_API_PARSE_PASS) <
+        0) {
         return NULL;
     }
-    return attach_sq_callback(UringApiRing_construct_close_impl(self, fd, user_data, abortive), callback);
+    return UringApiRing_construct_close_impl(self, fd, user_data, abortive);
 }
 
 PyObject *UringApiRing_construct_socket(UringApiRing *self, URING_API_PARSE_ARGS) {
@@ -1503,24 +1505,20 @@ PyObject *UringApiRing_construct_socket(UringApiRing *self, URING_API_PARSE_ARGS
 
 PyObject *UringApiRing_construct_poll_remove(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
 
     if (nargs < 1) {
         PyErr_SetString(PyExc_TypeError, "construct_poll_remove() missing required argument 'completion'");
         return NULL;
     }
-    if (nargs > 3) {
-        PyErr_Format(PyExc_TypeError, "construct_poll_remove() takes at most 3 positional arguments (%zd given)",
+    if (nargs > 2) {
+        PyErr_Format(PyExc_TypeError, "construct_poll_remove() takes at most 2 positional arguments (%zd given)",
                      nargs);
         return NULL;
     }
     if (nargs > 1) {
         user_data = args[1];
     }
-    if (nargs > 2) {
-        callback = args[2];
-    }
-    return attach_sq_callback(UringApiRing_construct_poll_remove_impl(self, args[0], user_data), callback);
+    return UringApiRing_construct_poll_remove_impl(self, args[0], user_data);
 }
 
 /* 1 = this call set the bit, 0 = nothing to undo, -1 = error.
@@ -1555,22 +1553,18 @@ static PyObject *finish_no_deliver_multi(PyObject *target, int marked, PyObject 
 PyObject *UringApiRing_construct_cancel(UringApiRing *self, URING_API_PARSE_ARGS) {
     PyObject *completion;
     PyObject *user_data = Py_None;
-    PyObject *callback = NULL;
     int no_deliver_multi = 0;
     int marked;
-    static char *keywords[] = {"completion", "user_data", "callback", "no_deliver_multi", NULL};
+    static char *keywords[] = {"completion", "user_data", "no_deliver_multi", NULL};
 
-    if (!URING_API_PARSE_KEYWORDS("O|OO$p:construct_cancel", keywords, &completion, &user_data, &callback,
-                                  &no_deliver_multi)) {
+    if (!URING_API_PARSE_KEYWORDS("O|O$p:construct_cancel", keywords, &completion, &user_data, &no_deliver_multi)) {
         return NULL;
     }
     marked = mark_target_no_deliver_multi(completion, no_deliver_multi);
     if (marked < 0) {
         return NULL;
     }
-    return finish_no_deliver_multi(
-        completion, marked,
-        attach_sq_callback(UringApiRing_construct_cancel_impl(self, completion, user_data), callback));
+    return finish_no_deliver_multi(completion, marked, UringApiRing_construct_cancel_impl(self, completion, user_data));
 }
 
 PyObject *UringApiRing_prepare(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -1622,66 +1616,81 @@ PyObject *UringApiRing_prepare_send_zc(UringApiRing *self, PyObject *const *args
     unsigned int flags = 0;
     unsigned int zc_flags = 0;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (parse_send_args("prepare_send_zc", args, nargs, 5, &fd, &view, &user_data, &flags, &zc_flags, 1, NULL) < 0) {
+    if (parse_send_args("prepare_send_zc", args, nargs, 6, &fd, &view, &user_data, &flags, &zc_flags, 1, &callback) <
+        0) {
         return NULL;
     }
-    return UringApiRing_prepare_send_zc_impl(self, fd, &view, flags, zc_flags, user_data);
+    return prepare_after_construct(
+        self,
+        attach_sq_callback(UringApiRing_construct_send_zc_impl(self, fd, &view, flags, zc_flags, user_data), callback));
 }
 
 PyObject *UringApiRing_prepare_sendto(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "data", "address", "flags", "user_data", NULL};
+    static char *keywords[] = {"fd", "data", "address", "flags", "user_data", "callback", NULL};
     Py_buffer view;
     int fd;
     unsigned int flags = 0;
     PyObject *address;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("iy*O|IO", keywords, &fd, &view, &address, &flags, &user_data)) {
+    if (!URING_API_PARSE_KEYWORDS("iy*O|IOO", keywords, &fd, &view, &address, &flags, &user_data, &callback)) {
         return NULL;
     }
-    return UringApiRing_prepare_sendto_impl(self, fd, &view, address, flags, user_data);
+    return prepare_after_construct(
+        self,
+        attach_sq_callback(UringApiRing_construct_sendto_impl(self, fd, &view, address, flags, user_data), callback));
 }
 
 PyObject *UringApiRing_prepare_recvmsg(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "buf", "flags", "user_data", NULL};
+    static char *keywords[] = {"fd", "buf", "flags", "user_data", "callback", NULL};
     Py_buffer view;
     int fd;
     unsigned int flags = 0;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("iw*|IO", keywords, &fd, &view, &flags, &user_data)) {
+    if (!URING_API_PARSE_KEYWORDS("iw*|IOO", keywords, &fd, &view, &flags, &user_data, &callback)) {
         return NULL;
     }
-    return UringApiRing_prepare_recvmsg_impl(self, fd, &view, flags, user_data);
+    return prepare_after_construct(
+        self, attach_sq_callback(UringApiRing_construct_recvmsg_impl(self, fd, &view, flags, user_data), callback));
 }
 
 PyObject *UringApiRing_prepare_sendmsg(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "data", "address", "flags", "user_data", NULL};
+    static char *keywords[] = {"fd", "data", "address", "flags", "user_data", "callback", NULL};
     Py_buffer view;
     int fd;
     unsigned int flags = 0;
     PyObject *address = Py_None;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("iy*|OIO", keywords, &fd, &view, &address, &flags, &user_data)) {
+    if (!URING_API_PARSE_KEYWORDS("iy*|OIOO", keywords, &fd, &view, &address, &flags, &user_data, &callback)) {
         return NULL;
     }
-    return UringApiRing_prepare_sendmsg_impl(self, fd, &view, address, flags, user_data);
+    return prepare_after_construct(
+        self,
+        attach_sq_callback(UringApiRing_construct_sendmsg_impl(self, fd, &view, address, flags, user_data), callback));
 }
 
 PyObject *UringApiRing_prepare_sendmsg_zc(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"fd", "data", "address", "flags", "user_data", NULL};
+    static char *keywords[] = {"fd", "data", "address", "flags", "user_data", "callback", NULL};
     Py_buffer view;
     int fd;
     unsigned int flags = 0;
     PyObject *address = Py_None;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("iy*|OIO", keywords, &fd, &view, &address, &flags, &user_data)) {
+    if (!URING_API_PARSE_KEYWORDS("iy*|OIOO", keywords, &fd, &view, &address, &flags, &user_data, &callback)) {
         return NULL;
     }
-    return UringApiRing_prepare_sendmsg_zc_impl(self, fd, &view, address, flags, user_data);
+    return prepare_after_construct(
+        self, attach_sq_callback(UringApiRing_construct_sendmsg_zc_impl(self, fd, &view, address, flags, user_data),
+                                 callback));
 }
 
 PyObject *UringApiRing_prepare_accept(UringApiRing *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -1938,15 +1947,18 @@ PyObject *UringApiRing_prepare_close_nowait(UringApiRing *self, URING_API_PARSE_
 }
 
 PyObject *UringApiRing_prepare_socket(UringApiRing *self, URING_API_PARSE_ARGS) {
-    static char *keywords[] = {"domain", "type", "protocol", "flags", "user_data", NULL};
+    static char *keywords[] = {"domain", "type", "protocol", "flags", "user_data", "callback", NULL};
     int domain;
     int type;
     int protocol = 0;
     unsigned int flags = 0;
     PyObject *user_data = Py_None;
+    PyObject *callback = NULL;
 
-    if (!URING_API_PARSE_KEYWORDS("ii|iIO", keywords, &domain, &type, &protocol, &flags, &user_data)) {
+    if (!URING_API_PARSE_KEYWORDS("ii|iIOO", keywords, &domain, &type, &protocol, &flags, &user_data, &callback)) {
         return NULL;
     }
-    return UringApiRing_prepare_socket_impl(self, domain, type, protocol, flags, user_data);
+    return prepare_after_construct(
+        self, attach_sq_callback(UringApiRing_construct_socket_impl(self, domain, type, protocol, flags, user_data),
+                                 callback));
 }

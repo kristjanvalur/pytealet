@@ -784,9 +784,7 @@ class _FakeUringRing:
         completion._construct_flags = flags
         return completion
 
-    def construct_close(
-        self, fd: int, user_data: object = None, callback: object = None, *, abortive: bool = False
-    ) -> SimpleNamespace:
+    def construct_close(self, fd: int, user_data: object = None, *, abortive: bool = False) -> SimpleNamespace:
         if self.closed:
             raise RuntimeError("ring is closed")
         completion = self._completion(
@@ -796,10 +794,8 @@ class _FakeUringRing:
             result=None,
             prepared=False,
         )
-        completion.skip_success = callback is False
-        completion.skip_all = callback is False
-        if callback is not None and callback is not False:
-            completion.callback = callback
+        completion.skip_success = False
+        completion.skip_all = False
         completion._construct_fd = fd
         completion._construct_abortive = abortive
         return completion

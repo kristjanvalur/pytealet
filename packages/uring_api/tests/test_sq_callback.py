@@ -250,6 +250,58 @@ def test_callback_false_sets_skip_all_and_keeps_the_handle():
         raise
 
 
+def test_construct_does_not_take_callback():
+    require_uring()
+    left, right = _pair()
+    try:
+        with uring_api.Ring(flags=0) as ring:
+            buf = bytearray(4)
+
+            def sq_cb(_completion):
+                return None
+
+            with pytest.raises(TypeError):
+                ring.construct_recv(left.fileno(), buf, 0, None, sq_cb)
+            with pytest.raises(TypeError):
+                ring.construct_send(left.fileno(), b"x", 0, None, sq_cb)
+            with pytest.raises(TypeError):
+                ring.construct_close(left.fileno(), callback=False)
+    finally:
+        left.close()
+        right.close()
+
+
+def test_prepare_read_takes_callback():
+    require_uring()
+    import os
+    import tempfile
+
+    seen = []
+
+    def on_read(completion):
+        seen.append(completion.res)
+
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        path = tmp.name
+        tmp.write(b"hello")
+        tmp.flush()
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            with uring_api.Ring(flags=0) as ring:
+                buf = bytearray(5)
+                pending = ring.prepare_read(fd, buf, 0, None, on_read)
+                assert pending.callback is on_read
+                assert ring.submit() >= 1
+                ring.wait(2.0)
+            assert seen == [5]
+            assert bytes(buf) == b"hello"
+        finally:
+            os.close(fd)
+    finally:
+        os.unlink(path)
+
+
 def test_callback_false_rejected_on_recv_and_send():
     require_uring()
     left, right = _pair()

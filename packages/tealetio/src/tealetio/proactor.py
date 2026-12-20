@@ -3309,25 +3309,17 @@ class UringProactor(ProactorBase):
     ) -> None:
         """Drain ``data`` then nowait-close ``sock``. No waitable.
 
-        Nowait ``send_all`` and nowait close are prepared together; close parks
-        on the send-all conflict FIFO. Later errors go to the delivery
-        exception handler. Do not submit another send on ``sock`` until this
-        drain has finished (the socket is closing anyway).
+        ``send_nowait`` then ``close_socket_nowait``. Close parks on the
+        send-all conflict FIFO. Later errors go to the delivery exception
+        handler. Do not submit another send on ``sock`` until this drain has
+        finished (the socket is closing anyway).
         """
 
         if not data:
             self.close_socket_nowait(sock)
             return
-        flags = self._send_sqe_flags(expect=expect)
-        fd = sock.detach()
-        if fd == -1:
-            return
-        # detach first so Python cannot close an in-flight fd. construct/prepare
-        # failures after this are usage or internal errors; we do not recover the fd.
-        completion = self._ring.construct_send_all(fd, data, flags)
-        completion.skip_all = True
-        close = self._ring.construct_close(fd, callback=False)
-        self._ring.prepare([completion, close])
+        self.send_nowait(sock, data, expect=expect)
+        self.close_socket_nowait(sock)
 
     def sendto(self, sock: socket.socket, data: Any, address: Any, callback: _OneshotCallback) -> OpHandle:
         """Arm a datagram send. ``callback(nbytes, exception)``."""

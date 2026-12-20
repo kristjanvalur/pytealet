@@ -1218,7 +1218,8 @@ def test_queued_shutdown_nowait_reports_the_callers_fd():
         with uring_api.Ring(flags=0) as ring:
             send_all = ring.construct_send_all(fd, b"hi")
             send_all.skip_all = True
-            shutdown = ring.construct_shutdown(fd, socket.SHUT_WR, None, False)
+            shutdown = ring.construct_shutdown(fd, socket.SHUT_WR)
+            shutdown.skip_all = True
             assert ring.prepare([send_all, shutdown]) == 2
             assert shutdown.prepared is False
             ring.nowait_error_handler = on_nowait_error
