@@ -232,7 +232,8 @@ publishes, when a callback returns on an `IORING_SETUP_SQPOLL` ring, or
 when `prepare` hits a full submission queue. An empty SQPOLL callback
 return does not enter. A plain ring does not publish from the callback.
 `ring.submit()` returns how many SQEs that publish copied. `wait(0)` and
-`poll()` do not publish. One enter submits the whole unpublished tail, so
+`poll()` publish the unpublished tail on entry. One enter submits the
+whole unpublished tail, so
 a send-all next leg or a conflict-FIFO copy goes out with any application
 SQE already queued. With completion workers, call `submit()` before the
 host parks if that tail has to run while the host stays awake. An enter
@@ -247,8 +248,10 @@ goes out with the rest of the tail.
 A blocking or timed `wait()` that reaped only silent CQEs (nothing
 delivered, and not a `break_wait`) parks again. That next sleep publishes
 when it lands on the floor. A timed wait keeps the original deadline.
-`wait(0)` peeks while the completion queue still has entries and returns
-when a peek finds none. It does not sleep, and it does not publish.
+`wait(0)` publishes the unpublished tail, then peeks while the completion
+queue still has entries, and returns when a peek finds none. It does not
+sleep. SQEs a callback prepares during that peek wait for the next
+publish.
 `break_wait` still returns: a wake
 NOP, or a sticky latch taken before the reaper entered the kernel, is
 not retried.
@@ -281,8 +284,8 @@ flushes them. The dict is monotonic — subtract two calls; there is no reset.
 | `cqe` | CQEs consumed, including NOPs, nowait, link-timeout timers, multishot legs, and zero-copy notifications |
 | `sq_full` | A fill attempt's first peek found no free slot |
 | `next_leg` | Send-all continuation sends filled, including one filled after abandon. A continuation that cannot be submitted fails that send-all. It is not a counter. |
-| `submit_main_events` / `submit_main_sqes` | Owning thread: `submit()`, a blocking `wait()` sleep that lands on the publish floor, and an SQPOLL callback return on that thread. A zero timeout does not publish |
-| `submit_worker_events` / `submit_worker_sqes` | A non-owner publish: a sleep on the publish floor, an SQPOLL callback return, a non-owner `wait()`, and a non-owner `break_wait` NOP. The floor starts at 1 and drops to 0 on the first blocking `wait()`. The whole tail is one enter, including a send-all continuation filled while handling the completion |
+| `submit_main_events` / `submit_main_sqes` | Owning thread: `submit()`, `wait(0)`, `poll()`, a blocking `wait()` sleep that lands on the publish floor, and an SQPOLL callback return on that thread |
+| `submit_worker_events` / `submit_worker_sqes` | A non-owner publish: a sleep on the publish floor, an SQPOLL callback return, a non-owner `wait()` or `poll()`, and a non-owner `break_wait` NOP. The floor starts at 1 and drops to 0 on the first blocking `wait()`. The whole tail is one enter, including a send-all continuation filled while handling the completion |
 | `submit_sq_full_events` / `submit_sq_full_sqes` | A make-room flush because the submission queue had no free slot |
 | `wait_calls` | Every `wait()` that reached the reap, including an empty return |
 | `reap_events` / `reap_cqes` | One harvest that returned a completion, and how many CQEs that drain consumed. The waiter is `wait()`, `poll()`, or `serve_completions()` |
@@ -702,7 +705,9 @@ the send-all. Prefer `flags=0`, or `SQPOLL` (any thread may publish),
 when workers must enter. `IORING_SETUP_DEFER_TASKRUN` pins submit and
 reap to that same owning thread. A blocking `wait()`, `poll()`, or
 `serve_completions()` from another thread is `OSError` when it enters.
-A peek (`wait(0)` / `poll(0)`) that does not enter does not raise.
+`wait(0)` and `poll(0)` publish on entry. A non-empty tail enters, and
+that enter from another thread is the same `OSError`. An empty
+plain-ring tail does not enter, and that peek does not raise.
 `break_wait()` does not pre-check and does not raise. Kernels expect
 `IORING_SETUP_DEFER_TASKRUN` together with `IORING_SETUP_SINGLE_ISSUER`.
 
@@ -855,12 +860,12 @@ The intended baseline is simple:
 - a side thread blocks in `poll()` and, once it returns, signals the
     owning thread. `poll()` is `wait()` that leaves when a copy is queued,
     without running the callback. The copy stays on the queue and the exit
-    wakes a worker. The owning thread's `wait(0)` delivers it. `poll()` does
-    not submit: prepared SQEs stay queued until `submit()`, an SQPOLL
-    callback return, or a sleep that lands on the publish floor. With
-    completion workers on a plain ring, call `submit()` once that floor
-    has dropped. See [Auto-submit](docs/AUTO_SUBMIT.md).
-    A peek that does not enter does not fail a setup flag;
+    wakes a worker. The owning thread's `wait(0)` delivers it. `poll()`
+    publishes the unpublished tail on entry, then waits. A blocking
+    `poll()` sleep stays in the awake count and does not publish again.
+    See [Auto-submit](docs/AUTO_SUBMIT.md).
+    A peek that publishes a non-empty tail enters. An empty plain-ring
+    tail does not enter, and that peek does not fail a setup flag;
 - other threads may call `construct_*` / `prepare_*`, `create_buf_group()`,
     and `break_wait()`. `poll()` follows the same caller-thread rules as `wait()`.
     An enter the kernel rejects is `OSError`;
@@ -874,8 +879,9 @@ The intended baseline is simple:
 
 Rings created with `IORING_SETUP_DEFER_TASKRUN` pin submit and reap to the
 creating thread. `wait()`, `poll()`, and `serve_completions()` raise
-`OSError` when they enter from another thread. A peek that does not enter
-does not. `break_wait()` does not raise.
+`OSError` when they enter from another thread. `wait(0)` and `poll(0)`
+publish on entry. A non-empty tail enters. An empty plain-ring tail does
+not enter, and that peek does not raise. `break_wait()` does not raise.
 
 `break_wait()` ends the host park. A client either blocks in `wait()`,
 or blocks in `poll()` and then runs `wait(0)` to deliver. One leave
@@ -908,9 +914,9 @@ asks the workers to quit and posts its NOP from the creating thread.
 or their deadline, the same way those sleeps are sliced, whether or
 not a service thread has joined.
 
-An enter the kernel rejects is `OSError` on that worker. `poll()` does
-not publish. A host that only polls calls `submit()`. Which sleep
-publishes is [Auto-submit](docs/AUTO_SUBMIT.md).
+An enter the kernel rejects is `OSError` on that worker. `poll()`
+publishes the unpublished tail on entry. Which sleep publishes is
+[Auto-submit](docs/AUTO_SUBMIT.md).
 
 `wait()` is the host's entry into the same reap loop as
 `serve_completions()`. While workers are running the caller competes
@@ -925,8 +931,9 @@ A second `wait()` still cannot. A callback must not
 call `wait()`, `poll()`, or `serve_completions()`. A positive timeout is the longest
 the call may block waiting. Callback delivery sits outside that bound,
 so the call can run longer than the timeout. It may also return sooner.
-`wait(0)` does not block: it peeks while the completion queue has
-entries, runs those callbacks, and returns when a peek finds none.
+`wait(0)` does not block: it publishes the unpublished tail, peeks while
+the completion queue has entries, runs those callbacks, and returns when
+a peek finds none.
 `poll()` uses that same bound on its park. `wait()` returns `None`
 either way. Blocking sleeps are 100ms slices,
 so `SIGINT` raises `KeyboardInterrupt` without one long kernel wait,
@@ -1051,7 +1058,7 @@ The capsule currently exposes:
     `completion_skip_success()`, `completion_set_skip_success()`,
     `completion_skip_all()`, `completion_set_skip_all()`,
     `ring_break_wait()`, `ring_wait()` (returns `None`), and `ring_poll()`
-    (leaves a queued copy, runs no callback, does not submit);
+    (leaves a queued copy, runs no callback, publishes on entry);
 - **not yet:** `BufGroup` lifecycle over the C API (`create_buf_group`,
     `close`). Provided-buffer constructs take
     a Python `BufGroup` object; manage groups from Python until that surface is
@@ -1076,7 +1083,8 @@ The capsule currently exposes:
     nowait slots). A full SQ always enters. `ring_wait()` and a
     `serve_completions` thread publish the whole tail when a sleep lands
     on the publish floor. An SQPOLL ring also publishes it when a callback
-    returns. A peek does not. See `docs/AUTO_SUBMIT.md`.
+    returns. `wait(0)` and `ring_poll()` publish on entry. See
+    `docs/AUTO_SUBMIT.md`.
     `ring_stats()` fills `UringApiRingStats` with the same counters as `Ring.stats()`.
 
 Check `URING_API_CAPI_FEATURE_CORE` before calling the function table. The flag

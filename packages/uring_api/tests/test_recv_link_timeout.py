@@ -271,9 +271,10 @@ def test_link_timeout_rejects_a_ring_smaller_than_the_pair():
 def test_send_all_timeout_flushes_when_pair_does_not_fit():
     """A timed continuation submits to free two slots.
 
-    The fillers are direct nowait closes. A peek harvests without
-    publishing them, so the queue is still full when the pair is filled.
-    submit() then publishes the pair that took the free slots.
+    The fillers are direct nowait closes. poll() copies the ready send
+    completion and publishes. The fillers are prepared after that, and a
+    blocking wait delivers the queued copy before it sleeps. The timed
+    pair then finds the queue still full.
     """
     require_uring()
 
@@ -291,12 +292,21 @@ def test_send_all_timeout_flushes_when_pair_does_not_fit():
             assert ring.prepare(pending) == 1
             published = ring.stats()["submit_main_sqes"]
             assert ring.submit() == 2
+            poller = select.poll()
+            poller.register(ring.fd, select.POLLIN)
+            ready_deadline = time.monotonic() + 2.0
+            while time.monotonic() < ready_deadline and not poller.poll(50):
+                pass
+            assert poller.poll(0)
+            assert ring.poll(0) is True
+            published_after_poll = ring.stats()["submit_main_sqes"]
             for _ in range(ring.sq_entries):
                 fd = os.dup(reader.fileno())
                 closes.append(fd)
                 ring.prepare_close_nowait(fd)
-            assert ring.stats()["submit_main_sqes"] == published + 2
+            assert ring.stats()["submit_main_sqes"] == published_after_poll
             assert ring.stats()["submit_sq_full_events"] == 0
+            wait_batch(ring, 0.05)
             deadline = time.monotonic() + 2.0
             while pending.result is None and time.monotonic() < deadline:
                 try:

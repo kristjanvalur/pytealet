@@ -178,6 +178,48 @@ def test_defer_taskrun_allows_wait_from_one_thread():
         reader.close()
         writer.close()
 
+def test_single_issuer_cross_thread_peek_publishes_unpublished_tail():
+    """A cross-thread wait(0) publishes. SINGLE_ISSUER rejects that enter."""
+
+    require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
+    reader, writer = connected_tcp_pair()
+    try:
+        with uring_api.Ring(entries=4, flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
+            ring.prepare_recv(reader.fileno(), bytearray(8))
+            errors: list[OSError] = []
+
+            def wait_from_other_thread() -> None:
+                try:
+                    ring.wait(0)
+                except OSError as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=wait_from_other_thread)
+            thread.start()
+            thread.join(1.0)
+            assert thread.is_alive() is False
+            assert len(errors) == 1
+            assert errors[0].errno == errno.EEXIST
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_single_issuer_cross_thread_peek_with_empty_tail_does_not_enter():
+    require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
+    with uring_api.Ring(entries=4, flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
+        results: list[object] = []
+
+        def wait_from_other_thread() -> None:
+            results.append(ring.wait(0))
+
+        thread = threading.Thread(target=wait_from_other_thread)
+        thread.start()
+        thread.join(1.0)
+        assert thread.is_alive() is False
+        assert results == [None]
+
+
 def test_defer_taskrun_rejects_cross_thread_wait():
     flags = uring_api.IORING_SETUP_SINGLE_ISSUER | uring_api.IORING_SETUP_DEFER_TASKRUN
     require_setup_flags(flags)
@@ -403,8 +445,8 @@ def _fd_closed(fd: int) -> bool:
     return False
 
 
-def test_plain_ring_peek_leaves_a_nowait_close_queued():
-    """A peek does not publish. The close stays queued until submit()."""
+def test_plain_ring_peek_publishes_a_nowait_close():
+    """A peek publishes the unpublished tail. The close runs without submit()."""
 
     require_uring()
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -413,9 +455,7 @@ def test_plain_ring_peek_leaves_a_nowait_close_queued():
         with uring_api.Ring(flags=0) as ring:
             assert ring.prepare_close_nowait(fd) is None
             assert wait_batch(ring, 0) == []
-            os.fstat(fd)
-            assert ring.stats()["submit_main_sqes"] == 0
-            assert ring.submit() == 1
+            assert ring.stats()["submit_main_sqes"] >= 1
             assert _fd_closed(fd)
     finally:
         try:

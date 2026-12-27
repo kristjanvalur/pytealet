@@ -233,7 +233,8 @@ typedef struct UringApi_CAPI {
      * none. A peek that returns EINTR checks signals and peeks again.
      * That retry does not block. SIGINT on the main thread raises
      * KeyboardInterrupt. A blocking call publishes when its sleep lands on the
-     * publish floor. A peek does not submit. break_wait and the timeout
+     * publish floor. A peek publishes the unpublished tail on entry.
+     * break_wait and the timeout
      * both return
      * None. Returns NULL with an exception set on error.
      */
@@ -286,12 +287,13 @@ typedef struct UringApi_CAPI {
     /*
      * wait() that leaves when a copy is queued, without running a
      * callback. Same timeouts as ring_wait. The copy stays queued and
-     * the exit wakes a worker. A later ring_wait delivers it. Does not
-     * submit. Stores 1 when a copy was left queued, and 0 otherwise.
-     * Uses the same reap loop as ring_wait, so the two cannot run
-     * together. It can run beside serve_completions. A peek that does
-     * not enter does not fail a setup flag. An enter the kernel
-     * rejects is an OSError.
+     * the exit wakes a worker. A later ring_wait delivers it. Publishes
+     * the unpublished tail on entry. Stores 1 when a copy was left
+     * queued, and 0 otherwise. Uses the same reap loop as ring_wait, so
+     * the two cannot run together. It can run beside serve_completions.
+     * A peek that publishes a non-empty tail enters. An empty plain-ring
+     * tail does not enter, and that peek does not fail a setup flag. An
+     * enter the kernel rejects is an OSError.
      */
     int (*ring_poll)(PyObject *ring, double timeout, int *ready);
     /* Same counters as Ring.stats(). Monotonic; no reset. cqe may be one

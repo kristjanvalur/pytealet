@@ -1186,7 +1186,7 @@ static int claim_predicate(void *userdata) {
  * claim_is_ready runs before the count drops, so a condition that is
  * already true does not publish. The drop then covers the whole
  * cond_wait_for, including its signal slices. poll() stays in the
- * awake count and does not publish. A worker passes check_signals 0
+ * awake count and does not publish on that sleep. A worker passes check_signals 0
  * and blocks in one pthread_cond_wait. The predicate's claim code is
  * returned as-is. A deadline the predicate did not report is LEAVE.
  * -1 means a publish or a signal handler set an exception. */
@@ -1613,8 +1613,8 @@ static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int ke
 
 /* Shared reap loop for serve_completions(), wait(), and poll().
  * as_wait is that host participant. reap_only is poll(): leave when a
- * copy is queued, without a callback and without publishing. That
- * sleep stays in the awake count.
+ * copy is queued, without a callback. poll() publishes on entry. That
+ * sleep stays in the awake count and does not publish again.
  * It leaves on its deadline or on the sticky leave flag. stop_serving
  * does not set that flag: this stack ignores it, the same way it
  * slices. With no service thread it is the only participant. Its
@@ -1700,7 +1700,7 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int reap_on
             /* stop and leave before the sleep, so those breaks do not
              * drop cqe_unblocked. a peek does not block. publish only
              * when this kernel wait would land on min_sleeping.
-             * poll() waits here and does not publish. */
+             * poll() waits here and does not publish on that sleep. */
             if (reaper_prepare_wait(self, as_wait, peek, deadline, &reap_kind, &reap_ts, &reap_ptr, &sliced, &armed)) {
                 leave_reaper = as_wait;
                 break;
@@ -1811,7 +1811,8 @@ static int host_reap_enter(UringApiRing *self) {
  * on another thread may join this loop. The driving-thread slot is the initial cqe_unblocked and is not
  * added again. A blocking call drops min_sleeping to 0 before the
  * first sleep. A zero timeout does not. Sleeps inside the loop
- * publish when they land on that floor. A positive timeout is the
+ * publish when they land on that floor. A zero timeout publishes the
+ * unpublished tail on entry, then peeks. A positive timeout is the
  * longest the call may block waiting. Callback delivery is outside
  * that bound. A zero timeout does not block: it peeks while the CQ
  * has entries and returns when a peek finds none. Returns 0, or -1
@@ -1820,7 +1821,7 @@ int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel
     UringApiCompletionCallback c_callback = NULL;
     void *c_callback_user_data = NULL;
     PyObject *py_callback = NULL;
-    int loop_ret;
+    int loop_ret = 0;
     int blocking = timeout_kind != URING_API_WAIT_PEEK;
 
     if (reap_tls_enter() < 0) {
@@ -1843,9 +1844,14 @@ int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel
         self->min_sleeping = 0;
         pthread_mutex_unlock(&self->cqe_mu);
         UringApiHostWait_latch_blocks(&self->host_wait);
+    } else if (service_publish(self) < 0) {
+        /* a peek does not park, so publish the tail before looking at the CQ. */
+        loop_ret = -1;
     }
-    loop_ret =
-        participant_service_loop(self, 1, 0, timeout_kind, timeout, c_callback, c_callback_user_data, py_callback);
+    if (loop_ret == 0) {
+        loop_ret =
+            participant_service_loop(self, 1, 0, timeout_kind, timeout, c_callback, c_callback_user_data, py_callback);
+    }
     Py_XDECREF(py_callback);
     wait_participant_end(self);
     if (UringApiHostWait_waiting_add(&self->host_wait, -1) < 0) {
@@ -1926,9 +1932,11 @@ int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallb
     return 0;
 }
 
-/* wait() that leaves when a copy is queued. Does not run a callback
- * and does not publish. The exit broadcast wakes a worker. A later
- * wait() delivers the copy. Returns 0, or -1 with an exception. */
+/* wait() that leaves when a copy is queued. Does not run a callback.
+ * Publishes the unpublished tail on entry, including when a copy is
+ * already queued and the call will not sleep. The exit broadcast wakes
+ * a worker. A later wait() delivers the copy. Returns 0, or -1 with an
+ * exception. */
 int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout, int *ready) {
     int loop_ret;
 
@@ -1939,7 +1947,11 @@ int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel
         reap_tls_leave();
         return -1;
     }
-    loop_ret = participant_service_loop(self, 1, 1, timeout_kind, timeout, NULL, NULL, NULL);
+    if (service_publish(self) < 0) {
+        loop_ret = -1;
+    } else {
+        loop_ret = participant_service_loop(self, 1, 1, timeout_kind, timeout, NULL, NULL, NULL);
+    }
     wait_participant_end(self);
     reap_tls_leave();
     if (loop_ret < 0) {

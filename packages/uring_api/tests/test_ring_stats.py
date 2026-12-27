@@ -50,7 +50,7 @@ def _assert_harvest(stats: dict[str, int]) -> None:
         assert stats["reap_cqes"] >= stats["reap_events"]
 
 
-def test_stats_poll_does_not_submit():
+def test_stats_poll_publishes_on_entry():
     require_uring()
 
     reader, writer = socket.socketpair()
@@ -65,11 +65,11 @@ def test_stats_poll_does_not_submit():
             parked = _stats(ring)
             assert parked["sqe"] == 1
             assert parked["wait_calls"] == 0
-            assert parked["submit_main_events"] == 0
+            assert parked["submit_main_events"] >= 1
+            assert parked["submit_main_sqes"] >= 1
             assert parked["submit_worker_events"] == 0
             assert parked["submit_sq_full_events"] == 0
-            assert ring.submit() == 1
-            assert _stats(ring)["submit_main_events"] == 1
+            assert ring.submit() == 0
     finally:
         reader.close()
         writer.close()
@@ -200,7 +200,7 @@ def test_stats_inline_send_all_next_leg_is_not_a_next_submit():
             deadline = time.monotonic() + 2.0
             while pending.result is None and time.monotonic() < deadline:
                 # peek, so this thread can drain between silent send legs.
-                # a peek does not publish, so submit the leg filled last time.
+                # wait(0) publishes the leg filled last time.
                 ring.submit()
                 wait_batch(ring, 0)
                 try:
@@ -209,7 +209,7 @@ def test_stats_inline_send_all_next_leg_is_not_a_next_submit():
                     pass
             assert pending.res == len(payload)
             stats = _stats(ring)
-            # submit() between peeks publishes each leg. that is submit_main,
+            # submit() or wait(0) publishes each leg. that is submit_main,
             # not a separate next-leg counter, and this thread is the reaper.
             assert stats["sqe"] == 1 + stats["next_leg"]
             assert stats["cqe"] == stats["sqe"]

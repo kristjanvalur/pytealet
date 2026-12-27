@@ -234,7 +234,8 @@ struct UringApiFdSlot {
 /* ring_flush_pending bucket. 0 is the owning thread so a zeroed ring needs
  * no init: submit(), and a blocking wait() whose sleep publishes.
  * Nested flushes keep the pushed bucket. A full-SQ make-room flush pushes
- * SQ_FULL so it is not counted as that deliberate enter. poll() never submits. */
+ * SQ_FULL so it is not counted as that deliberate enter. wait(0) and
+ * poll() publish on entry and count as that thread's publish. */
 enum {
     URING_API_SUBMIT_MAIN = 0,
     URING_API_SUBMIT_WORKER = 1,
@@ -290,7 +291,9 @@ struct UringApiRing {
      * min_sleeping. that floor starts at 1: the owner is counted and is
      * not yet a sleeper, so the last worker publishes. the first blocking
      * wait() drops the floor to 0 and leaves it there. a zero timeout
-     * does not. poll() and note_driver_waiting do not. after the drop, a
+     * publishes on entry and does not drop the floor. poll() publishes
+     * on entry and does not drop the floor. note_driver_waiting does
+     * not. after the drop, a
      * sleep publishes only when it would leave nobody awake. both fields
      * are protected by cqe_mu. */
     int cqe_unblocked;

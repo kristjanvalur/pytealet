@@ -1969,7 +1969,7 @@ def test_single_issuer_worker_publishes_until_the_host_blocks():
     """Before a blocking wait, the last worker publishes.
 
     ``SINGLE_ISSUER`` rejects that enter. A zero timeout does not drop the
-    floor and does not publish. After one blocking ``wait`` the floor
+    floor. It does publish. After one blocking ``wait`` the floor
     stays at 0, so a later worker leaves the tail while the host is awake.
     """
 
@@ -2018,7 +2018,7 @@ def test_single_issuer_worker_publishes_until_the_host_blocks():
         assert held >= 1
         ring.wait(0)
         assert ring.driver_blocks is False
-        assert _unpublished(ring) == held
+        assert _unpublished(ring) == 0
 
         ring.wait(0.05)
         assert ring.driver_blocks is True
@@ -2039,7 +2039,7 @@ def test_single_issuer_worker_publishes_until_the_host_blocks():
         queued = _unpublished(ring)
         assert queued >= 1
         ring.wait(0)
-        assert _unpublished(ring) == queued
+        assert _unpublished(ring) == 0
         ring.stop_serving()
         worker.join(2.0)
         assert worker.is_alive() is False
