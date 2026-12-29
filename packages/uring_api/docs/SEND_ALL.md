@@ -197,7 +197,7 @@ queue:  Completion*[]   # conflicting ops, FIFO
 On a partial send CQE (`res > 0`, bytes remain):
 
 1. Advance the retained view offset on `active`.
-2. Under the ring lock, if abandon is set, arm nothing. The drain completes
+2. Under `ring_mu`, if abandon is set, arm nothing. The drain completes
    `-ECANCELED`.
 3. Otherwise take a slot and prep the next `IORING_OP_SEND` on that same
    pointer, with `POLL_FIRST` on later legs when the probe says the bit

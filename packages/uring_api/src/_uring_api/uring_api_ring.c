@@ -42,29 +42,20 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         return NULL;
     }
 
-#ifdef URING_API_USE_PYTHREAD_RING_LOCK
-    self->ring_lock = PyThread_allocate_lock();
-    if (!self->ring_lock) {
+    if (pthread_mutex_init(&self->ring_mu, NULL) != 0) {
         PyErr_NoMemory();
         PyObject_GC_Del(self);
         return NULL;
     }
-#endif
     if (pthread_mutex_init(&self->cqe_mu, NULL) != 0) {
-#ifdef URING_API_USE_PYTHREAD_RING_LOCK
-        PyThread_free_lock(self->ring_lock);
-        self->ring_lock = NULL;
-#endif
+        pthread_mutex_destroy(&self->ring_mu);
         PyErr_NoMemory();
         PyObject_GC_Del(self);
         return NULL;
     }
     if (cqe_cond_init(&self->cqe_cv) != 0) {
         pthread_mutex_destroy(&self->cqe_mu);
-#ifdef URING_API_USE_PYTHREAD_RING_LOCK
-        PyThread_free_lock(self->ring_lock);
-        self->ring_lock = NULL;
-#endif
+        pthread_mutex_destroy(&self->ring_mu);
         PyErr_NoMemory();
         PyObject_GC_Del(self);
         return NULL;
@@ -72,31 +63,27 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     self->cqe_waiting = 0;
     self->cqe_unblocked = 1;
     self->min_sleeping = 1;
-#ifdef URING_API_USE_PYTHREAD_MUTEX
-    self->refcount_mutex = PyThread_allocate_lock();
-    if (!self->refcount_mutex) {
+    if (pthread_mutex_init(&self->completion_mu, NULL) != 0) {
         pthread_cond_destroy(&self->cqe_cv);
         pthread_mutex_destroy(&self->cqe_mu);
-#ifdef URING_API_USE_PYTHREAD_RING_LOCK
-        PyThread_free_lock(self->ring_lock);
-        self->ring_lock = NULL;
-#endif
+        pthread_mutex_destroy(&self->ring_mu);
         PyErr_NoMemory();
         PyObject_GC_Del(self);
         return NULL;
     }
-#endif
     UringApiHostWait_init(&self->host_wait);
+    atomic_init(&self->pending_count, 0);
     self->setup_flags = 0;
     self->skip_owner_break_wait = true;
+    self->map_generation = 0;
     return (PyObject *)self;
 }
 
-/* Caller holds the ring critical section. 0 when this section may
- * unmap. -1 when wait(), poll(), or a service thread is inside.
- * those calls publish the two fields under this same section, so a
- * load before queue_exit can miss one and unmap under it.
- * closing selects the wait message. re-init uses the other. */
+/* Caller holds ring_mu. 0 when this hold may unmap. -1 when wait(),
+ * poll(), or a service thread is inside. those calls publish the two
+ * fields under this same mutex, so a load before queue_exit can miss
+ * one and unmap under it. closing selects the wait message. re-init
+ * uses the other. */
 static int ring_unmap_refused(UringApiRing *self, int closing) {
     if (self->wait_in_loop) {
         PyErr_SetString(PyExc_RuntimeError,
@@ -171,7 +158,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         cq_entries_value = 0;
     }
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_unmap_refused(self, 0) < 0) {
         failed = 1;
     } else if (self->initialized) {
@@ -180,6 +167,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         } else {
             io_uring_queue_exit(&self->ring);
             self->initialized = false;
+            self->map_generation++;
         }
     }
     if (!failed) {
@@ -214,9 +202,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         Py_END_ALLOW_THREADS;
 
         if (ret < 0) {
-            int errnum = normalize_ret_errno(ret);
-            errno = errnum;
-            PyErr_SetFromErrno(PyExc_OSError);
+            ring_note_oserror(normalize_ret_errno(ret));
             failed = 1;
         } else {
             self->initialized = true;
@@ -224,7 +210,10 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
             self->owner_thread_id = (unsigned long long)PyThread_get_thread_ident();
         }
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
+    if (failed) {
+        (void)ring_raise_oserror();
+    }
 
     return failed ? -1 : 0;
 }
@@ -236,17 +225,19 @@ void UringApiRing_dealloc(UringApiRing *self) {
      * only after wait and serve have released it, so that submit would
      * issue those SQEs as the object dies. queue_exit drops the tail. */
     if (self->initialized) {
-        Py_BEGIN_CRITICAL_SECTION(self);
+        URING_API_BEGIN_RING_LOCK(self);
         if (self->initialized) {
             /* best effort. dealloc cannot report a stuck poller, and the
              * ring must still be unmapped. */
             if (ring_sqpoll_drain_published(self) < 0) {
+                ring_clear_oserror();
                 PyErr_Clear();
             }
             io_uring_queue_exit(&self->ring);
             self->initialized = false;
+            self->map_generation++;
         }
-        Py_END_CRITICAL_SECTION();
+        URING_API_END_RING_LOCK();
     }
     (void)UringApiRing_clear(self);
     UringApiRing_clear_free_buf_group_ids(self);
@@ -255,18 +246,8 @@ void UringApiRing_dealloc(UringApiRing *self) {
     self->c_delivery_callback_user_data = NULL;
     pthread_cond_destroy(&self->cqe_cv);
     pthread_mutex_destroy(&self->cqe_mu);
-#ifdef URING_API_USE_PYTHREAD_MUTEX
-    if (self->refcount_mutex) {
-        PyThread_free_lock(self->refcount_mutex);
-        self->refcount_mutex = NULL;
-    }
-#endif
-#ifdef URING_API_USE_PYTHREAD_RING_LOCK
-    if (self->ring_lock) {
-        PyThread_free_lock(self->ring_lock);
-        self->ring_lock = NULL;
-    }
-#endif
+    pthread_mutex_destroy(&self->completion_mu);
+    pthread_mutex_destroy(&self->ring_mu);
     PyObject_GC_Del(self);
 }
 
@@ -288,7 +269,7 @@ int UringApiRing_clear(UringApiRing *self) {
 PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     int failed = 0;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_unmap_refused(self, 1) < 0) {
         failed = 1;
     } else if (self->initialized) {
@@ -300,6 +281,7 @@ PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
         } else {
             io_uring_queue_exit(&self->ring);
             self->initialized = false;
+            self->map_generation++;
         }
     }
     if (!failed) {
@@ -310,8 +292,9 @@ PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
         self->setup_flags = 0;
         self->owner_thread_id = 0;
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     if (failed) {
+        (void)ring_raise_oserror();
         return NULL;
     }
     Py_RETURN_NONE;
@@ -365,9 +348,9 @@ static PyObject *UringApiRing_get_running(UringApiRing *self, void *closure) {
     (void)closure;
     /* wait_in_loop and the worker count. one snapshot, so a later
      * store cannot be visible while an earlier one is still missed. */
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     running = self->wait_in_loop || self->delivery_active_workers > 0;
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     if (running) {
         Py_RETURN_TRUE;
     }
@@ -395,9 +378,9 @@ static PyObject *UringApiRing_get_callback(UringApiRing *self, void *closure) {
     PyObject *callback;
 
     (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     callback = Py_XNewRef(self->delivery_callback);
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     if (!callback) {
         Py_RETURN_NONE;
     }
@@ -421,10 +404,10 @@ int UringApiRing_set_callback(UringApiRing *self, PyObject *value, void *closure
     callback = value == Py_None ? NULL : Py_NewRef(value);
     /* the running wait() or serve_completions() keeps its entry snapshot.
      * a change while that call is active is undefined. */
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     old_callback = self->delivery_callback;
     self->delivery_callback = callback;
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     Py_XDECREF(old_callback);
     return 0;
 }
@@ -433,9 +416,9 @@ static PyObject *UringApiRing_get_exception_handler(UringApiRing *self, void *cl
     PyObject *handler;
 
     (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     handler = Py_XNewRef(self->delivery_exception_handler);
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     if (!handler) {
         Py_RETURN_NONE;
     }
@@ -458,11 +441,11 @@ int UringApiRing_set_exception_handler(UringApiRing *self, PyObject *value, void
     }
 
     handler = value == Py_None ? NULL : Py_NewRef(value);
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     old_handler = self->delivery_exception_handler;
     self->delivery_exception_handler = handler;
     handler = NULL;
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     Py_XDECREF(handler);
     Py_XDECREF(old_handler);
     return ret;
@@ -472,9 +455,9 @@ static PyObject *UringApiRing_get_nowait_error_handler(UringApiRing *self, void 
     PyObject *handler;
 
     (void)closure;
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     handler = Py_XNewRef(self->nowait_error_handler);
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     if (!handler) {
         Py_RETURN_NONE;
     }
@@ -496,11 +479,11 @@ int UringApiRing_set_nowait_error_handler(UringApiRing *self, PyObject *value, v
     }
 
     handler = value == Py_None ? NULL : Py_NewRef(value);
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     old_handler = self->nowait_error_handler;
     self->nowait_error_handler = handler;
     handler = NULL;
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     Py_XDECREF(handler);
     Py_XDECREF(old_handler);
     return 0;
@@ -554,15 +537,16 @@ PyObject *UringApiRing_submit(UringApiRing *self, PyObject *Py_UNUSED(ignored)) 
     int submitted = 0;
     int failed = 0;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         failed = 1;
     } else if (ring_flush_pending(self, &submitted) < 0) {
         failed = 1;
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 
     if (failed) {
+        (void)ring_raise_oserror();
         return NULL;
     }
     return PyLong_FromLong(submitted);
@@ -587,13 +571,13 @@ int UringApiRing_abort_queue_impl(UringApiRing *self, PyObject *completion_obj, 
         return -1;
     }
     completion = (UringApiCompletion *)completion_obj;
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         failed = 1;
     } else {
         found = fd_table_abort_pipeline(self, completion, &active);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     if (failed) {
         return -1;
     }

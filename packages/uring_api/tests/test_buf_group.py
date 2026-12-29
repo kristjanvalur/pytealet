@@ -1,7 +1,8 @@
 import errno
+import gc
 import socket
+import threading
 import time
-
 import pytest
 
 import uring_api
@@ -121,6 +122,57 @@ def test_buf_group_tracks_leased_wrapper_count():
         assert buf_view.recycled
         assert buf_group.leased_count == 0
         assert buf_group.in_use() is False
+
+
+def test_leased_count_survives_concurrent_create_and_recycle():
+    """Create increments leased_count outside ring_mu; recycle decrements it.
+
+    Those updates can overlap on a free-threaded build, including recycle
+    paths that do not take the ring mutex. A lost increment would leave
+    leased_count below the number of live views.
+    """
+
+    require_uring()
+
+    with uring_api.Ring() as ring:
+        buf_group = ring.create_buf_group(16, 8)
+        held: list[object] = []
+        errors: list[BaseException] = []
+        start = threading.Barrier(2)
+
+        def creator() -> None:
+            try:
+                start.wait(2.0)
+                for _ in range(400):
+                    held.append(ring.create_buf_view(buf_group, 0, 4))
+            except BaseException as exc:
+                errors.append(exc)
+
+        def recycler() -> None:
+            try:
+                start.wait(2.0)
+                for _ in range(400):
+                    view = ring.create_buf_view(buf_group, 1, 4)
+                    view.close()
+            except BaseException as exc:
+                errors.append(exc)
+
+        creator_thread = threading.Thread(target=creator)
+        recycler_thread = threading.Thread(target=recycler)
+        creator_thread.start()
+        recycler_thread.start()
+        creator_thread.join(5.0)
+        recycler_thread.join(5.0)
+        assert creator_thread.is_alive() is False
+        assert recycler_thread.is_alive() is False
+        assert errors == []
+        assert buf_group.leased_count == len(held)
+        assert buf_group.in_use() is True
+        for view in held:
+            view.close()
+        assert buf_group.leased_count == 0
+        assert buf_group.in_use() is False
+
 
 def test_buf_group_id_recycles_after_release():
     require_uring()
@@ -260,6 +312,41 @@ def test_buf_group_id_resets_in_new_ring_session_after_close_without_gc():
     finally:
         fresh.close()
 
+
+def _drop_unreachable_buf_view_cycle(ring: uring_api.Ring, buf_group: uring_api.BufGroup) -> None:
+    view = ring.create_buf_view(buf_group, 0, 1)
+    cycle: list[object] = [view]
+    cycle.append(cycle)
+    del view
+    del cycle
+
+
+def test_create_buf_objects_does_not_deadlock_when_gc_recycles_a_view():
+    """GC during BufView or BufGroup allocation must not re-enter ring_mu.
+
+    Recycle of a collected BufView takes that mutex. Holding it across
+    PyObject_GC_New deadlocks the same thread.
+    """
+
+    require_uring()
+
+    with uring_api.Ring() as ring:
+        buf_group = ring.create_buf_group(16, 4)
+        gc.collect()
+        previous = gc.get_threshold()
+        gc.set_threshold(1)
+        try:
+            for _ in range(20):
+                _drop_unreachable_buf_view_cycle(ring, buf_group)
+                created = ring.create_buf_group(16, 4)
+                created.close()
+                view = ring.create_buf_view(buf_group, 1, 2)
+                view.close()
+                gc.collect()
+                assert buf_group.leased_count == 0
+        finally:
+            gc.set_threshold(*previous)
+
 def test_buf_group_rejects_use_on_different_ring():
     require_uring()
 
@@ -368,6 +455,187 @@ def test_buf_view_close_requires_no_active_exports():
         del mv
         buf_view.close()
         assert buf_view.recycled
+
+
+def test_buf_view_close_rechecks_export_after_contended_ring_lock():
+    """A contended ring_mu wait drops the GIL, so close must recheck exports.
+
+    On a GIL build the BufView critical section is a no-op. Another thread
+    can export the view while close waits for the ring mutex. Recycle must
+    not run under that live export, and close must still raise BufferError.
+    """
+
+    require_uring()
+
+    with uring_api.Ring() as ring:
+        buf_group = ring.create_buf_group(16, 4)
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def hammer() -> None:
+            try:
+                while not stop.is_set():
+                    ring.stats()
+            except BaseException as exc:
+                errors.append(exc)
+
+        holder = threading.Thread(target=hammer)
+        holder.start()
+        try:
+            for _ in range(100):
+                buf_view = ring.create_buf_view(buf_group, 0, 4)
+                exported = threading.Event()
+                released = threading.Event()
+                held: list[memoryview] = []
+
+                def exporter() -> None:
+                    try:
+                        mv = memoryview(buf_view)
+                        held.append(mv)
+                        exported.set()
+                        time.sleep(0)
+                        mv.release()
+                    except BufferError:
+                        exported.set()
+                    finally:
+                        released.set()
+
+                worker = threading.Thread(target=exporter)
+                worker.start()
+                assert exported.wait(1.0)
+                try:
+                    buf_view.close()
+                    closed = True
+                except BufferError:
+                    closed = False
+                worker.join(1.0)
+                assert worker.is_alive() is False
+                if closed:
+                    assert not held or released.is_set()
+                    assert buf_view.recycled
+                    with pytest.raises(BufferError, match="already been released"):
+                        memoryview(buf_view)
+                else:
+                    assert released.is_set()
+                    if not buf_view.recycled:
+                        buf_view.close()
+                    assert buf_view.recycled
+                del held
+        finally:
+            stop.set()
+            holder.join(2.0)
+        assert holder.is_alive() is False
+        assert errors == []
+        assert buf_group.leased_count == 0
+
+
+def test_buf_teardown_rechecks_mapping_after_contended_ring_lock():
+    """A contended ring_mu wait drops the GIL, so teardown must recheck the mapping.
+
+    Close can unmap the ring while BufView recycle or BufGroup teardown
+    waits for the mutex. Recycle must not republish a slot, and group
+    teardown must not unregister, against that unmapped ring.
+    """
+
+    require_uring()
+
+    for _ in range(40):
+        ring = uring_api.Ring()
+        held: list[object] = [ring.create_buf_group(16, 4)]
+        held.append(ring.create_buf_view(held[0], 0, 4))
+        stop = threading.Event()
+        started = threading.Event()
+        errors: list[BaseException] = []
+
+        def hammer() -> None:
+            try:
+                while not stop.is_set():
+                    ring.stats()
+            except BaseException as exc:
+                errors.append(exc)
+
+        def teardown() -> None:
+            try:
+                started.set()
+                view = held.pop()
+                del view
+                gc.collect()
+                group = held.pop()
+                group.close()
+                del group
+                gc.collect()
+            except BaseException as exc:
+                errors.append(exc)
+
+        holder = threading.Thread(target=hammer)
+        worker = threading.Thread(target=teardown)
+        holder.start()
+        worker.start()
+        assert started.wait(1.0)
+        try:
+            ring.close()
+        finally:
+            worker.join(2.0)
+            stop.set()
+            holder.join(2.0)
+        assert worker.is_alive() is False
+        assert holder.is_alive() is False
+        assert errors == []
+
+
+def test_buf_teardown_rechecks_mapping_after_reinit():
+    """Re-init can finish while teardown waits, so initialized alone is not enough."""
+
+    require_uring()
+
+    ring = uring_api.Ring(entries=8)
+    try:
+        for _ in range(40):
+            held: list[object] = [ring.create_buf_group(16, 4)]
+            held.append(ring.create_buf_view(held[0], 1, 3))
+            stop = threading.Event()
+            started = threading.Event()
+            errors: list[BaseException] = []
+
+            def hammer() -> None:
+                try:
+                    while not stop.is_set():
+                        ring.stats()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def teardown() -> None:
+                try:
+                    started.set()
+                    view = held.pop()
+                    del view
+                    gc.collect()
+                    group = held.pop()
+                    group.close()
+                    del group
+                    gc.collect()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            holder = threading.Thread(target=hammer)
+            worker = threading.Thread(target=teardown)
+            holder.start()
+            worker.start()
+            assert started.wait(1.0)
+            try:
+                ring.__init__(entries=8)
+            finally:
+                worker.join(2.0)
+                stop.set()
+                holder.join(2.0)
+            assert worker.is_alive() is False
+            assert holder.is_alive() is False
+            assert errors == []
+            fresh = ring.create_buf_group(16, 4)
+            fresh.close()
+    finally:
+        ring.close()
+
 
 def test_buf_view_memoryview_is_readonly():
     require_uring()

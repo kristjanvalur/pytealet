@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import errno
+import gc
 import os
 import socket
 import threading
 import time
-
 import pytest
 from conftest import require_uring, require_uring_capability
 from helpers import (
@@ -416,6 +416,61 @@ def test_send_all_then_close_nowait_waits_for_drain():
             rest = _drain_reader(reader, len(payload) - len(remaining), timeout=1.0)
             assert remaining + rest == payload or done.res == len(payload)
             assert ring.pending_count() == 0
+    finally:
+        reader.close()
+        try:
+            writer.close()
+        except OSError:
+            pass
+
+
+def test_send_all_drain_does_not_deadlock_when_gc_recycles_a_view():
+    """Dropping a parked nowait completion must not re-enter ring_mu.
+
+    The drain used to Py_DECREF that completion while the send-all still
+    held the mutex. The last decref can collect a BufView, and recycle
+    takes the same mutex.
+    """
+
+    require_uring()
+
+    reader, writer = _blocked_pair()
+    try:
+        payload = b"x" * (256 * 1024)
+        with uring_api.Ring() as ring:
+            buf_group = ring.create_buf_group(16, 4)
+            pending = ring.prepare_send_all(writer.fileno(), payload)
+            close = ring.construct_close(writer.fileno())
+            close.skip_all = True
+            view = ring.create_buf_view(buf_group, 0, 1)
+            cycle: list[object] = [view]
+            cycle.append(cycle)
+            close.user_data = cycle
+            assert ring.prepare(close) == 1
+            assert close.prepared is False
+            del close
+            del cycle
+            del view
+            gc.collect()
+            previous = gc.get_threshold()
+            gc.set_threshold(1)
+            try:
+                seen: list[uring_api.Completion] = []
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and pending not in seen:
+                    try:
+                        reader.recv(8192)
+                    except BlockingIOError:
+                        pass
+                    ring.submit()
+                    seen.extend(wait_batch(ring, 0) or [])
+                done = pending if pending in seen else _wait_handle(ring, pending)
+                assert done.res == len(payload)
+                _drain_reader(reader, 1, timeout=1.0)
+                gc.collect()
+                assert buf_group.leased_count == 0
+            finally:
+                gc.set_threshold(*previous)
     finally:
         reader.close()
         try:

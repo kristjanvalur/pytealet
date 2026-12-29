@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Highlights
 
+- ``Ring`` serialises submission-queue fill, publish, and unmap with its
+  own mutex. That mutex stays held when the calling thread drops the GIL.
+  On a GIL build from CPython 3.13 the previous object critical section
+  was a no-op, so an SQPOLL slot wait could resume after another thread
+  had already filled or unmapped the ring.
 - ``prepare_*`` methods take a per-completion callback.
   ``callback=False`` is skip-all: no callback runs, and the method
   still returns the ``Completion``. ``construct_*`` stays cargo-only:
@@ -204,6 +209,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ``Ring.pending_count`` is an atomic counter. Prepare increments it and
+  drain decrements it on different threads, so the count no longer takes
+  ``completion_mu``. ``pending_count()`` loads it with acquire.
+- ``BufGroup.leased_count`` is an atomic counter. ``create_buf_view()``
+  and completion packaging increment it outside ``ring_mu``, and some
+  recycle paths decrement it without that mutex. On a free-threaded
+  build a plain increment could be lost, so ``in_use()`` could report
+  idle while a ``BufView`` was still leased.
+- ``ring_mu`` is not held across ``PyErr_SetFromErrno``. On CPython
+  3.10 and 3.11 that helper can run cyclic GC, and a collected
+  ``BufView`` or ``BufGroup`` takes the same non-recursive mutex.
+  Init, submit, prepare, and buf-ring setup record the errno under
+  the mutex and raise ``OSError`` after it is dropped.
+- ``BufView`` recycle and ``BufGroup`` teardown recheck the buf-ring
+  mapping after they acquire ``ring_mu``. A contended acquire drops the
+  GIL, so ``Ring.close()`` or re-init can unmap that mapping during the
+  wait. Recycle no longer republishes a slot, and teardown no longer
+  unregisters, against an unmapped ring.
+- ``BufView.close()`` and the last ``memoryview`` release recheck
+  outstanding exports after they acquire ``ring_mu``. A contended
+  acquire drops the GIL, so another thread can export the view during
+  that wait. Recycle no longer returns the slot while that export is
+  live, and ``close()`` still raises ``BufferError``.
+- ``ring_mu`` is not recursive. ``create_buf_view()``,
+  ``create_buf_group()``, and a send-all drain of a parked nowait
+  completion no longer hold that mutex across a GC allocation or the
+  last ``BufView`` / ``BufGroup`` decref. Those teardowns take the same
+  mutex, so the old hold could deadlock the calling thread.
+- ``Ring`` holds a pthread mutex across submission-queue fill, publish,
+  and unmap. The mutex stays held when the calling thread drops the GIL.
+  On a GIL build from CPython 3.13 the previous object critical section
+  was a no-op, so an SQPOLL slot wait, a close drain, or ring init could
+  resume after another thread had already filled or unmapped the ring.
+  A free-threaded detach had the same hole. A contended acquire of that
+  mutex drops the GIL, so a waiter cannot pin the interpreter while the
+  holder has already released it. The lock policy is
+  ``docs/RING_LOCK.md``.
+- Completion bookkeeping uses a pthread mutex. The previous lock was a
+  ``PyMutex`` on free-threaded builds, so a contended wait could suspend
+  the ring critical section after an SQE was filled and before
+  ``pending_count`` rose. The pthread mutex stays held across that
+  bookkeeping and remains lockable from detached drain paths.
 - ``wait(0)`` checks signals when a peek returns ``EINTR``. On the main
   thread ``SIGINT`` raises ``KeyboardInterrupt``. When that check does
   not raise, the call peeks again, and that retry does not block.

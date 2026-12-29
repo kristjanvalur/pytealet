@@ -75,11 +75,11 @@ static PyObject *callback_publish(UringApiCompletion *self, int is_c, uintptr_t 
     PyObject *old_py;
 
     if (self->aux_lock != NULL) {
-        uring_api_refcount_mutex_lock(self->aux_lock);
+        pthread_mutex_lock(self->aux_lock);
     }
     old_py = callback_exchange(self, is_c, word);
     if (self->aux_lock != NULL) {
-        uring_api_refcount_mutex_unlock(self->aux_lock);
+        pthread_mutex_unlock(self->aux_lock);
     }
     return old_py;
 }
@@ -109,7 +109,7 @@ UringApiCallbackView UringApiCompletion_read_callback(UringApiCompletion *self) 
     view.py = NULL;
     view.c = NULL;
     if (self->aux_lock != NULL) {
-        uring_api_refcount_mutex_lock(self->aux_lock);
+        pthread_mutex_lock(self->aux_lock);
     }
     is_c = completion_has_bit(self, URING_API_C_CALLBACK_NATIVE);
     word = atomic_load_explicit(&self->callback, memory_order_acquire);
@@ -120,7 +120,7 @@ UringApiCallbackView UringApiCompletion_read_callback(UringApiCompletion *self) 
         Py_INCREF(view.py);
     }
     if (self->aux_lock != NULL) {
-        uring_api_refcount_mutex_unlock(self->aux_lock);
+        pthread_mutex_unlock(self->aux_lock);
     }
     return view;
 }
@@ -523,12 +523,12 @@ void completion_poison_fd(UringApiCompletion *completion) {
  * records that a terminal leg was staged and the in-flight ref should drop once the
  * count returns to zero. */
 static void completion_aux_stage_cqe(UringApiRing *ring, UringApiCompletion *completion, bool want_to_decref) {
-    uring_api_refcount_mutex_lock(&ring->refcount_mutex);
+    pthread_mutex_lock(&ring->completion_mu);
     completion->aux_refcount++;
     if (want_to_decref) {
         completion_set_bit(completion, URING_API_C_AUX_DECREF);
     }
-    uring_api_refcount_mutex_unlock(&ring->refcount_mutex);
+    pthread_mutex_unlock(&ring->completion_mu);
 }
 
 /* drop the outstanding-CQE count after build; return whether the in-flight ref may
@@ -538,7 +538,7 @@ static bool completion_aux_finish_cqe(UringApiRing *ring, UringApiCompletion *co
     bool decref = false;
     PyObject *old = NULL;
 
-    uring_api_refcount_mutex_lock(&ring->refcount_mutex);
+    pthread_mutex_lock(&ring->completion_mu);
     completion->aux_refcount--;
     if (completion->aux_refcount == 0) {
         if (completion_has_bit(completion, URING_API_C_AUX_DECREF)) {
@@ -551,7 +551,7 @@ static bool completion_aux_finish_cqe(UringApiRing *ring, UringApiCompletion *co
             completion->user_data = Py_NewRef(Py_None);
         }
     }
-    uring_api_refcount_mutex_unlock(&ring->refcount_mutex);
+    pthread_mutex_unlock(&ring->completion_mu);
     Py_XDECREF(old);
     return decref;
 }
@@ -1026,9 +1026,9 @@ static void UringApiCompletion_recycle_selected_buffer(UringApiCompletion *self,
         return;
     }
     if (buf_group->ring && buf_group->ring->initialized) {
-        Py_BEGIN_CRITICAL_SECTION(buf_group->ring);
+        URING_API_BEGIN_RING_LOCK(buf_group->ring);
         UringApiBufGroup_recycle(buf_group, buffer_id);
-        Py_END_CRITICAL_SECTION();
+        URING_API_END_RING_LOCK();
     }
 }
 
@@ -1179,7 +1179,7 @@ PyObject *UringApiCompletion_take_user_data(UringApiCompletion *self) {
      * so aux_finish drops the live slot after the last shell has copied it.
      * swap the pointer under the lock so the flag and slot stay consistent. */
     if (self->aux_lock != NULL) {
-        uring_api_refcount_mutex_lock(self->aux_lock);
+        pthread_mutex_lock(self->aux_lock);
         if (self->aux_refcount > 0) {
             completion_set_bit(self, URING_API_C_USER_DATA_CLEAR);
             taken = Py_NewRef(self->user_data);
@@ -1187,7 +1187,7 @@ PyObject *UringApiCompletion_take_user_data(UringApiCompletion *self) {
             taken = self->user_data;
             self->user_data = Py_NewRef(Py_None);
         }
-        uring_api_refcount_mutex_unlock(self->aux_lock);
+        pthread_mutex_unlock(self->aux_lock);
         return taken;
     }
     taken = self->user_data;
@@ -1209,11 +1209,11 @@ int UringApiCompletion_assign_user_data(UringApiCompletion *self, PyObject *valu
     }
     Py_INCREF(value);
     if (self->aux_lock != NULL) {
-        uring_api_refcount_mutex_lock(self->aux_lock);
+        pthread_mutex_lock(self->aux_lock);
         completion_clear_bit(self, URING_API_C_USER_DATA_CLEAR);
         old = self->user_data;
         self->user_data = value;
-        uring_api_refcount_mutex_unlock(self->aux_lock);
+        pthread_mutex_unlock(self->aux_lock);
     } else {
         old = self->user_data;
         self->user_data = value;

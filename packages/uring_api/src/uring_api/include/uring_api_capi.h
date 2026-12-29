@@ -82,7 +82,7 @@ typedef struct UringApiTimespec {
  * serve_completions(). Changing either while those calls are active is
  * undefined. The running call keeps the callback it read at entry.
  * ring_set_exception_handler() may be called at any time; delivery threads
- * read the current handler under the ring critical section when reporting
+ * read the current handler under ring_mu when reporting
  * callback failures.
  */
 typedef int (*UringApi_CCompletionCallback)(PyObject *ring, PyObject *completion, void *user_data);

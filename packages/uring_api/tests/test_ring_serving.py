@@ -59,10 +59,11 @@ def test_ring_wait_batches_multiple_ready_completions_when_available():
 
 
 def test_ring_recv_multishot_wait_from_allow_threads_path():
-    """Multishot CQE drain updates refcount_mutex from Py_BEGIN_ALLOW_THREADS.
+    """Multishot wait and copy-queue claim run detached.
 
-    Free-threaded builds must not use PyCriticalSection on that path (see
-    uring_api_refcount_mutex_lock in uring_api_common.h).
+    Harvest and the completion_mu updates run with the GIL held. The lock
+    is still a pthread mutex, so a detached caller could take it (see
+    uring_api_common.h).
     """
 
     require_uring()
@@ -738,7 +739,7 @@ def test_ring_rejects_concurrent_wait_when_available():
 
 
 def test_ring_close_and_reinit_refuse_while_inside():
-    """The idle check shares the critical section that unmaps."""
+    """The idle check shares the ring mutex that unmaps."""
 
     require_uring()
 

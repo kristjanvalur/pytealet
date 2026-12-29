@@ -14,7 +14,7 @@
 
 void take_in_flight_ref(UringApiRing *self, UringApiCompletion *completion) {
     Py_INCREF(completion);
-    completion->aux_lock = &self->refcount_mutex;
+    completion->aux_lock = &self->completion_mu;
     ring_pending_inc(self);
 }
 
@@ -89,7 +89,7 @@ static int stamp_nowait_sqe(UringApiRing *self, struct io_uring_sqe *sqe, unsign
     return 0;
 }
 
-/* Caller holds the ring CS and has checked the ring is open.
+/* Caller holds ring_mu and has checked the ring is open.
  * 1 posted, 0 caller must build a skip_all Completion, -1 error.
  * a full SQ enters. that enter is OSError when the kernel rejects it,
  * not a park. */
@@ -163,7 +163,7 @@ static void prep_shutdown_sqe(struct io_uring_sqe *sqe, void *arg) {
 int try_direct_cancel_nowait(UringApiRing *self, UringApiCompletion *target) {
     int result;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         result = -1;
     } else {
@@ -175,14 +175,17 @@ int try_direct_cancel_nowait(UringApiRing *self, UringApiCompletion *target) {
         result = nowait_post_or_defer(self, nowait_cancel_must_park(self, target),
                                       (unsigned int)URING_API_PENDING_CANCEL, -1, prep_cancel_sqe, target);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
+    if (result < 0) {
+        (void)ring_raise_oserror();
+    }
     return result;
 }
 
 int try_direct_poll_remove_nowait(UringApiRing *self, UringApiCompletion *target) {
     int result;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         result = -1;
     } else {
@@ -190,7 +193,10 @@ int try_direct_poll_remove_nowait(UringApiRing *self, UringApiCompletion *target
         result = nowait_post_or_defer(self, 0, (unsigned int)URING_API_PENDING_POLL_REMOVE, -1, prep_poll_remove_sqe,
                                       target);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
+    if (result < 0) {
+        (void)ring_raise_oserror();
+    }
     return result;
 }
 
@@ -201,7 +207,7 @@ int try_direct_close_nowait(UringApiRing *self, int fd, int abortive) {
 
     prep.fd = fd;
     prep.abortive = abortive;
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         result = -1;
     } else {
@@ -225,7 +231,10 @@ int try_direct_close_nowait(UringApiRing *self, int fd, int abortive) {
             }
         }
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
+    if (result < 0) {
+        (void)ring_raise_oserror();
+    }
     return result;
 }
 
@@ -235,7 +244,7 @@ int try_direct_shutdown_nowait(UringApiRing *self, int fd, int how) {
 
     prep.fd = fd;
     prep.how = how;
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         result = -1;
     } else {
@@ -249,7 +258,10 @@ int try_direct_shutdown_nowait(UringApiRing *self, int fd, int how) {
         result = nowait_post_or_defer(self, nowait_fd_op_must_park(self, fd), (unsigned int)URING_API_PENDING_SHUTDOWN,
                                       fd, prep_shutdown_sqe, &prep);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
+    if (result < 0) {
+        (void)ring_raise_oserror();
+    }
     return result;
 }
 
@@ -330,7 +342,7 @@ static void undo_unaccepted_poison(UringApiCompletion *completion, int poisoned_
     }
 }
 
-/* Caller holds the ring critical section. On success the completion is in the
+/* Caller holds ring_mu. On success the completion is in the
  * kernel SQ or on that fd's conflict FIFO. The ring holds one reference:
  * taken at SQ fill, or adopted by the FIFO at park. Moving it between those
  * places does not take another. skip_all (except send_all) stamps a tagged
@@ -339,7 +351,7 @@ static void undo_unaccepted_poison(UringApiCompletion *completion, int poisoned_
  * A link timeout reserves two SQ slots together so a shortfall cannot
  * publish a lone IO_LINK. The timeout SQE is not an in-flight ref. Any
  * kind is linked when timeout is set.
- * later_leg re-arms an in-flight send_all on this same section. It does
+ * later_leg re-arms an in-flight send_all under this same ring_mu. It does
  * not park, take a reference, or touch the fd slot. Abandon returns 1
  * and arms nothing. from_parked copies a FIFO head and is never combined
  * with later_leg. */
@@ -358,8 +370,8 @@ int prepare_one_constructed_ex(UringApiRing *self, UringApiCompletion *completio
         return -1;
     }
     /* a later leg is already accepted and already holds the in-flight ref.
-     * abandon and the fill stay in this section: prepare_cancel sets the
-     * bit under the same lock. a closed ring arms nothing. */
+     * abandon and the fill stay under ring_mu: prepare_cancel sets the
+     * bit under the same mutex. a closed ring arms nothing. */
     if (later_leg) {
         assert(!from_parked);
         assert(completion->kind == URING_API_PENDING_SEND_ALL);
@@ -744,7 +756,7 @@ int UringApiRing_prepare_impl(UringApiRing *self, PyObject *completions, int *pr
         count = PySequence_Fast_GET_SIZE(seq);
     }
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         failed = 1;
     } else {
@@ -764,11 +776,14 @@ int UringApiRing_prepare_impl(UringApiRing *self, PyObject *completions, int *pr
             prepared = (int)count;
         }
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 
     Py_XDECREF(seq);
     if (prepared_out) {
         *prepared_out = prepared;
+    }
+    if (failed) {
+        (void)ring_raise_oserror();
     }
     return failed ? -1 : 0;
 }

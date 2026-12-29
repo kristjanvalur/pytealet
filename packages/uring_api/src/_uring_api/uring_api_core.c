@@ -5,6 +5,7 @@
 #include "uring_api_core.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -12,6 +13,37 @@
 
 /* if SQPOLL never frees a slot (poller stuck/dead), fail rather than hang forever */
 #define URING_API_SQE_WAIT_TIMEOUT_SEC 5
+
+/* one pending OSError errno per thread. ring_mu serialises the failure,
+ * but the raise happens after unlock, so the value cannot live on the ring. */
+static _Thread_local int ring_pending_oserror;
+
+void ring_note_oserror(int errnum) {
+    assert(errnum > 0);
+    assert(ring_pending_oserror == 0);
+    ring_pending_oserror = errnum;
+}
+
+int ring_raise_oserror(void) {
+    int errnum = ring_pending_oserror;
+
+    if (errnum == 0) {
+        return 0;
+    }
+    ring_pending_oserror = 0;
+    errno = errnum;
+    PyErr_SetFromErrno(PyExc_OSError);
+    return -1;
+}
+
+void ring_clear_oserror(void) { ring_pending_oserror = 0; }
+
+static int clock_errno(void) {
+    int errnum = errno;
+
+    return errnum != 0 ? errnum : EIO;
+}
+
 /* sleep when sqring_wait cannot block: unsupported (EINVAL), or any slot is
  * already free so a multi-slot wait would return immediately. */
 #define URING_API_SQE_WAIT_BACKOFF_US 1000
@@ -24,28 +56,18 @@ int ring_type_check(PyObject *ring) {
     return 1;
 }
 
-void ring_pending_inc(UringApiRing *self) {
-    uring_api_refcount_mutex_lock(&self->refcount_mutex);
-    self->pending_count++;
-    uring_api_refcount_mutex_unlock(&self->refcount_mutex);
-}
+void ring_pending_inc(UringApiRing *self) { atomic_fetch_add_explicit(&self->pending_count, 1, memory_order_acq_rel); }
 
 void ring_pending_dec(UringApiRing *self) {
-    uring_api_refcount_mutex_lock(&self->refcount_mutex);
-    assert(self->pending_count > 0);
-    self->pending_count--;
-    uring_api_refcount_mutex_unlock(&self->refcount_mutex);
+    unsigned int previous;
+
+    previous = atomic_fetch_sub_explicit(&self->pending_count, 1, memory_order_acq_rel);
+    /* a drop without a matching prepare is our bug. */
+    assert(previous > 0);
 }
 
-/* strictly not necessary. an aligned word does not tear. kept for
- * hygienic purposes, so the read uses the same mutex as the updates. */
 unsigned int ring_pending_count(UringApiRing *self) {
-    unsigned int count;
-
-    uring_api_refcount_mutex_lock(&self->refcount_mutex);
-    count = self->pending_count;
-    uring_api_refcount_mutex_unlock(&self->refcount_mutex);
-    return count;
+    return atomic_load_explicit(&self->pending_count, memory_order_acquire);
 }
 
 int normalize_ret_errno(int ret) {
@@ -334,7 +356,7 @@ int ring_check_open(UringApiRing *self) {
 }
 
 /* SQEs liburing will copy on the next submit. sqe_head is the last tail it
- * published. caller holds the ring CS. this does not read ktail or khead. */
+ * published. caller holds ring_mu. this does not read ktail or khead. */
 unsigned ring_sq_to_publish(UringApiRing *self) {
     unsigned count = self->ring.sq.sqe_tail - self->ring.sq.sqe_head;
 
@@ -362,9 +384,7 @@ int ring_flush_pending(UringApiRing *self, int *submitted_out) {
     ret = io_uring_submit(&self->ring);
 
     if (ret < 0) {
-        int errnum = normalize_ret_errno(ret);
-        errno = errnum;
-        PyErr_SetFromErrno(PyExc_OSError);
+        ring_note_oserror(normalize_ret_errno(ret));
         return -1;
     }
     if (sqpoll) {
@@ -378,7 +398,7 @@ int ring_flush_pending(UringApiRing *self, int *submitted_out) {
 }
 
 void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     out->sqe = self->stats.sqe;
     out->cqe = atomic_load_explicit(&self->stats.cqe, memory_order_relaxed);
     out->sq_full = self->stats.sq_full;
@@ -393,19 +413,19 @@ void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {
     out->reap_events = atomic_load_explicit(&self->stats.reap_events, memory_order_relaxed);
     out->reap_cqes = atomic_load_explicit(&self->stats.reap_cqes, memory_order_relaxed);
     out->cq_overflow = 0;
-    /* kernel counter. close() unmaps the ring under this same critical section. */
+    /* kernel counter. close() unmaps the ring under this same mutex. */
     if (self->initialized && self->ring.cq.koverflow != NULL) {
         out->cq_overflow = io_uring_smp_load_acquire(self->ring.cq.koverflow);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 }
 
 void delivery_mark_exited(UringApiRing *self) {
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (self->delivery_active_workers > 0) {
         self->delivery_active_workers--;
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 }
 
 static int64_t monotonic_ms(void) {
@@ -454,14 +474,14 @@ int ring_sqpoll_drain_published(UringApiRing *self) {
         if (deadline_ms < 0) {
             now_ms = monotonic_ms();
             if (now_ms < 0) {
-                PyErr_SetFromErrno(PyExc_OSError);
+                ring_note_oserror(clock_errno());
                 return -1;
             }
             deadline_ms = now_ms + (int64_t)URING_API_SQE_WAIT_TIMEOUT_SEC * 1000;
         } else {
             now_ms = monotonic_ms();
             if (now_ms < 0) {
-                PyErr_SetFromErrno(PyExc_OSError);
+                ring_note_oserror(clock_errno());
                 return -1;
             }
             if (now_ms >= deadline_ms) {
@@ -507,11 +527,11 @@ int sq_check_need(UringApiRing *self, unsigned int need) {
  * URING_API_SQE_WAIT_TIMEOUT_SEC elapses. io_uring_sqring_wait returns as
  * soon as any slot is free, so it is used only when the SQ is completely
  * full. A partly full queue sleeps instead; otherwise need > 1 tight-spins
- * under the ring CS. Non-SQPOLL must free the slots after a successful
+ * under ring_mu. Non-SQPOLL must free the slots after a successful
  * flush; if not, raise RuntimeError (stuck queue / dead poller).
  *
- * The SQPOLL wait keeps the ring CS (GIL is released). Submit is
- * serialised on that section.
+ * The SQPOLL wait keeps ring_mu (GIL is released). Submit is
+ * serialised on that mutex.
  */
 int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out) {
     int flush_rounds = 0;
@@ -555,14 +575,14 @@ int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out) {
         if (wait_deadline_ms < 0) {
             now_ms = monotonic_ms();
             if (now_ms < 0) {
-                PyErr_SetFromErrno(PyExc_OSError);
+                ring_note_oserror(clock_errno());
                 return -1;
             }
             wait_deadline_ms = now_ms + (int64_t)URING_API_SQE_WAIT_TIMEOUT_SEC * 1000;
         } else {
             now_ms = monotonic_ms();
             if (now_ms < 0) {
-                PyErr_SetFromErrno(PyExc_OSError);
+                ring_note_oserror(clock_errno());
                 return -1;
             }
             if (now_ms >= wait_deadline_ms) {
@@ -570,7 +590,7 @@ int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out) {
                 return -1;
             }
         }
-        /* drop the GIL so other Python threads can run; the ring CS stays.
+        /* drop the GIL so other Python threads can run; ring_mu stays.
          * sqring_wait cannot block unless the SQ is completely full. */
         {
             unsigned int space = io_uring_sq_space_left(&self->ring);
@@ -596,8 +616,7 @@ int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out) {
                 Py_END_ALLOW_THREADS;
                 continue;
             }
-            errno = errnum;
-            PyErr_SetFromErrno(PyExc_OSError);
+            ring_note_oserror(errnum);
             return -1;
         }
     }
@@ -613,7 +632,7 @@ int get_sqe_try(UringApiRing *self, int *submitted_out, struct io_uring_sqe **sq
         return -1;
     }
     sqe = io_uring_get_sqe(&self->ring);
-    /* room left a free slot and this thread holds the ring CS. */
+    /* room left a free slot and this thread holds ring_mu. */
     assert(sqe != NULL);
     if (sqe == NULL) {
         ring_set_sqe_slot_stuck_error();

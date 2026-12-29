@@ -25,7 +25,7 @@ int nowait_advisory_fd(UringApiCompletion *completion);
 /* Prepare constructed completions (get_sqe_try + fill). On error the prefix
  * of *completions* is already prepared (and may have been flushed). */
 int UringApiRing_prepare_impl(UringApiRing *self, PyObject *completions, int *prepared_out);
-/* Fill one constructed handle (caller holds the ring CS). */
+/* Fill one constructed handle (caller holds ring_mu). */
 int prepare_one_constructed(UringApiRing *self, UringApiCompletion *completion);
 /* 0 filled or parked. 1: a later leg saw abandon and armed nothing.
  * -1 error. A full SQ enters. A parked copy does too, so a shortfall
@@ -37,7 +37,7 @@ void take_in_flight_ref(UringApiRing *self, UringApiCompletion *completion);
 /* op SQE is already filled and the timeout slot was reserved. ORs
  * IOSQE_IO_LINK and fills the timeout SQE. That SQE owns a timespec copy
  * freed when its CQE is consumed. 0, or -1 after rolling the op slot back.
- * Caller holds the ring CS. */
+ * Caller holds ring_mu. */
 int fill_link_timeout(UringApiRing *self, UringApiCompletion *completion, struct io_uring_sqe *op_sqe);
 /* 1: two SQ slots are free, or this call made them free. -1: error,
  * including OSError from an enter the kernel rejected. Does not take a

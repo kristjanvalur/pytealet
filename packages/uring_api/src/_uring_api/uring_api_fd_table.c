@@ -9,9 +9,8 @@
 #include <assert.h>
 
 /* best-effort. a non-socket rejects SO_LINGER. the close still runs.
- * the caller already holds the ring critical section. do not drop the
- * GIL here: on a free-threaded build that suspends the critical section,
- * and another thread can take the same slot. nothing clears this option. */
+ * the caller already holds ring_mu. do not drop the GIL here: the
+ * call is short. nothing clears this option. */
 void fd_arm_abortive(int fd) {
     struct linger linger;
 

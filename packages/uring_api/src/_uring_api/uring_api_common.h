@@ -37,47 +37,41 @@ typedef int (*UringApiCompletionCallback)(PyObject *ring, PyObject *completion, 
  * an argument because the completion has no back-pointer. */
 typedef int (*UringApiSqCallback)(PyObject *ring, PyObject *completion);
 
-#ifndef Py_BEGIN_CRITICAL_SECTION
-#define URING_API_USE_PYTHREAD_RING_LOCK 1
-#define Py_BEGIN_CRITICAL_SECTION(op)                                                                                  \
-    {                                                                                                                  \
-        PyThread_type_lock _uring_api_critical_section_lock = ((UringApiRing *)(op))->ring_lock;                       \
-        PyThread_acquire_lock(_uring_api_critical_section_lock, WAIT_LOCK);
-#define Py_END_CRITICAL_SECTION()                                                                                      \
-    PyThread_release_lock(_uring_api_critical_section_lock);                                                           \
+/* ring_mu is the exclusive hold for SQ fill, submit, the conflict FIFO,
+ * close/unmap, callback pointers, and serving flags. It stays held across
+ * Py_BEGIN_ALLOW_THREADS. A Python critical section cannot do that: on a
+ * GIL build from 3.13 the macro is a no-op, and on a free-threaded build
+ * detach suspends the section. The mutex is not recursive. Do not
+ * GC-allocate or drop the last BufView or BufGroup reference while it is
+ * held: that teardown takes ring_mu again. Do not call PyErr_SetFromErrno
+ * while it is held: that helper can run cyclic GC. Record the errno and
+ * raise after the mutex is dropped. Lock order is ring_mu, then
+ * completion_mu. BufView takes its own object critical section first,
+ * then ring_mu. */
+static inline void uring_api_ring_mu_lock(pthread_mutex_t *mu) {
+    /* trylock keeps the GIL on the uncontended path. a contended wait
+     * drops the GIL: the holder may already have dropped it while keeping
+     * ring_mu, and a waiter blocked with the GIL held would stop that
+     * holder from taking the GIL back. the caller holds the GIL. */
+    if (pthread_mutex_trylock(mu) == 0) {
+        return;
     }
-#endif
+    Py_BEGIN_ALLOW_THREADS;
+    pthread_mutex_lock(mu);
+    Py_END_ALLOW_THREADS;
+}
 
-#ifndef Py_BEGIN_CRITICAL_SECTION_MUTEX
-#define URING_API_USE_PYTHREAD_MUTEX 1
-typedef PyThread_type_lock UringApiMutex;
-#define Py_BEGIN_CRITICAL_SECTION_MUTEX(mutex)                                                                         \
+#define URING_API_BEGIN_RING_LOCK(ring)                                                                                \
     {                                                                                                                  \
-        PyThread_type_lock _uring_api_mutex = *(mutex);                                                                \
-        PyThread_acquire_lock(_uring_api_mutex, WAIT_LOCK);
-#else
-typedef PyMutex UringApiMutex;
-#endif
-
-#ifdef URING_API_USE_PYTHREAD_MUTEX
-#define Py_END_CRITICAL_SECTION_MUTEX()                                                                                \
-    PyThread_release_lock(_uring_api_mutex);                                                                           \
+        pthread_mutex_t *_uring_api_ring_mu = &(ring)->ring_mu;                                                        \
+        uring_api_ring_mu_lock(_uring_api_ring_mu);
+#define URING_API_END_RING_LOCK()                                                                                      \
+    pthread_mutex_unlock(_uring_api_ring_mu);                                                                          \
     }
-#elif !defined(Py_END_CRITICAL_SECTION_MUTEX)
-#define Py_END_CRITICAL_SECTION_MUTEX() Py_END_CRITICAL_SECTION()
-#endif
 
-/* refcount_mutex may be touched from Py_BEGIN_ALLOW_THREADS drain paths where the
- * thread is detached and PyCriticalSection_* cannot run (free-threaded builds). */
-#if defined(URING_API_USE_PYTHREAD_MUTEX)
-static inline void uring_api_refcount_mutex_lock(UringApiMutex *mutex) { PyThread_acquire_lock(*mutex, WAIT_LOCK); }
-
-static inline void uring_api_refcount_mutex_unlock(UringApiMutex *mutex) { PyThread_release_lock(*mutex); }
-#else
-static inline void uring_api_refcount_mutex_lock(UringApiMutex *mutex) { PyMutex_Lock(mutex); }
-
-static inline void uring_api_refcount_mutex_unlock(UringApiMutex *mutex) { PyMutex_Unlock(mutex); }
-#endif
+/* completion_mu and BufGroup.close_mu are pthread mutexes. They stay
+ * lockable from a detached thread, and a contended wait parks without
+ * dropping ring_mu. */
 
 /* New reference to *slot.
  *
@@ -92,15 +86,15 @@ static inline void uring_api_refcount_mutex_unlock(UringApiMutex *mutex) { PyMut
  * object only after releasing it. Do not call this while mutex is held:
  * the mutex is not recursive, and Py_XNewRef must not run Python under it.
  */
-static inline PyObject *uring_api_xnewref_locked(UringApiMutex *mutex, PyObject **slot) {
+static inline PyObject *uring_api_xnewref_locked(pthread_mutex_t *mutex, PyObject **slot) {
     PyObject *value;
 
     if (mutex != NULL) {
-        uring_api_refcount_mutex_lock(mutex);
+        pthread_mutex_lock(mutex);
     }
     value = Py_XNewRef(*slot);
     if (mutex != NULL) {
-        uring_api_refcount_mutex_unlock(mutex);
+        pthread_mutex_unlock(mutex);
     }
     return value;
 }
@@ -185,14 +179,14 @@ typedef struct UringApiCompletion {
     PyObject *result;
     unsigned long long sequence;
     int aux_refcount;
-    /* borrowed ring->refcount_mutex; set at prepare. NULL on shells / unprepared. */
-    UringApiMutex *aux_lock;
+    /* borrowed ring->completion_mu; set at prepare. NULL on shells / unprepared. */
+    pthread_mutex_t *aux_lock;
     /* packed: MULTISHOT | AUX_DECREF | PREPARED | SKIP_SUCCESS | USER_DATA_CLEAR |
      * SEND_ALL_ABANDON | CONFLICT_QUEUED | SKIP_ALL | NO_DELIVER_MULTI |
      * FD_POISON | CALLBACK_NATIVE.
      * bit 5 was SEND_ALL_CONT. bit 8 was FILL_WAIT. both left unused.
-     * atomic: cancel sets ABANDON under the ring CS while CQE drain may set
-     * AUX_DECREF under refcount_mutex. */
+     * atomic: cancel sets ABANDON under ring_mu while CQE drain may set
+     * AUX_DECREF under completion_mu. */
     atomic_uint_least16_t bits;
     /* configured link timeout. prepare copies it; the timeout SQE owns
      * that copy. this field is only what Completion.timeout reads. */
@@ -249,7 +243,7 @@ enum {
 };
 
 /* Live counters, embedded in the ring (not a separate allocation). Plain
- * fields are written under the ring critical section. The atomics are written
+ * fields are written under ring_mu. The atomics are written
  * only by the unique waiter. cq_overflow is not stored here: stats() copies
  * the kernel counter into the public snapshot. */
 typedef struct UringApiStatCounters {
@@ -278,9 +272,10 @@ struct UringApiRing {
     PyObject *nowait_error_handler;
     UringApiCompletionCallback c_delivery_callback;
     void *c_delivery_callback_user_data;
-#ifdef URING_API_USE_PYTHREAD_RING_LOCK
-    PyThread_type_lock ring_lock;
-#endif
+    /* ring_mu guards SQ fill, submit, the conflict FIFO, close/unmap,
+     * callback pointers, and serving flags. it stays held across
+     * Py_BEGIN_ALLOW_THREADS. */
+    pthread_mutex_t ring_mu;
     /* cqe_mu and cqe_cv guard the copy queue and the unique waiter.
      * cqe_cv is CLOCK_MONOTONIC, the same clock as the wait deadlines. */
     pthread_mutex_t cqe_mu;
@@ -318,13 +313,19 @@ struct UringApiRing {
     int owner_in_wait;
     int wait_leave;
     int wait_in_enter;
-    UringApiMutex refcount_mutex;
+    /* guards aux_refcount, user_data, and the callback word.
+     * taken from attached and detached threads. pending_count is atomic. */
+    pthread_mutex_t completion_mu;
     UringApiHostWait host_wait;
     unsigned int delivery_active_workers;
     unsigned short next_buf_group;
     unsigned short *free_buf_group_ids;
     unsigned int free_buf_group_id_count;
     unsigned int free_buf_group_id_capacity;
+    /* bumped under ring_mu after a successful unmap. a BufGroup records
+     * the value at register, so teardown can tell a later re-init from
+     * the mapping that group still points at. */
+    unsigned int map_generation;
     unsigned int setup_flags;
     /* 0 = unset (closed). creating thread, latched at queue_init.
      * submit stats and skip_owner_break_wait use it. a setup flag that
@@ -341,8 +342,9 @@ struct UringApiRing {
     bool skip_owner_break_wait;
     /* waitable Completions with an in-flight prepare ref (not construct-only;
      * ordinary nowait is excluded, nowait send_all is counted until terminal).
-     * ++ at that INCREF, -- when the ref is dropped. */
-    unsigned int pending_count;
+     * ++ at that INCREF, -- when the ref is dropped. prepare and drain can
+     * overlap, so the count is atomic. */
+    atomic_uint pending_count;
     /* per-fd send-all busy slots. a send_all completion drains that fd. */
     UringApiFdSlot **fd_slots;
     size_t fd_slot_cap;
@@ -354,7 +356,7 @@ struct UringApiRing {
     unsigned char submit_kind;
 };
 
-/* Caller holds the ring critical section. */
+/* Caller holds ring_mu. */
 static inline unsigned char ring_submit_kind_push(UringApiRing *self, unsigned char kind) {
     unsigned char saved = self->submit_kind;
 

@@ -166,9 +166,9 @@ int UringApiCapi_RingRunning(PyObject *ring) {
     }
     self = (UringApiRing *)ring;
     /* same snapshot as Ring.running. */
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     running = self->wait_in_loop || self->delivery_active_workers > 0;
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     return running ? 1 : 0;
 }
 
@@ -276,14 +276,15 @@ int UringApiCapi_RingSubmit(PyObject *ring, int *submitted) {
         return -1;
     }
     self = (UringApiRing *)ring;
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         failed = 1;
     } else if (ring_flush_pending(self, &count) < 0) {
         failed = 1;
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     if (failed) {
+        (void)ring_raise_oserror();
         return -1;
     }
     if (submitted) {

@@ -8,9 +8,10 @@ delivery. It does **not** implement an event loop, scheduler, proactor, or
 asyncio compatibility layer.
 
 For API behaviour and examples, read `README.md`. Publishing is
-`docs/AUTO_SUBMIT.md`. The send-all split is `docs/SEND_ALL.md`. For planned
-extensions, read `ROADMAP.md`. This file covers build constraints, invariants,
-and conventions agents should follow when changing the package.
+`docs/AUTO_SUBMIT.md`. The send-all split is `docs/SEND_ALL.md`. Ring
+locking is `docs/RING_LOCK.md`. For planned extensions, read
+`ROADMAP.md`. This file covers build constraints, invariants, and
+conventions agents should follow when changing the package.
 
 ## Build and Test
 
@@ -109,6 +110,39 @@ in those tests.
 
 ## Design Invariants
 
+### Ring locking
+
+The full lock policy is `docs/RING_LOCK.md`. Keep these when changing the
+C path.
+
+- `ring_mu` is the exclusive hold for SQ fill, submit, the conflict FIFO,
+  close/unmap, callback pointers, and serving flags. It stays held across
+  `Py_BEGIN_ALLOW_THREADS`. A contended acquire drops the GIL: the holder
+  may already have dropped it while keeping the mutex. The mutex is not
+  recursive. Do not GC-allocate or drop the last `BufView` or `BufGroup`
+  reference while it is held. Do not call `PyErr_SetFromErrno` while it
+  is held: that helper can run cyclic GC. Record the errno and raise
+  after the mutex is dropped.
+- `completion_mu` guards `aux_refcount`, `user_data`, and the callback
+  word. `pending_count` is an atomic counter: prepare increments it and
+  drain decrements it without that mutex. `cqe_mu` guards the copy queue
+  and the unique waiter.
+- Lock order is `ring_mu`, then `completion_mu`. Drop `completion_mu`
+  before taking `ring_mu`. Drop `cqe_mu` before a publish that takes
+  `ring_mu`. `BufView` takes its own object critical section first, then
+  `ring_mu`.
+- Do not use `Py_BEGIN_CRITICAL_SECTION` as the ring lock. On a GIL build
+  from CPython 3.13 that macro is a no-op. On a free-threaded build,
+  detach suspends the section. CPython 3.10 to 3.12 already held a
+  `PyThread` lock across the SQPOLL wait; `ring_mu` is that hold on every
+  supported build.
+- `BufView` keeps its own object critical section on 3.13+. On 3.10 to
+  3.12 that section is a no-op and the GIL serialises the export state.
+  A contended `ring_mu` acquire drops the GIL, so close and the last
+  release recheck `export_count` after the mutex is held. BufView
+  recycle and BufGroup teardown also recheck that the buf-ring mapping
+  is still the one recorded at register.
+
 ### Buffer and fd ownership
 
 - Ordinary sends and receives retain the submitted Python buffer until the
@@ -190,7 +224,7 @@ shell copies it, so the data CQE is dropped.
 - Armed handle with staged CQEs (`aux_refcount > 0`): set `USER_DATA_CLEAR`,
   leave the live slot, and (for take) return a new reference. After the last
   staged CQE is built and aux hits zero, apply the clear.
-- Swap the pointer under `ring->refcount_mutex` (borrowed as
+- Swap the pointer under `ring->completion_mu` (borrowed as
   `completion->aux_lock` so the `Completion` method can take the same lock);
   `DECREF` the old waitable after unlock so Python does not run under the
   mutex.
@@ -276,7 +310,7 @@ Keep these when changing the C path. They are not restated in those docs.
 - **Stats storage:** live counters are the embedded `UringApiStatCounters`
   on the ring. `submit_kind` classifies the next enter. It is not a
   measurement. `sqe`, `sq_full`, `next_leg`, and the `submit_*` pairs
-  increment under the ring critical section. `cqe` and `reap_*` are
+  increment under `ring_mu`. `cqe` and `reap_*` are
   relaxed atomics written only by the unique waiter. `sq_full` is the
   first peek of a fill attempt, not the post-flush retry or an `SQPOLL`
   spin. The recorded publish batch is `sqe_tail - sqe_head` (liburing's
@@ -305,6 +339,10 @@ Keep these when changing the C path. They are not restated in those docs.
 - `BufGroup.in_use()` is true when `inflight_count` or `leased_count` is
   non-zero. `RecvBufferPoolCache.acquire` calls it and will not hand out
   either an armed group or one that still has a leased buffer.
+  `leased_count` is an atomic counter, like `inflight`. Create and
+  completion packaging increment it outside `ring_mu`. Some recycle
+  paths decrement it without that mutex. The getter and `in_use()` load
+  it with acquire.
 - Provided-buffer completion paths always return `BufView`, never `b""`. EOF (`res == 0`)
   yields an empty `BufView` (`length == 0`, falsy). Kernel-selected zero-length
   buffers are still leased and recycle on `close()` / last `memoryview` release.
@@ -325,7 +363,7 @@ or wait. That is not the stuck-poller error. With `IORING_SETUP_SQPOLL`, if
 appear or a few seconds elapse. `io_uring_sqring_wait` runs only when the SQ
 is completely full. When some but not enough slots are free it returns
 immediately, so that case sleeps (`URING_API_SQE_WAIT_BACKOFF_US`) instead of
-spinning under the ring critical section. Non-SQPOLL must free the slots after
+spinning under `ring_mu`. Non-SQPOLL must free the slots after
 one successful flush. If they still cannot be obtained, raise `RuntimeError` —
 a stuck queue / dead poller. That stuck error is the same for `need=1` and
 `need=2` when the ring is large enough. `prepare()` returns the number
@@ -340,15 +378,15 @@ a stuck queue, or a flush ``OSError``, including an enter the kernel rejected.
 slot leaves the head queued and raises. The wake NOP uses ``get_sqe_try`` and
 ignores a shortfall.
 
-**SQPOLL slot-wait and the ring critical section:** prepare paths take an SQE
-(`get_sqe_try`) under `Py_BEGIN_CRITICAL_SECTION` so the reserved SQE stays exclusive through
-prep. The SQPOLL wait therefore runs **while the ring CS is still held** (up to
+**SQPOLL slot-wait and `ring_mu`:** prepare paths take an SQE
+(`get_sqe_try`) under `ring_mu` so the reserved SQE stays exclusive through
+prep. The SQPOLL wait therefore runs **while `ring_mu` is still held** (up to
 the timeout window). The GIL is released around `io_uring_sqring_wait` / EINVAL
-backoff so other Python threads can run, but free-threaded builds still serialise
-other ring ops behind that CS. That matches **SINGLE_ISSUER**-style exclusive
-prep; multi-thread submit without SINGLE_ISSUER plus SQPOLL is supported only
-with that bound. Restructuring wait outside the CS is not done (would need a
-get_sqe_try/re-validate protocol across prepare).
+backoff so other Python threads can run. Those threads cannot prepare, submit,
+or unmap this ring until the waiter finishes. That matches **SINGLE_ISSUER**-style
+exclusive prep; multi-thread submit without SINGLE_ISSUER plus SQPOLL is
+supported only with that bound. Restructuring wait outside `ring_mu` is not
+done (would need a get_sqe_try/re-validate protocol across prepare).
 
 ### Threading and serving
 
@@ -362,7 +400,7 @@ Keep these when changing the loop.
   `serve_completions()` is inside. That is `wait_in_loop` or
   `delivery_active_workers`. `Ring.server_count` is
   `delivery_active_workers` only. `close()` and re-init refuse
-  either in the same critical section as the unmap.
+  either under the same `ring_mu` hold as the unmap.
   The stop flag stays set until `reset_serving()`. A
   `serve_completions()` that enters later sees it and returns.
   The callback setter does not refuse a change. A change while `wait()`, `poll()`,
@@ -523,5 +561,6 @@ expanding the baseline API opportunistically.
 - Feature roadmap: `ROADMAP.md`
 - Send-all / conflict-FIFO design: `docs/SEND_ALL.md`
 - Publish-before-sleep contract: `docs/AUTO_SUBMIT.md`
+- Ring mutex: `docs/RING_LOCK.md`
 - CI workflow: `.github/workflows/uring-api-ci.yml`
 - Workspace-wide rules: `../../AGENTS.md`
