@@ -59,10 +59,11 @@ def test_ring_wait_batches_multiple_ready_completions_when_available():
 
 
 def test_ring_recv_multishot_wait_from_allow_threads_path():
-    """Multishot CQE drain updates completion_mu from Py_BEGIN_ALLOW_THREADS.
+    """Multishot wait and copy-queue claim run detached.
 
-    That path runs detached, so the lock is a pthread mutex rather than a
-    Python critical section (see uring_api_common.h).
+    Harvest and the completion_mu updates run with the GIL held. The lock
+    is still a pthread mutex, so a detached caller could take it (see
+    uring_api_common.h).
     """
 
     require_uring()
