@@ -107,33 +107,19 @@ static PyObject *UringApiBufGroup_get_ring(UringApiBufGroup *self, void *Py_UNUS
     return Py_NewRef(self->ring);
 }
 
-static void buf_group_lock(UringApiBufGroup *self) { uring_api_refcount_mutex_lock(&self->close_mu); }
+static void buf_group_lock(UringApiBufGroup *self) { pthread_mutex_lock(&self->close_mu); }
 
-static void buf_group_unlock(UringApiBufGroup *self) { uring_api_refcount_mutex_unlock(&self->close_mu); }
+static void buf_group_unlock(UringApiBufGroup *self) { pthread_mutex_unlock(&self->close_mu); }
 
 static int buf_group_mutex_init(UringApiBufGroup *self) {
-#ifdef URING_API_USE_PYTHREAD_MUTEX
-    self->close_mu = PyThread_allocate_lock();
-    if (!self->close_mu) {
+    if (pthread_mutex_init(&self->close_mu, NULL) != 0) {
         PyErr_NoMemory();
         return -1;
     }
-#else
-    memset(&self->close_mu, 0, sizeof(self->close_mu));
-#endif
     return 0;
 }
 
-static void buf_group_mutex_fini(UringApiBufGroup *self) {
-#ifdef URING_API_USE_PYTHREAD_MUTEX
-    if (self->close_mu) {
-        PyThread_free_lock(self->close_mu);
-        self->close_mu = NULL;
-    }
-#else
-    (void)self;
-#endif
-}
+static void buf_group_mutex_fini(UringApiBufGroup *self) { pthread_mutex_destroy(&self->close_mu); }
 
 static int UringApiBufGroup_traverse(UringApiBufGroup *self, visitproc visit, void *arg) {
     Py_VISIT(self->ring);

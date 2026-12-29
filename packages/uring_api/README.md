@@ -126,7 +126,7 @@ staged CQEs it returns a new reference, sets `USER_DATA_CLEAR`, and leaves
 the live slot so a not-yet-built MORE shell can copy the waitable. The real
 clear runs after the last staged leg is packaged (same window as the
 in-flight ref). The flag and the pointer are updated together under the
-ring’s refcount mutex; the old waitable is released after the lock is
+ring’s completion mutex; the old waitable is released after the lock is
 dropped. Assigning `None` or `del` is the same deferred-clear window without
 returning the payload. Assigning any other object replaces the slot
 immediately, including while a MORE shell is being built. The shell copies

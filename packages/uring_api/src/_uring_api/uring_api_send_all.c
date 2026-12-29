@@ -92,9 +92,9 @@ static int send_all_abort_unparked(UringApiRing *self, UringApiCompletion *compl
     PyObject *type, *value, *tb;
     int complete_res;
 
-    uring_api_refcount_mutex_lock(&self->refcount_mutex);
+    pthread_mutex_lock(&self->completion_mu);
     completion_set_bit(completion, URING_API_C_AUX_DECREF);
-    uring_api_refcount_mutex_unlock(&self->refcount_mutex);
+    pthread_mutex_unlock(&self->completion_mu);
     PyErr_Fetch(&type, &value, &tb);
     if (type == PyExc_MemoryError) {
         complete_res = -ENOMEM;
@@ -172,9 +172,9 @@ int send_all_on_cqe(UringApiRing *self, UringApiCompletion *completion, int res,
         complete_res = -ECANCELED;
         /* a partial success CQE was staged as non-terminal if abandon was set after drain. */
         if (res > 0) {
-            uring_api_refcount_mutex_lock(&self->refcount_mutex);
+            pthread_mutex_lock(&self->completion_mu);
             completion_set_bit(completion, URING_API_C_AUX_DECREF);
-            uring_api_refcount_mutex_unlock(&self->refcount_mutex);
+            pthread_mutex_unlock(&self->completion_mu);
         }
     } else {
         /* a positive-length leg does not return 0. res < 0 and a
@@ -198,9 +198,9 @@ int send_all_on_cqe(UringApiRing *self, UringApiCompletion *completion, int res,
         complete_res = -ECANCELED;
         /* a partial success CQE was staged as non-terminal if abandon was set after drain. */
         if (res > 0) {
-            uring_api_refcount_mutex_lock(&self->refcount_mutex);
+            pthread_mutex_lock(&self->completion_mu);
             completion_set_bit(completion, URING_API_C_AUX_DECREF);
-            uring_api_refcount_mutex_unlock(&self->refcount_mutex);
+            pthread_mutex_unlock(&self->completion_mu);
         }
     }
     status = UringApiCompletion_complete(completion, complete_res, flags);

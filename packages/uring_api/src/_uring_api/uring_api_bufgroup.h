@@ -19,7 +19,7 @@ typedef struct {
      * Not consulted by prepare: closing and then arming again is misuse.
      */
     int close_requested;
-    UringApiMutex close_mu;
+    pthread_mutex_t close_mu;
     unsigned short group_id;
     int mask;
 } UringApiBufGroup;

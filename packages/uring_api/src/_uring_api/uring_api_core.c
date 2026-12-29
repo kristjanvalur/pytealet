@@ -25,16 +25,16 @@ int ring_type_check(PyObject *ring) {
 }
 
 void ring_pending_inc(UringApiRing *self) {
-    uring_api_refcount_mutex_lock(&self->refcount_mutex);
+    pthread_mutex_lock(&self->completion_mu);
     self->pending_count++;
-    uring_api_refcount_mutex_unlock(&self->refcount_mutex);
+    pthread_mutex_unlock(&self->completion_mu);
 }
 
 void ring_pending_dec(UringApiRing *self) {
-    uring_api_refcount_mutex_lock(&self->refcount_mutex);
+    pthread_mutex_lock(&self->completion_mu);
     assert(self->pending_count > 0);
     self->pending_count--;
-    uring_api_refcount_mutex_unlock(&self->refcount_mutex);
+    pthread_mutex_unlock(&self->completion_mu);
 }
 
 /* strictly not necessary. an aligned word does not tear. kept for
@@ -42,9 +42,9 @@ void ring_pending_dec(UringApiRing *self) {
 unsigned int ring_pending_count(UringApiRing *self) {
     unsigned int count;
 
-    uring_api_refcount_mutex_lock(&self->refcount_mutex);
+    pthread_mutex_lock(&self->completion_mu);
     count = self->pending_count;
-    uring_api_refcount_mutex_unlock(&self->refcount_mutex);
+    pthread_mutex_unlock(&self->completion_mu);
     return count;
 }
 

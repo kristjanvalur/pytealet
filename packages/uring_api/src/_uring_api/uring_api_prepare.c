@@ -14,7 +14,7 @@
 
 void take_in_flight_ref(UringApiRing *self, UringApiCompletion *completion) {
     Py_INCREF(completion);
-    completion->aux_lock = &self->refcount_mutex;
+    completion->aux_lock = &self->completion_mu;
     ring_pending_inc(self);
 }
 

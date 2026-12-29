@@ -59,10 +59,10 @@ def test_ring_wait_batches_multiple_ready_completions_when_available():
 
 
 def test_ring_recv_multishot_wait_from_allow_threads_path():
-    """Multishot CQE drain updates refcount_mutex from Py_BEGIN_ALLOW_THREADS.
+    """Multishot CQE drain updates completion_mu from Py_BEGIN_ALLOW_THREADS.
 
-    Free-threaded builds must not use PyCriticalSection on that path (see
-    uring_api_refcount_mutex_lock in uring_api_common.h).
+    That path runs detached, so the lock is a pthread mutex rather than a
+    Python critical section (see uring_api_common.h).
     """
 
     require_uring()

@@ -48,36 +48,10 @@ typedef int (*UringApiSqCallback)(PyObject *ring, PyObject *completion);
     }
 #endif
 
-#ifndef Py_BEGIN_CRITICAL_SECTION_MUTEX
-#define URING_API_USE_PYTHREAD_MUTEX 1
-typedef PyThread_type_lock UringApiMutex;
-#define Py_BEGIN_CRITICAL_SECTION_MUTEX(mutex)                                                                         \
-    {                                                                                                                  \
-        PyThread_type_lock _uring_api_mutex = *(mutex);                                                                \
-        PyThread_acquire_lock(_uring_api_mutex, WAIT_LOCK);
-#else
-typedef PyMutex UringApiMutex;
-#endif
-
-#ifdef URING_API_USE_PYTHREAD_MUTEX
-#define Py_END_CRITICAL_SECTION_MUTEX()                                                                                \
-    PyThread_release_lock(_uring_api_mutex);                                                                           \
-    }
-#elif !defined(Py_END_CRITICAL_SECTION_MUTEX)
-#define Py_END_CRITICAL_SECTION_MUTEX() Py_END_CRITICAL_SECTION()
-#endif
-
-/* refcount_mutex may be touched from Py_BEGIN_ALLOW_THREADS drain paths where the
- * thread is detached and PyCriticalSection_* cannot run (free-threaded builds). */
-#if defined(URING_API_USE_PYTHREAD_MUTEX)
-static inline void uring_api_refcount_mutex_lock(UringApiMutex *mutex) { PyThread_acquire_lock(*mutex, WAIT_LOCK); }
-
-static inline void uring_api_refcount_mutex_unlock(UringApiMutex *mutex) { PyThread_release_lock(*mutex); }
-#else
-static inline void uring_api_refcount_mutex_lock(UringApiMutex *mutex) { PyMutex_Lock(mutex); }
-
-static inline void uring_api_refcount_mutex_unlock(UringApiMutex *mutex) { PyMutex_Unlock(mutex); }
-#endif
+/* completion_mu and BufGroup.close_mu are pthread mutexes. Drain paths take
+ * them from Py_BEGIN_ALLOW_THREADS, where the thread is detached and a Python
+ * critical section cannot run. A contended wait parks without suspending the
+ * ring critical section. */
 
 /* New reference to *slot.
  *
@@ -92,15 +66,15 @@ static inline void uring_api_refcount_mutex_unlock(UringApiMutex *mutex) { PyMut
  * object only after releasing it. Do not call this while mutex is held:
  * the mutex is not recursive, and Py_XNewRef must not run Python under it.
  */
-static inline PyObject *uring_api_xnewref_locked(UringApiMutex *mutex, PyObject **slot) {
+static inline PyObject *uring_api_xnewref_locked(pthread_mutex_t *mutex, PyObject **slot) {
     PyObject *value;
 
     if (mutex != NULL) {
-        uring_api_refcount_mutex_lock(mutex);
+        pthread_mutex_lock(mutex);
     }
     value = Py_XNewRef(*slot);
     if (mutex != NULL) {
-        uring_api_refcount_mutex_unlock(mutex);
+        pthread_mutex_unlock(mutex);
     }
     return value;
 }
@@ -185,14 +159,14 @@ typedef struct UringApiCompletion {
     PyObject *result;
     unsigned long long sequence;
     int aux_refcount;
-    /* borrowed ring->refcount_mutex; set at prepare. NULL on shells / unprepared. */
-    UringApiMutex *aux_lock;
+    /* borrowed ring->completion_mu; set at prepare. NULL on shells / unprepared. */
+    pthread_mutex_t *aux_lock;
     /* packed: MULTISHOT | AUX_DECREF | PREPARED | SKIP_SUCCESS | USER_DATA_CLEAR |
      * SEND_ALL_ABANDON | CONFLICT_QUEUED | SKIP_ALL | NO_DELIVER_MULTI |
      * FD_POISON | CALLBACK_NATIVE.
      * bit 5 was SEND_ALL_CONT. bit 8 was FILL_WAIT. both left unused.
      * atomic: cancel sets ABANDON under the ring CS while CQE drain may set
-     * AUX_DECREF under refcount_mutex. */
+     * AUX_DECREF under completion_mu. */
     atomic_uint_least16_t bits;
     /* configured link timeout. prepare copies it; the timeout SQE owns
      * that copy. this field is only what Completion.timeout reads. */
@@ -318,7 +292,9 @@ struct UringApiRing {
     int owner_in_wait;
     int wait_leave;
     int wait_in_enter;
-    UringApiMutex refcount_mutex;
+    /* guards pending_count, aux_refcount, user_data, and the callback word.
+     * taken from attached and detached threads. */
+    pthread_mutex_t completion_mu;
     UringApiHostWait host_wait;
     unsigned int delivery_active_workers;
     unsigned short next_buf_group;

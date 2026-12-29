@@ -72,9 +72,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     self->cqe_waiting = 0;
     self->cqe_unblocked = 1;
     self->min_sleeping = 1;
-#ifdef URING_API_USE_PYTHREAD_MUTEX
-    self->refcount_mutex = PyThread_allocate_lock();
-    if (!self->refcount_mutex) {
+    if (pthread_mutex_init(&self->completion_mu, NULL) != 0) {
         pthread_cond_destroy(&self->cqe_cv);
         pthread_mutex_destroy(&self->cqe_mu);
 #ifdef URING_API_USE_PYTHREAD_RING_LOCK
@@ -85,7 +83,6 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         PyObject_GC_Del(self);
         return NULL;
     }
-#endif
     UringApiHostWait_init(&self->host_wait);
     self->setup_flags = 0;
     self->skip_owner_break_wait = true;
@@ -255,12 +252,7 @@ void UringApiRing_dealloc(UringApiRing *self) {
     self->c_delivery_callback_user_data = NULL;
     pthread_cond_destroy(&self->cqe_cv);
     pthread_mutex_destroy(&self->cqe_mu);
-#ifdef URING_API_USE_PYTHREAD_MUTEX
-    if (self->refcount_mutex) {
-        PyThread_free_lock(self->refcount_mutex);
-        self->refcount_mutex = NULL;
-    }
-#endif
+    pthread_mutex_destroy(&self->completion_mu);
 #ifdef URING_API_USE_PYTHREAD_RING_LOCK
     if (self->ring_lock) {
         PyThread_free_lock(self->ring_lock);

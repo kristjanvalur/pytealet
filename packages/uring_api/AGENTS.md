@@ -190,7 +190,7 @@ shell copies it, so the data CQE is dropped.
 - Armed handle with staged CQEs (`aux_refcount > 0`): set `USER_DATA_CLEAR`,
   leave the live slot, and (for take) return a new reference. After the last
   staged CQE is built and aux hits zero, apply the clear.
-- Swap the pointer under `ring->refcount_mutex` (borrowed as
+- Swap the pointer under `ring->completion_mu` (borrowed as
   `completion->aux_lock` so the `Completion` method can take the same lock);
   `DECREF` the old waitable after unlock so Python does not run under the
   mutex.
