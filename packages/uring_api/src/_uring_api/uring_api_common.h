@@ -44,10 +44,23 @@ typedef int (*UringApiSqCallback)(PyObject *ring, PyObject *completion);
  * detach suspends the section. The mutex is not recursive. Lock order is
  * ring_mu, then completion_mu. BufView takes its own object critical
  * section first, then ring_mu. */
+static inline void uring_api_ring_mu_lock(pthread_mutex_t *mu) {
+    /* trylock keeps the GIL on the uncontended path. a contended wait
+     * drops the GIL: the holder may already have dropped it while keeping
+     * ring_mu, and a waiter blocked with the GIL held would stop that
+     * holder from taking the GIL back. the caller holds the GIL. */
+    if (pthread_mutex_trylock(mu) == 0) {
+        return;
+    }
+    Py_BEGIN_ALLOW_THREADS;
+    pthread_mutex_lock(mu);
+    Py_END_ALLOW_THREADS;
+}
+
 #define URING_API_BEGIN_RING_LOCK(ring)                                                                                \
     {                                                                                                                  \
         pthread_mutex_t *_uring_api_ring_mu = &(ring)->ring_mu;                                                        \
-        pthread_mutex_lock(_uring_api_ring_mu);
+        uring_api_ring_mu_lock(_uring_api_ring_mu);
 #define URING_API_END_RING_LOCK()                                                                                      \
     pthread_mutex_unlock(_uring_api_ring_mu);                                                                          \
     }

@@ -117,7 +117,8 @@ C path.
 
 - `ring_mu` is the exclusive hold for SQ fill, submit, the conflict FIFO,
   close/unmap, callback pointers, and serving flags. It stays held across
-  `Py_BEGIN_ALLOW_THREADS`.
+  `Py_BEGIN_ALLOW_THREADS`. A contended acquire drops the GIL: the holder
+  may already have dropped it while keeping the mutex.
 - `completion_mu` guards `pending_count`, `aux_refcount`, `user_data`, and
   the callback word. `cqe_mu` guards the copy queue and the unique waiter.
 - Lock order is `ring_mu`, then `completion_mu`. Drop `completion_mu`

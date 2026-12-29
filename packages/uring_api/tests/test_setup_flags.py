@@ -516,3 +516,37 @@ def test_sqpoll_full_sq_publishes_to_take_a_slot():
         reader.close()
         writer.close()
 
+
+def test_reinit_does_not_deadlock_a_contended_ring_lock():
+    """A waiter for the ring mutex must drop the GIL.
+
+    Re-init keeps that mutex while it drops the GIL to map the new ring.
+    A waiter that blocked with the GIL held would stop re-init from
+    taking the GIL back.
+    """
+
+    require_setup_flags(uring_api.IORING_SETUP_SQPOLL)
+    ring = uring_api.Ring(entries=8, flags=uring_api.IORING_SETUP_SQPOLL)
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def hammer() -> None:
+        try:
+            while not stop.is_set():
+                ring.stats()
+                _ = ring.running
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=hammer)
+    thread.start()
+    try:
+        for _ in range(50):
+            ring.__init__(entries=8, flags=uring_api.IORING_SETUP_SQPOLL)
+    finally:
+        stop.set()
+        thread.join(2.0)
+        ring.close()
+    assert thread.is_alive() is False
+    assert errors == []
+

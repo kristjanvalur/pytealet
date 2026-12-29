@@ -52,5 +52,10 @@ Python threads can run. They cannot prepare, submit, or unmap this ring
 until the waiter finishes. SQ space is freed by the poller, so that wait
 does not need another Python thread to take `ring_mu`.
 
+A contended acquire of `ring_mu` drops the GIL and then waits. The
+holder may already have dropped the GIL while keeping the mutex. A
+waiter that blocked with the GIL held would stop that holder from
+taking the GIL back.
+
 `completion_mu` can be taken from a detached drain. A contended wait on
-either pthread mutex parks. It does not drop `ring_mu`.
+`completion_mu` parks. It does not drop `ring_mu`.

@@ -845,7 +845,9 @@ else:
 `Ring` deliberately stays close to liburing's shared-ring model, but the Python
 object adds native locking around the parts that matter for normal use.
 Submission-queue fill, publish, and unmap share one ring mutex. That mutex
-stays held if the calling thread drops the GIL.
+stays held if the calling thread drops the GIL. A contended acquire of
+that mutex drops the GIL, so a waiter cannot pin the interpreter while
+the holder has already released it.
 
 The intended baseline is simple:
 

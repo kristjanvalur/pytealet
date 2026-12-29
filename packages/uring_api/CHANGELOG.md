@@ -214,7 +214,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   On a GIL build from CPython 3.13 the previous object critical section
   was a no-op, so an SQPOLL slot wait, a close drain, or ring init could
   resume after another thread had already filled or unmapped the ring.
-  A free-threaded detach had the same hole. The lock policy is
+  A free-threaded detach had the same hole. A contended acquire of that
+  mutex drops the GIL, so a waiter cannot pin the interpreter while the
+  holder has already released it. The lock policy is
   ``docs/RING_LOCK.md``.
 - Completion bookkeeping uses a pthread mutex. The previous lock was a
   ``PyMutex`` on free-threaded builds, so a contended wait could suspend
