@@ -67,10 +67,9 @@ static inline void uring_api_ring_mu_lock(pthread_mutex_t *mu) {
     pthread_mutex_unlock(_uring_api_ring_mu);                                                                          \
     }
 
-/* completion_mu and BufGroup.close_mu are pthread mutexes. Drain paths take
- * them from Py_BEGIN_ALLOW_THREADS, where the thread is detached and a Python
- * critical section cannot run. A contended wait parks without dropping
- * ring_mu. */
+/* completion_mu and BufGroup.close_mu are pthread mutexes. They stay
+ * lockable from a detached thread, and a contended wait parks without
+ * dropping ring_mu. */
 
 /* New reference to *slot.
  *
