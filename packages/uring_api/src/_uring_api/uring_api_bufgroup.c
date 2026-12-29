@@ -187,11 +187,46 @@ static void UringApiBufGroup_dealloc(UringApiBufGroup *self) {
     PyObject_GC_Del(self);
 }
 
+/* Caller holds ring_mu. On failure group_id is 0, so dealloc does not
+ * take ring_mu again. */
+static int UringApiBufGroup_register(UringApiBufGroup *self) {
+    UringApiRing *ring = self->ring;
+    int ret = 0;
+    unsigned int index;
+
+    self->group_id = UringApiRing_alloc_buf_group_id(ring);
+    if (self->group_id == 0) {
+        PyErr_SetString(PyExc_RuntimeError, "buffer group ID space exhausted (max 65535 live groups per ring)");
+        return -1;
+    }
+    self->mask = io_uring_buf_ring_mask(self->buffer_count);
+    self->ring_buffer = io_uring_setup_buf_ring(&ring->ring, self->buffer_count, self->group_id, 0, &ret);
+    if (!self->ring_buffer) {
+        int errnum = normalize_ret_errno(ret);
+
+        if (UringApiRing_release_buf_group_id(ring, self->group_id) < 0) {
+            self->group_id = 0;
+            PyErr_NoMemory();
+            return -1;
+        }
+        self->group_id = 0;
+        errno = errnum;
+        PyErr_SetFromErrno(PyExc_OSError);
+        return -1;
+    }
+
+    for (index = 0; index < self->buffer_count; index++) {
+        io_uring_buf_ring_add(self->ring_buffer, self->storage + ((size_t)index * self->buffer_size), self->buffer_size,
+                              (unsigned short)index, self->mask, (int)index);
+    }
+    io_uring_buf_ring_advance(self->ring_buffer, (int)self->buffer_count);
+    return 0;
+}
+
 PyObject *UringApiBufGroup_create(UringApiRing *ring, unsigned int buffer_size, unsigned int buffer_count) {
     UringApiBufGroup *self;
     size_t total_size;
-    int ret = 0;
-    unsigned int index;
+    int failed = 0;
 
     if (buffer_size == 0) {
         PyErr_SetString(PyExc_ValueError, "buffer_size must be positive");
@@ -206,6 +241,8 @@ PyObject *UringApiBufGroup_create(UringApiRing *ring, unsigned int buffer_size, 
         return NULL;
     }
 
+    /* allocate before ring_mu. GC_New can collect a BufView or BufGroup,
+     * and that teardown takes the same non-recursive mutex. */
     self = PyObject_GC_New(UringApiBufGroup, &UringApiBufGroup_Type);
     if (!self) {
         return NULL;
@@ -233,36 +270,20 @@ PyObject *UringApiBufGroup_create(UringApiRing *ring, unsigned int buffer_size, 
         PyErr_NoMemory();
         return NULL;
     }
+    PyObject_GC_Track(self);
 
-    self->group_id = UringApiRing_alloc_buf_group_id(ring);
-    if (self->group_id == 0) {
+    URING_API_BEGIN_RING_LOCK(ring);
+    if (ring_check_open(ring) < 0) {
+        failed = 1;
+    } else if (UringApiBufGroup_register(self) < 0) {
+        failed = 1;
+    }
+    URING_API_END_RING_LOCK();
+
+    if (failed) {
         Py_DECREF(self);
-        PyErr_SetString(PyExc_RuntimeError, "buffer group ID space exhausted (max 65535 live groups per ring)");
         return NULL;
     }
-    self->mask = io_uring_buf_ring_mask(buffer_count);
-    self->ring_buffer = io_uring_setup_buf_ring(&ring->ring, buffer_count, self->group_id, 0, &ret);
-    if (!self->ring_buffer) {
-        int errnum = normalize_ret_errno(ret);
-
-        /* Caller holds ring_mu; release the ID before DECREF. */
-        if (UringApiRing_release_buf_group_id(ring, self->group_id) < 0) {
-            self->group_id = 0;
-            Py_DECREF(self);
-            return PyErr_NoMemory();
-        }
-        self->group_id = 0;
-        Py_DECREF(self);
-        errno = errnum;
-        return PyErr_SetFromErrno(PyExc_OSError);
-    }
-
-    for (index = 0; index < buffer_count; index++) {
-        io_uring_buf_ring_add(self->ring_buffer, self->storage + ((size_t)index * buffer_size), buffer_size,
-                              (unsigned short)index, self->mask, (int)index);
-    }
-    io_uring_buf_ring_advance(self->ring_buffer, (int)buffer_count);
-    PyObject_GC_Track(self);
     return (PyObject *)self;
 }
 
@@ -312,9 +333,6 @@ PyObject *UringApiRing_create_buf_group(UringApiRing *self, URING_API_PARSE_ARGS
     static char *keywords[] = {"buffer_size", "buffer_count", NULL};
     unsigned long buffer_size;
     unsigned long buffer_count;
-    PyObject *buf_group = NULL;
-    int failed = 0;
-
     if (!URING_API_PARSE_KEYWORDS("kk", keywords, &buffer_size, &buffer_count)) {
         return NULL;
     }
@@ -323,21 +341,7 @@ PyObject *UringApiRing_create_buf_group(UringApiRing *self, URING_API_PARSE_ARGS
         return NULL;
     }
 
-    URING_API_BEGIN_RING_LOCK(self);
-    if (ring_check_open(self) < 0) {
-        failed = 1;
-    } else {
-        buf_group = UringApiBufGroup_create(self, (unsigned int)buffer_size, (unsigned int)buffer_count);
-        if (!buf_group) {
-            failed = 1;
-        }
-    }
-    URING_API_END_RING_LOCK();
-
-    if (failed) {
-        return NULL;
-    }
-    return buf_group;
+    return UringApiBufGroup_create(self, (unsigned int)buffer_size, (unsigned int)buffer_count);
 }
 
 static PyObject *UringApiBufGroup_new(PyTypeObject *Py_UNUSED(type), PyObject *args, PyObject *kwargs) {

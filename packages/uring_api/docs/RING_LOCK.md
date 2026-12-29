@@ -10,6 +10,8 @@ The lock order is `ring_mu`, then `completion_mu`. A path that holds
 `completion_mu` drops it before it takes `ring_mu`. `cqe_mu` is dropped
 before a publish that takes `ring_mu`. `BufView` takes its own object
 critical section first, then `ring_mu`. `ring_mu` is not recursive.
+A hold must not allocate a GC object or drop the last reference of a
+`BufView` or `BufGroup`: that teardown takes `ring_mu` again.
 
 ## Why the ring lock is a pthread mutex
 

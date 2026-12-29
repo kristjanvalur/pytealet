@@ -209,6 +209,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ``ring_mu`` is not recursive. ``create_buf_view()``,
+  ``create_buf_group()``, and a send-all drain of a parked nowait
+  completion no longer hold that mutex across a GC allocation or the
+  last ``BufView`` / ``BufGroup`` decref. Those teardowns take the same
+  mutex, so the old hold could deadlock the calling thread.
 - ``Ring`` holds a pthread mutex across submission-queue fill, publish,
   and unmap. The mutex stays held when the calling thread drops the GIL.
   On a GIL build from CPython 3.13 the previous object critical section

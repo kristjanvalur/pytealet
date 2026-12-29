@@ -234,7 +234,20 @@ static int fill_queued_completion(UringApiRing *self, UringApiCompletion *comple
     return prepare_one_constructed_ex(self, completion, 1, 0, NULL);
 }
 
-int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot) {
+int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot, UringApiCompletion ***dropped, size_t *dropped_count) {
+    int failed = 0;
+
+    *dropped = NULL;
+    *dropped_count = 0;
+    /* reserve before any pop. a later realloc could fail after the FIFO
+     * has already given up the nowait ref. */
+    if (slot->fifo.count > 0) {
+        *dropped = (UringApiCompletion **)PyMem_Malloc(slot->fifo.count * sizeof(**dropped));
+        if (!*dropped) {
+            PyErr_NoMemory();
+            return -1;
+        }
+    }
     while (slot->fifo.count) {
         UringApiCompletion *completion = fd_table_fifo_peek(slot);
 
@@ -245,18 +258,21 @@ int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot) {
             int fill_ret = fill_queued_completion(self, completion);
 
             if (fill_ret != 0) {
-                return -1;
+                failed = 1;
+                break;
             }
             /* a next leg notes itself in send_all_commit_leg and is
              * not queued here. */
         }
         completion = fd_table_fifo_pop(slot);
         completion_clear_bit(completion, URING_API_C_CONFLICT_QUEUED);
-        /* the popped ref is the in-flight ref unless this was a tagged nowait. */
+        /* the popped ref is the in-flight ref unless this was a tagged nowait.
+         * drop that nowait ref after the caller unlocks: the last DECREF can
+         * collect a BufView or BufGroup, and that teardown takes ring_mu. */
         if (!completion_counts_pending(completion)) {
-            Py_DECREF(completion);
+            (*dropped)[(*dropped_count)++] = completion;
         }
     }
     fd_table_try_free(self, slot);
-    return 0;
+    return failed ? -1 : 0;
 }

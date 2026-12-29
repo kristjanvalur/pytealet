@@ -1,7 +1,7 @@
 import errno
+import gc
 import socket
 import time
-
 import pytest
 
 import uring_api
@@ -259,6 +259,41 @@ def test_buf_group_id_resets_in_new_ring_session_after_close_without_gc():
         assert fresh.create_buf_group(16, 4).group_id == 1
     finally:
         fresh.close()
+
+
+def _drop_unreachable_buf_view_cycle(ring: uring_api.Ring, buf_group: uring_api.BufGroup) -> None:
+    view = ring.create_buf_view(buf_group, 0, 1)
+    cycle: list[object] = [view]
+    cycle.append(cycle)
+    del view
+    del cycle
+
+
+def test_create_buf_objects_does_not_deadlock_when_gc_recycles_a_view():
+    """GC during BufView or BufGroup allocation must not re-enter ring_mu.
+
+    Recycle of a collected BufView takes that mutex. Holding it across
+    PyObject_GC_New deadlocks the same thread.
+    """
+
+    require_uring()
+
+    with uring_api.Ring() as ring:
+        buf_group = ring.create_buf_group(16, 4)
+        gc.collect()
+        previous = gc.get_threshold()
+        gc.set_threshold(1)
+        try:
+            for _ in range(20):
+                _drop_unreachable_buf_view_cycle(ring, buf_group)
+                created = ring.create_buf_group(16, 4)
+                created.close()
+                view = ring.create_buf_view(buf_group, 1, 2)
+                view.close()
+                gc.collect()
+                assert buf_group.leased_count == 0
+        finally:
+            gc.set_threshold(*previous)
 
 def test_buf_group_rejects_use_on_different_ring():
     require_uring()

@@ -56,6 +56,9 @@ void send_all_commit_leg(UringApiRing *self, UringApiCompletion *completion, int
 static int send_all_release_active(UringApiRing *self, UringApiCompletion *completion) {
     UringApiCompletionViewState *view_state;
     UringApiFdSlot *slot;
+    UringApiCompletion **dropped = NULL;
+    size_t dropped_count = 0;
+    size_t i;
     int failed = 0;
 
     view_state = UringApiCompletion_get_view_state(completion);
@@ -73,7 +76,7 @@ static int send_all_release_active(UringApiRing *self, UringApiCompletion *compl
         }
         if (slot->fifo.count > 0) {
             /* this is the only FIFO copy. a full SQ enters. */
-            if (drain_fd_slot(self, slot) < 0) {
+            if (drain_fd_slot(self, slot, &dropped, &dropped_count) < 0) {
                 failed = 1;
             }
         } else {
@@ -81,6 +84,10 @@ static int send_all_release_active(UringApiRing *self, UringApiCompletion *compl
         }
     }
     URING_API_END_RING_LOCK();
+    for (i = 0; i < dropped_count; i++) {
+        Py_DECREF(dropped[i]);
+    }
+    PyMem_Free(dropped);
     return failed ? -1 : 0;
 }
 

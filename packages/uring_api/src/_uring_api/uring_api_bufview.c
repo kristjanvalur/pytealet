@@ -307,6 +307,8 @@ PyObject *UringApiRing_create_buf_view(UringApiRing *self, URING_API_PARSE_ARGS)
     unsigned long buffer_id;
     unsigned long length;
     UringApiBufGroup *buf_group;
+    PyObject *buf_view;
+    int failed = 0;
 
     if (!URING_API_PARSE_KEYWORDS("O!kk", keywords, &UringApiBufGroup_Type, &buf_group_obj, &buffer_id, &length)) {
         return NULL;
@@ -316,25 +318,26 @@ PyObject *UringApiRing_create_buf_view(UringApiRing *self, URING_API_PARSE_ARGS)
         return NULL;
     }
     buf_group = (UringApiBufGroup *)buf_group_obj;
+    if (buf_group->ring != self) {
+        PyErr_SetString(PyExc_ValueError, "buf_group was not created by this ring");
+        return NULL;
+    }
 
-    PyObject *buf_view = NULL;
-    int failed = 0;
+    /* allocate before ring_mu. GC_New can collect a BufView or BufGroup,
+     * and that teardown takes the same non-recursive mutex. */
+    buf_view = UringApiBufView_create(buf_group_obj, (unsigned int)buffer_id, (unsigned int)length);
+    if (!buf_view) {
+        return NULL;
+    }
 
     URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         failed = 1;
-    } else if (buf_group->ring != self) {
-        PyErr_SetString(PyExc_ValueError, "buf_group was not created by this ring");
-        failed = 1;
-    } else {
-        buf_view = UringApiBufView_create(buf_group_obj, (unsigned int)buffer_id, (unsigned int)length);
-        if (!buf_view) {
-            failed = 1;
-        }
     }
     URING_API_END_RING_LOCK();
 
     if (failed) {
+        Py_DECREF(buf_view);
         return NULL;
     }
     return buf_view;

@@ -22,7 +22,9 @@ void stage_a_copy_abortive(UringApiRing *self, UringApiCompletion *completion, i
  * An idle slot is freed. Caller holds ring_mu. */
 void stage_a_discharge_close(UringApiRing *self, UringApiCompletion *completion);
 /* Copy until the next send_all is active or the FIFO is empty. A full SQ
- * always enters. 0 drained, -1 making room failed. */
-int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot);
+ * always enters. 0 drained, -1 making room failed. Popped nowait
+ * completions are returned in *dropped; the caller Py_DECREFs them after
+ * it drops ring_mu. */
+int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot, UringApiCompletion ***dropped, size_t *dropped_count);
 
 #endif
