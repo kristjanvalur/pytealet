@@ -1,6 +1,7 @@
 import errno
 import gc
 import socket
+import threading
 import time
 import pytest
 
@@ -403,6 +404,78 @@ def test_buf_view_close_requires_no_active_exports():
         del mv
         buf_view.close()
         assert buf_view.recycled
+
+
+def test_buf_view_close_rechecks_export_after_contended_ring_lock():
+    """A contended ring_mu wait drops the GIL, so close must recheck exports.
+
+    On a GIL build the BufView critical section is a no-op. Another thread
+    can export the view while close waits for the ring mutex. Recycle must
+    not run under that live export, and close must still raise BufferError.
+    """
+
+    require_uring()
+
+    with uring_api.Ring() as ring:
+        buf_group = ring.create_buf_group(16, 4)
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def hammer() -> None:
+            try:
+                while not stop.is_set():
+                    ring.stats()
+            except BaseException as exc:
+                errors.append(exc)
+
+        holder = threading.Thread(target=hammer)
+        holder.start()
+        try:
+            for _ in range(100):
+                buf_view = ring.create_buf_view(buf_group, 0, 4)
+                exported = threading.Event()
+                released = threading.Event()
+                held: list[memoryview] = []
+
+                def exporter() -> None:
+                    try:
+                        mv = memoryview(buf_view)
+                        held.append(mv)
+                        exported.set()
+                        time.sleep(0)
+                        mv.release()
+                    except BufferError:
+                        exported.set()
+                    finally:
+                        released.set()
+
+                worker = threading.Thread(target=exporter)
+                worker.start()
+                assert exported.wait(1.0)
+                try:
+                    buf_view.close()
+                    closed = True
+                except BufferError:
+                    closed = False
+                worker.join(1.0)
+                assert worker.is_alive() is False
+                if closed:
+                    assert not held or released.is_set()
+                    assert buf_view.recycled
+                    with pytest.raises(BufferError, match="already been released"):
+                        memoryview(buf_view)
+                else:
+                    assert released.is_set()
+                    if not buf_view.recycled:
+                        buf_view.close()
+                    assert buf_view.recycled
+                del held
+        finally:
+            stop.set()
+            holder.join(2.0)
+        assert holder.is_alive() is False
+        assert errors == []
+        assert buf_group.leased_count == 0
 
 def test_buf_view_memoryview_is_readonly():
     require_uring()

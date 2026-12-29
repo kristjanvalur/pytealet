@@ -42,7 +42,9 @@ static void UringApiBufView_recycle_quiet(UringApiBufView *self) {
         return;
     }
     URING_API_BEGIN_RING_LOCK(buf_group->ring);
-    if (!self->recycled) {
+    /* a contended acquire drops the GIL, so an export can appear while
+     * this thread waits. leave the lease if that happened. */
+    if (!self->recycled && self->export_count == 0) {
         UringApiBufView_release_lease(buf_group, self, 1);
     }
     URING_API_END_RING_LOCK();
@@ -51,7 +53,7 @@ static void UringApiBufView_recycle_quiet(UringApiBufView *self) {
 static int UringApiBufView_recycle_locked(UringApiBufView *self) {
     UringApiBufGroup *buf_group;
 
-    if (!self->leased || self->recycled) {
+    if (!self->leased || self->recycled || self->export_count != 0) {
         return 0;
     }
     if (!self->buf_group || !PyObject_TypeCheck(self->buf_group, &UringApiBufGroup_Type)) {
@@ -146,7 +148,12 @@ static void UringApiBufView_releasebuffer(PyObject *obj, Py_buffer *view) {
             buf_group = (UringApiBufGroup *)self->buf_group;
             if (buf_group->ring && buf_group->ring->initialized) {
                 URING_API_BEGIN_RING_LOCK(buf_group->ring);
-                (void)UringApiBufView_recycle_locked(self);
+                /* a contended acquire drops the GIL. another thread can
+                 * export the view during that wait, so recycle only if
+                 * this is still the last release. */
+                if (self->export_count == 0) {
+                    (void)UringApiBufView_recycle_locked(self);
+                }
                 URING_API_END_RING_LOCK();
             }
         }
@@ -199,7 +206,14 @@ static PyObject *UringApiBufView_close(UringApiBufView *self, PyObject *Py_UNUSE
         buf_group = (UringApiBufGroup *)self->buf_group;
         if (buf_group->ring && buf_group->ring->initialized) {
             URING_API_BEGIN_RING_LOCK(buf_group->ring);
-            if (UringApiBufView_recycle_locked(self) < 0) {
+            /* a contended acquire drops the GIL. an export that appeared
+             * during that wait must still make close raise BufferError. */
+            if (self->recycled) {
+                status = 1;
+            } else if (self->export_count > 0) {
+                PyErr_SetString(PyExc_BufferError, "cannot close buf view while buffer exports are active");
+                status = -3;
+            } else if (UringApiBufView_recycle_locked(self) < 0) {
                 status = -3;
             }
             URING_API_END_RING_LOCK();

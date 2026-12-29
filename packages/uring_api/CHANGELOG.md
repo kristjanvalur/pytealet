@@ -209,6 +209,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ``BufView.close()`` and the last ``memoryview`` release recheck
+  outstanding exports after they acquire ``ring_mu``. A contended
+  acquire drops the GIL, so another thread can export the view during
+  that wait. Recycle no longer returns the slot while that export is
+  live, and ``close()`` still raises ``BufferError``.
 - ``ring_mu`` is not recursive. ``create_buf_view()``,
   ``create_buf_group()``, and a send-all drain of a parked nowait
   completion no longer hold that mutex across a GC allocation or the

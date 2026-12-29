@@ -134,6 +134,8 @@ C path.
   supported build.
 - `BufView` keeps its own object critical section on 3.13+. On 3.10 to
   3.12 that section is a no-op and the GIL serialises the export state.
+  A contended `ring_mu` acquire drops the GIL, so close and the last
+  release recheck `export_count` after the mutex is held.
 
 ### Buffer and fd ownership
 
