@@ -337,6 +337,10 @@ Keep these when changing the C path. They are not restated in those docs.
 - `BufGroup.in_use()` is true when `inflight_count` or `leased_count` is
   non-zero. `RecvBufferPoolCache.acquire` calls it and will not hand out
   either an armed group or one that still has a leased buffer.
+  `leased_count` is an atomic counter, like `inflight`. Create and
+  completion packaging increment it outside `ring_mu`. Some recycle
+  paths decrement it without that mutex. The getter and `in_use()` load
+  it with acquire.
 - Provided-buffer completion paths always return `BufView`, never `b""`. EOF (`res == 0`)
   yields an empty `BufView` (`length == 0`, falsy). Kernel-selected zero-length
   buffers are still leased and recycle on `close()` / last `memoryview` release.

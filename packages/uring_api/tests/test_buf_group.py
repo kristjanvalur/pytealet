@@ -123,6 +123,57 @@ def test_buf_group_tracks_leased_wrapper_count():
         assert buf_group.leased_count == 0
         assert buf_group.in_use() is False
 
+
+def test_leased_count_survives_concurrent_create_and_recycle():
+    """Create increments leased_count outside ring_mu; recycle decrements it.
+
+    Those updates can overlap on a free-threaded build, including recycle
+    paths that do not take the ring mutex. A lost increment would leave
+    leased_count below the number of live views.
+    """
+
+    require_uring()
+
+    with uring_api.Ring() as ring:
+        buf_group = ring.create_buf_group(16, 8)
+        held: list[object] = []
+        errors: list[BaseException] = []
+        start = threading.Barrier(2)
+
+        def creator() -> None:
+            try:
+                start.wait(2.0)
+                for _ in range(400):
+                    held.append(ring.create_buf_view(buf_group, 0, 4))
+            except BaseException as exc:
+                errors.append(exc)
+
+        def recycler() -> None:
+            try:
+                start.wait(2.0)
+                for _ in range(400):
+                    view = ring.create_buf_view(buf_group, 1, 4)
+                    view.close()
+            except BaseException as exc:
+                errors.append(exc)
+
+        creator_thread = threading.Thread(target=creator)
+        recycler_thread = threading.Thread(target=recycler)
+        creator_thread.start()
+        recycler_thread.start()
+        creator_thread.join(5.0)
+        recycler_thread.join(5.0)
+        assert creator_thread.is_alive() is False
+        assert recycler_thread.is_alive() is False
+        assert errors == []
+        assert buf_group.leased_count == len(held)
+        assert buf_group.in_use() is True
+        for view in held:
+            view.close()
+        assert buf_group.leased_count == 0
+        assert buf_group.in_use() is False
+
+
 def test_buf_group_id_recycles_after_release():
     require_uring()
 

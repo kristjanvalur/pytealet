@@ -209,6 +209,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ``BufGroup.leased_count`` is an atomic counter. ``create_buf_view()``
+  and completion packaging increment it outside ``ring_mu``, and some
+  recycle paths decrement it without that mutex. On a free-threaded
+  build a plain increment could be lost, so ``in_use()`` could report
+  idle while a ``BufView`` was still leased.
 - ``ring_mu`` is not held across ``PyErr_SetFromErrno``. On CPython
   3.10 and 3.11 that helper can run cyclic GC, and a collected
   ``BufView`` or ``BufGroup`` takes the same non-recursive mutex.

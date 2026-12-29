@@ -11,7 +11,8 @@ typedef struct {
     unsigned char *storage;
     unsigned int buffer_size;
     unsigned int buffer_count;
-    unsigned int leased_count;
+    /* leased BufView objects. create and recycle can overlap without ring_mu. */
+    atomic_uint leased_count;
     /* armed recv_buf / recv_multishot SQEs. terminal !MORE drops one. */
     atomic_uint inflight;
     /*

@@ -81,7 +81,7 @@ static PyObject *UringApiBufGroup_get_buffer_count(UringApiBufGroup *self, void 
 }
 
 static PyObject *UringApiBufGroup_get_leased_count(UringApiBufGroup *self, void *Py_UNUSED(closure)) {
-    return PyLong_FromUnsignedLong(self->leased_count);
+    return PyLong_FromUnsignedLong(atomic_load_explicit(&self->leased_count, memory_order_acquire));
 }
 
 static PyObject *UringApiBufGroup_get_inflight_count(UringApiBufGroup *self, void *Py_UNUSED(closure)) {
@@ -90,7 +90,8 @@ static PyObject *UringApiBufGroup_get_inflight_count(UringApiBufGroup *self, voi
 
 /* true when a receive is armed or a BufView is still leased. not a lock. */
 static PyObject *UringApiBufGroup_in_use(UringApiBufGroup *self, PyObject *Py_UNUSED(ignored)) {
-    if (atomic_load_explicit(&self->inflight, memory_order_acquire) != 0 || self->leased_count != 0) {
+    if (atomic_load_explicit(&self->inflight, memory_order_acquire) != 0 ||
+        atomic_load_explicit(&self->leased_count, memory_order_acquire) != 0) {
         Py_RETURN_TRUE;
     }
     Py_RETURN_FALSE;
@@ -271,7 +272,7 @@ PyObject *UringApiBufGroup_create(UringApiRing *ring, unsigned int buffer_size, 
     self->storage = NULL;
     self->buffer_size = buffer_size;
     self->buffer_count = buffer_count;
-    self->leased_count = 0;
+    atomic_init(&self->leased_count, 0);
     atomic_init(&self->inflight, 0);
     self->group_id = 0;
     self->mask = 0;
@@ -312,12 +313,16 @@ void UringApiBufGroup_recycle(UringApiBufGroup *self, unsigned int buffer_id) {
     io_uring_buf_ring_advance(self->ring_buffer, 1);
 }
 
-void UringApiBufGroup_note_leased(UringApiBufGroup *self) { self->leased_count++; }
+void UringApiBufGroup_note_leased(UringApiBufGroup *self) {
+    atomic_fetch_add_explicit(&self->leased_count, 1, memory_order_acq_rel);
+}
 
 void UringApiBufGroup_note_unleased(UringApiBufGroup *self) {
-    if (self->leased_count > 0) {
-        self->leased_count--;
-    }
+    unsigned int previous;
+
+    previous = atomic_fetch_sub_explicit(&self->leased_count, 1, memory_order_acq_rel);
+    /* an unlease without a matching lease is our bug. */
+    assert(previous > 0);
 }
 
 void UringApiBufGroup_note_request(UringApiBufGroup *self) {
