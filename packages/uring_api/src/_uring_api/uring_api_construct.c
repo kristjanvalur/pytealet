@@ -533,13 +533,13 @@ static PyObject *prepare_after_construct(UringApiRing *self, PyObject *completio
     if (!completion) {
         return NULL;
     }
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         failed = 1;
     } else if (prepare_one_constructed(self, (UringApiCompletion *)completion) < 0) {
         failed = 1;
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     if (failed) {
         Py_DECREF(completion);
         return NULL;

@@ -267,7 +267,7 @@ static void submit_wake_nop(UringApiRing *self) {
     }
 
     from_owner = break_wait_from_owner_thread(self);
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         PyErr_Clear();
     } else {
@@ -289,7 +289,7 @@ static void submit_wake_nop(UringApiRing *self) {
             ring_submit_kind_pop(self, saved_kind);
         }
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 }
 
 /*
@@ -408,9 +408,9 @@ PyObject *UringApiRing_get_driver_blocks(UringApiRing *self, void *Py_UNUSED(clo
 }
 
 int UringApiRing_stop_delivery(UringApiRing *self) {
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     self->delivery_stop_requested = true;
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 
     Py_BEGIN_ALLOW_THREADS;
     pthread_mutex_lock(&self->cqe_mu);
@@ -435,13 +435,13 @@ PyObject *UringApiRing_stop_serving(UringApiRing *self, PyObject *Py_UNUSED(igno
 PyObject *UringApiRing_reset_serving(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     int active = 0;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (self->delivery_active_workers > 0) {
         active = 1;
     } else {
         self->delivery_stop_requested = false;
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     if (active) {
         PyErr_SetString(PyExc_RuntimeError, "completion service is active");
         return NULL;
@@ -688,7 +688,7 @@ static int wait_timeout_remaining(struct __kernel_timespec *timeout, const struc
     return 1;
 }
 
-/* Caller holds the ring critical section. Marks this thread as the
+/* Caller holds ring_mu. Marks this thread as the
  * host participant. The creating thread is marked so its break_wait
  * sets the leave flag. */
 static void wait_loop_mark(UringApiRing *self) {
@@ -704,26 +704,26 @@ static void wait_participant_end(UringApiRing *self) {
     pthread_mutex_lock(&self->cqe_mu);
     self->wait_leave = 0;
     pthread_mutex_unlock(&self->cqe_mu);
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     self->wait_in_loop = 0;
     self->owner_in_wait = 0;
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 }
 
-/* close and re-init clear the stop flag and initialized in one section.
- * a split load can see the flag already clear and the ring still open. */
+/* close and re-init clear the stop flag and initialized under one ring_mu
+ * hold. a split load can see the flag already clear and the ring still open. */
 static bool delivery_should_stop(UringApiRing *self) {
     bool stop;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     stop = self->delivery_stop_requested || !self->initialized;
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     return stop;
 }
 
 static bool delivery_snapshot(UringApiRing *self, UringApiCompletionCallback *c_callback, void **c_callback_user_data,
                               PyObject **py_callback) {
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     *c_callback = self->c_delivery_callback;
     *c_callback_user_data = self->c_delivery_callback_user_data;
     if (*c_callback) {
@@ -731,7 +731,7 @@ static bool delivery_snapshot(UringApiRing *self, UringApiCompletionCallback *c_
     } else {
         *py_callback = Py_XNewRef(self->delivery_callback);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     return *c_callback != NULL || *py_callback != NULL;
 }
 
@@ -746,12 +746,12 @@ static int delivery_report_callback_error(UringApiRing *self, PyObject *completi
     PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
     PyErr_NormalizeException(&exc_type, &exc_value, &exc_tb);
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     handler = self->delivery_exception_handler;
     if (handler) {
         Py_INCREF(handler);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 
     if (!handler) {
         PyErr_Restore(exc_type, exc_value, exc_tb);
@@ -880,12 +880,12 @@ static void report_via_exception_handler(UringApiRing *self, const char *message
     PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
     PyErr_NormalizeException(&exc_type, &exc_value, &exc_tb);
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     handler = self->delivery_exception_handler;
     if (handler) {
         Py_INCREF(handler);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 
     if (!handler) {
         PyErr_Restore(exc_type, exc_value, exc_tb);
@@ -955,12 +955,12 @@ static void report_nowait_error(UringApiRing *self, int res, unsigned int flags,
     PyObject *fd_obj = NULL;
     PyObject *msg_obj = NULL;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     handler = self->nowait_error_handler;
     if (handler) {
         Py_INCREF(handler);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 
     if (!handler) {
         return;
@@ -1311,9 +1311,9 @@ static void cqe_queue_take_all(UringApiRing *self, UringApiCqeFifo *dst) {
 static unsigned reap_participant_count(UringApiRing *self) {
     unsigned count;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     count = self->delivery_active_workers + (self->wait_in_loop ? 1u : 0u);
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     return count;
 }
 
@@ -1410,7 +1410,7 @@ static int service_publish(UringApiRing *self) {
     unsigned char saved_kind;
     int ret = 0;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     saved_kind = ring_submit_kind_push(self, service_submit_kind(self));
     if (ring_check_open(self) < 0) {
         ret = -1;
@@ -1418,7 +1418,7 @@ static int service_publish(UringApiRing *self) {
         ret = -1;
     }
     ring_submit_kind_pop(self, saved_kind);
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     return ret;
 }
 
@@ -1438,13 +1438,13 @@ static int publish_sqpoll_after_callback(UringApiRing *self) {
     if ((self->setup_flags & IORING_SETUP_SQPOLL) == 0) {
         return 0;
     }
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     saved_kind = ring_submit_kind_push(self, service_submit_kind(self));
     if (ring_sq_to_publish(self) > 0 && ring_flush_pending(self, NULL) < 0) {
         ret = -1;
     }
     ring_submit_kind_pop(self, saved_kind);
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     return ret;
 }
 
@@ -1781,7 +1781,7 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int reap_on
 static int host_reap_enter(UringApiRing *self) {
     int failed = 0;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (!self->initialized) {
         PyErr_SetString(PyExc_RuntimeError, "ring is closed");
         failed = 1;
@@ -1794,7 +1794,7 @@ static int host_reap_enter(UringApiRing *self) {
          * reap_tls_enter. */
         wait_loop_mark(self);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     return failed ? -1 : 0;
 }
 
@@ -1865,7 +1865,7 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
         return NULL;
     }
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (!self->initialized) {
         PyErr_SetString(PyExc_RuntimeError, "ring is closed");
         failed = true;
@@ -1873,7 +1873,7 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
         /* a host park may already be in the loop. this worker joins it. */
         self->delivery_active_workers++;
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 
     if (failed) {
         reap_tls_leave();
@@ -1911,10 +1911,10 @@ PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *Py_UNUSED
 int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallback callback, void *user_data) {
     /* the running wait() or serve_completions() keeps its entry snapshot.
      * a change while that call is active is undefined. */
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     self->c_delivery_callback = callback;
     self->c_delivery_callback_user_data = callback ? user_data : NULL;
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     return 0;
 }
 

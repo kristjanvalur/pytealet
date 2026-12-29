@@ -334,7 +334,7 @@ int ring_check_open(UringApiRing *self) {
 }
 
 /* SQEs liburing will copy on the next submit. sqe_head is the last tail it
- * published. caller holds the ring CS. this does not read ktail or khead. */
+ * published. caller holds ring_mu. this does not read ktail or khead. */
 unsigned ring_sq_to_publish(UringApiRing *self) {
     unsigned count = self->ring.sq.sqe_tail - self->ring.sq.sqe_head;
 
@@ -378,7 +378,7 @@ int ring_flush_pending(UringApiRing *self, int *submitted_out) {
 }
 
 void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     out->sqe = self->stats.sqe;
     out->cqe = atomic_load_explicit(&self->stats.cqe, memory_order_relaxed);
     out->sq_full = self->stats.sq_full;
@@ -393,19 +393,19 @@ void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {
     out->reap_events = atomic_load_explicit(&self->stats.reap_events, memory_order_relaxed);
     out->reap_cqes = atomic_load_explicit(&self->stats.reap_cqes, memory_order_relaxed);
     out->cq_overflow = 0;
-    /* kernel counter. close() unmaps the ring under this same critical section. */
+    /* kernel counter. close() unmaps the ring under this same mutex. */
     if (self->initialized && self->ring.cq.koverflow != NULL) {
         out->cq_overflow = io_uring_smp_load_acquire(self->ring.cq.koverflow);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 }
 
 void delivery_mark_exited(UringApiRing *self) {
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (self->delivery_active_workers > 0) {
         self->delivery_active_workers--;
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 }
 
 static int64_t monotonic_ms(void) {
@@ -507,11 +507,11 @@ int sq_check_need(UringApiRing *self, unsigned int need) {
  * URING_API_SQE_WAIT_TIMEOUT_SEC elapses. io_uring_sqring_wait returns as
  * soon as any slot is free, so it is used only when the SQ is completely
  * full. A partly full queue sleeps instead; otherwise need > 1 tight-spins
- * under the ring CS. Non-SQPOLL must free the slots after a successful
+ * under ring_mu. Non-SQPOLL must free the slots after a successful
  * flush; if not, raise RuntimeError (stuck queue / dead poller).
  *
- * The SQPOLL wait keeps the ring CS (GIL is released). Submit is
- * serialised on that section.
+ * The SQPOLL wait keeps ring_mu (GIL is released). Submit is
+ * serialised on that mutex.
  */
 int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out) {
     int flush_rounds = 0;
@@ -570,7 +570,7 @@ int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out) {
                 return -1;
             }
         }
-        /* drop the GIL so other Python threads can run; the ring CS stays.
+        /* drop the GIL so other Python threads can run; ring_mu stays.
          * sqring_wait cannot block unless the SQ is completely full. */
         {
             unsigned int space = io_uring_sq_space_left(&self->ring);
@@ -613,7 +613,7 @@ int get_sqe_try(UringApiRing *self, int *submitted_out, struct io_uring_sqe **sq
         return -1;
     }
     sqe = io_uring_get_sqe(&self->ring);
-    /* room left a free slot and this thread holds the ring CS. */
+    /* room left a free slot and this thread holds ring_mu. */
     assert(sqe != NULL);
     if (sqe == NULL) {
         ring_set_sqe_slot_stuck_error();

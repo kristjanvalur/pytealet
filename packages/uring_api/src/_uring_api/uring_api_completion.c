@@ -1026,9 +1026,9 @@ static void UringApiCompletion_recycle_selected_buffer(UringApiCompletion *self,
         return;
     }
     if (buf_group->ring && buf_group->ring->initialized) {
-        Py_BEGIN_CRITICAL_SECTION(buf_group->ring);
+        URING_API_BEGIN_RING_LOCK(buf_group->ring);
         UringApiBufGroup_recycle(buf_group, buffer_id);
-        Py_END_CRITICAL_SECTION();
+        URING_API_END_RING_LOCK();
     }
 }
 

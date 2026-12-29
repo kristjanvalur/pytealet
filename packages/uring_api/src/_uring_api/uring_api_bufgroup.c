@@ -137,7 +137,7 @@ static void UringApiBufGroup_free_buf_ring(UringApiBufGroup *self) {
         return;
     }
 
-    Py_BEGIN_CRITICAL_SECTION(ring);
+    URING_API_BEGIN_RING_LOCK(ring);
     if (self->ring_buffer) {
         (void)io_uring_free_buf_ring(&ring->ring, self->ring_buffer, self->buffer_count, group_id);
         self->ring_buffer = NULL;
@@ -145,7 +145,7 @@ static void UringApiBufGroup_free_buf_ring(UringApiBufGroup *self) {
     /* Teardown OOM while queueing the ID is non-fatal: the kernel ring is gone. */
     (void)UringApiRing_release_buf_group_id(ring, group_id);
     self->group_id = 0;
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 }
 
 /*
@@ -245,7 +245,7 @@ PyObject *UringApiBufGroup_create(UringApiRing *ring, unsigned int buffer_size, 
     if (!self->ring_buffer) {
         int errnum = normalize_ret_errno(ret);
 
-        /* Caller holds the ring critical section; release the ID before DECREF. */
+        /* Caller holds ring_mu; release the ID before DECREF. */
         if (UringApiRing_release_buf_group_id(ring, self->group_id) < 0) {
             self->group_id = 0;
             Py_DECREF(self);
@@ -323,7 +323,7 @@ PyObject *UringApiRing_create_buf_group(UringApiRing *self, URING_API_PARSE_ARGS
         return NULL;
     }
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         failed = 1;
     } else {
@@ -332,7 +332,7 @@ PyObject *UringApiRing_create_buf_group(UringApiRing *self, URING_API_PARSE_ARGS
             failed = 1;
         }
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 
     if (failed) {
         return NULL;

@@ -5,12 +5,13 @@
 #include "uring_api_bufview.h"
 #include "uring_api_core.h"
 
-#ifdef URING_API_USE_PYTHREAD_RING_LOCK
-#define BUFVIEW_BEGIN_CRITICAL_SECTION(view) {
-#define BUFVIEW_END_CRITICAL_SECTION() }
-#else
+#ifdef Py_BEGIN_CRITICAL_SECTION
 #define BUFVIEW_BEGIN_CRITICAL_SECTION(view) Py_BEGIN_CRITICAL_SECTION(view)
 #define BUFVIEW_END_CRITICAL_SECTION() Py_END_CRITICAL_SECTION()
+#else
+/* CPython 3.10-3.12: the GIL already serialises BufView export state. */
+#define BUFVIEW_BEGIN_CRITICAL_SECTION(view) {
+#define BUFVIEW_END_CRITICAL_SECTION() }
 #endif
 
 static void UringApiBufView_release_lease(UringApiBufGroup *buf_group, UringApiBufView *self, int return_to_ring) {
@@ -40,11 +41,11 @@ static void UringApiBufView_recycle_quiet(UringApiBufView *self) {
         self->recycled = true;
         return;
     }
-    Py_BEGIN_CRITICAL_SECTION(buf_group->ring);
+    URING_API_BEGIN_RING_LOCK(buf_group->ring);
     if (!self->recycled) {
         UringApiBufView_release_lease(buf_group, self, 1);
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 }
 
 static int UringApiBufView_recycle_locked(UringApiBufView *self) {
@@ -144,9 +145,9 @@ static void UringApiBufView_releasebuffer(PyObject *obj, Py_buffer *view) {
             PyObject_TypeCheck(self->buf_group, &UringApiBufGroup_Type)) {
             buf_group = (UringApiBufGroup *)self->buf_group;
             if (buf_group->ring && buf_group->ring->initialized) {
-                Py_BEGIN_CRITICAL_SECTION(buf_group->ring);
+                URING_API_BEGIN_RING_LOCK(buf_group->ring);
                 (void)UringApiBufView_recycle_locked(self);
-                Py_END_CRITICAL_SECTION();
+                URING_API_END_RING_LOCK();
             }
         }
     }
@@ -197,11 +198,11 @@ static PyObject *UringApiBufView_close(UringApiBufView *self, PyObject *Py_UNUSE
     } else {
         buf_group = (UringApiBufGroup *)self->buf_group;
         if (buf_group->ring && buf_group->ring->initialized) {
-            Py_BEGIN_CRITICAL_SECTION(buf_group->ring);
+            URING_API_BEGIN_RING_LOCK(buf_group->ring);
             if (UringApiBufView_recycle_locked(self) < 0) {
                 status = -3;
             }
-            Py_END_CRITICAL_SECTION();
+            URING_API_END_RING_LOCK();
         } else {
             UringApiBufGroup_note_unleased(buf_group);
             self->recycled = true;
@@ -319,7 +320,7 @@ PyObject *UringApiRing_create_buf_view(UringApiRing *self, URING_API_PARSE_ARGS)
     PyObject *buf_view = NULL;
     int failed = 0;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     if (ring_check_open(self) < 0) {
         failed = 1;
     } else if (buf_group->ring != self) {
@@ -331,7 +332,7 @@ PyObject *UringApiRing_create_buf_view(UringApiRing *self, URING_API_PARSE_ARGS)
             failed = 1;
         }
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
 
     if (failed) {
         return NULL;

@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Highlights
 
+- ``Ring`` serialises submission-queue fill, publish, and unmap with its
+  own mutex. That mutex stays held when the calling thread drops the GIL.
+  On a GIL build from CPython 3.13 the previous object critical section
+  was a no-op, so an SQPOLL slot wait could resume after another thread
+  had already filled or unmapped the ring.
 - ``prepare_*`` methods take a per-completion callback.
   ``callback=False`` is skip-all: no callback runs, and the method
   still returns the ``Completion``. ``construct_*`` stays cargo-only:
@@ -204,6 +209,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ``Ring`` holds a pthread mutex across submission-queue fill, publish,
+  and unmap. The mutex stays held when the calling thread drops the GIL.
+  On a GIL build from CPython 3.13 the previous object critical section
+  was a no-op, so an SQPOLL slot wait, a close drain, or ring init could
+  resume after another thread had already filled or unmapped the ring.
+  A free-threaded detach had the same hole. The lock policy is
+  ``docs/RING_LOCK.md``.
+- Completion bookkeeping uses a pthread mutex. The previous lock was a
+  ``PyMutex`` on free-threaded builds, so a contended wait could suspend
+  the ring critical section after an SQE was filled and before
+  ``pending_count`` rose. The pthread mutex stays held across that
+  bookkeeping and remains lockable from detached drain paths.
 - ``wait(0)`` checks signals when a peek returns ``EINTR``. On the main
   thread ``SIGINT`` raises ``KeyboardInterrupt``. When that check does
   not raise, the call peeks again, and that retry does not block.

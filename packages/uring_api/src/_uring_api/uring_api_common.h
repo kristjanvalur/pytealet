@@ -37,21 +37,25 @@ typedef int (*UringApiCompletionCallback)(PyObject *ring, PyObject *completion, 
  * an argument because the completion has no back-pointer. */
 typedef int (*UringApiSqCallback)(PyObject *ring, PyObject *completion);
 
-#ifndef Py_BEGIN_CRITICAL_SECTION
-#define URING_API_USE_PYTHREAD_RING_LOCK 1
-#define Py_BEGIN_CRITICAL_SECTION(op)                                                                                  \
+/* ring_mu is the exclusive hold for SQ fill, submit, the conflict FIFO,
+ * close/unmap, callback pointers, and serving flags. It stays held across
+ * Py_BEGIN_ALLOW_THREADS. A Python critical section cannot do that: on a
+ * GIL build from 3.13 the macro is a no-op, and on a free-threaded build
+ * detach suspends the section. The mutex is not recursive. Lock order is
+ * ring_mu, then completion_mu. BufView takes its own object critical
+ * section first, then ring_mu. */
+#define URING_API_BEGIN_RING_LOCK(ring)                                                                                \
     {                                                                                                                  \
-        PyThread_type_lock _uring_api_critical_section_lock = ((UringApiRing *)(op))->ring_lock;                       \
-        PyThread_acquire_lock(_uring_api_critical_section_lock, WAIT_LOCK);
-#define Py_END_CRITICAL_SECTION()                                                                                      \
-    PyThread_release_lock(_uring_api_critical_section_lock);                                                           \
+        pthread_mutex_t *_uring_api_ring_mu = &(ring)->ring_mu;                                                        \
+        pthread_mutex_lock(_uring_api_ring_mu);
+#define URING_API_END_RING_LOCK()                                                                                      \
+    pthread_mutex_unlock(_uring_api_ring_mu);                                                                          \
     }
-#endif
 
 /* completion_mu and BufGroup.close_mu are pthread mutexes. Drain paths take
  * them from Py_BEGIN_ALLOW_THREADS, where the thread is detached and a Python
- * critical section cannot run. A contended wait parks without suspending the
- * ring critical section. */
+ * critical section cannot run. A contended wait parks without dropping
+ * ring_mu. */
 
 /* New reference to *slot.
  *
@@ -165,7 +169,7 @@ typedef struct UringApiCompletion {
      * SEND_ALL_ABANDON | CONFLICT_QUEUED | SKIP_ALL | NO_DELIVER_MULTI |
      * FD_POISON | CALLBACK_NATIVE.
      * bit 5 was SEND_ALL_CONT. bit 8 was FILL_WAIT. both left unused.
-     * atomic: cancel sets ABANDON under the ring CS while CQE drain may set
+     * atomic: cancel sets ABANDON under ring_mu while CQE drain may set
      * AUX_DECREF under completion_mu. */
     atomic_uint_least16_t bits;
     /* configured link timeout. prepare copies it; the timeout SQE owns
@@ -223,7 +227,7 @@ enum {
 };
 
 /* Live counters, embedded in the ring (not a separate allocation). Plain
- * fields are written under the ring critical section. The atomics are written
+ * fields are written under ring_mu. The atomics are written
  * only by the unique waiter. cq_overflow is not stored here: stats() copies
  * the kernel counter into the public snapshot. */
 typedef struct UringApiStatCounters {
@@ -252,9 +256,10 @@ struct UringApiRing {
     PyObject *nowait_error_handler;
     UringApiCompletionCallback c_delivery_callback;
     void *c_delivery_callback_user_data;
-#ifdef URING_API_USE_PYTHREAD_RING_LOCK
-    PyThread_type_lock ring_lock;
-#endif
+    /* ring_mu guards SQ fill, submit, the conflict FIFO, close/unmap,
+     * callback pointers, and serving flags. it stays held across
+     * Py_BEGIN_ALLOW_THREADS. */
+    pthread_mutex_t ring_mu;
     /* cqe_mu and cqe_cv guard the copy queue and the unique waiter.
      * cqe_cv is CLOCK_MONOTONIC, the same clock as the wait deadlines. */
     pthread_mutex_t cqe_mu;
@@ -330,7 +335,7 @@ struct UringApiRing {
     unsigned char submit_kind;
 };
 
-/* Caller holds the ring critical section. */
+/* Caller holds ring_mu. */
 static inline unsigned char ring_submit_kind_push(UringApiRing *self, unsigned char kind) {
     unsigned char saved = self->submit_kind;
 

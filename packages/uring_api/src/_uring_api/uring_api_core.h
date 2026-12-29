@@ -126,11 +126,11 @@ int ring_check_open(UringApiRing *self);
  * userspace head. A call that copies nothing adds nothing. */
 int ring_flush_pending(UringApiRing *self, int *submitted_out);
 /* SQEs liburing will copy on the next submit (sqe_tail - sqe_head).
- * Does not read ktail or khead. Caller holds the ring CS. */
+ * Does not read ktail or khead. Caller holds ring_mu. */
 unsigned ring_sq_to_publish(UringApiRing *self);
 /* SQPOLL: wait until the kernel thread has consumed the tail liburing
  * already published. does not call io_uring_submit, so an unpublished
- * tail is left for queue_exit to drop. caller holds the ring CS.
+ * tail is left for queue_exit to drop. caller holds ring_mu.
  * non-SQPOLL returns 0. 0 when the published tail is consumed. -1 with
  * an exception if the clock fails or the poller does not catch up. */
 int ring_sqpoll_drain_published(UringApiRing *self);
@@ -148,7 +148,7 @@ void ring_set_sqe_slot_stuck_error(void);
  * RuntimeError, the stuck RuntimeError, a flush OSError, or the SQPOLL
  * wait error. A full SQ enters. io_uring_sqring_wait runs only when the
  * SQ is completely full. A partly full queue sleeps until need slots are
- * free. Caller holds the ring CS. */
+ * free. Caller holds ring_mu. */
 int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out);
 /* Room for one slot, then io_uring_get_sqe. A full SQ enters.
  * 1: *sqe_out set. -1: error, including OSError from an enter the kernel

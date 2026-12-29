@@ -60,7 +60,7 @@ static int send_all_release_active(UringApiRing *self, UringApiCompletion *compl
 
     view_state = UringApiCompletion_get_view_state(completion);
     assert(view_state != NULL);
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     slot = fd_table_lookup(self, view_state->fd);
     if (slot != NULL && slot->active == completion) {
         slot->active = NULL;
@@ -80,7 +80,7 @@ static int send_all_release_active(UringApiRing *self, UringApiCompletion *compl
             fd_table_try_free(self, slot);
         }
     }
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     return failed ? -1 : 0;
 }
 
@@ -120,16 +120,16 @@ static int send_all_abort_unparked(UringApiRing *self, UringApiCompletion *compl
 /* 0: next leg filled. 1: abandon is set, nothing armed.
  * -2: error, nothing filled. the caller completes the op.
  * the fill is prepare_one_constructed_ex in later-leg mode, under the
- * same section prepare_cancel holds while it sets abandon. a full SQ
+ * same ring_mu prepare_cancel holds while it sets abandon. a full SQ
  * enters. there is no caller to retry a shortfall. a free slot is
  * filled either way. the service publish still submits the leg with
  * the rest of the tail. */
 static int send_all_try_next_leg(UringApiRing *self, UringApiCompletion *completion) {
     int rc;
 
-    Py_BEGIN_CRITICAL_SECTION(self);
+    URING_API_BEGIN_RING_LOCK(self);
     rc = prepare_one_constructed_ex(self, completion, 0, 1, NULL);
-    Py_END_CRITICAL_SECTION();
+    URING_API_END_RING_LOCK();
     if (rc > 0) {
         return 1;
     }

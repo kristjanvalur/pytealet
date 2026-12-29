@@ -1,12 +1,12 @@
 #ifndef URING_API_FD_TABLE_H
 #define URING_API_FD_TABLE_H
 
-/* private: per-fd send-all busy slot + circular Completion FIFOs. callers hold the ring CS. */
+/* private: per-fd send-all busy slot + circular Completion FIFOs. callers hold ring_mu. */
 
 #include "uring_api_common.h"
 
 /* Best-effort SO_LINGER {1, 0}. A non-socket rejects it. Does not drop
- * the GIL: the caller holds the ring critical section. */
+ * the GIL: the caller holds ring_mu. */
 void fd_arm_abortive(int fd);
 
 UringApiFdSlot *fd_table_lookup(UringApiRing *self, int fd);
@@ -25,7 +25,7 @@ void completion_fifo_clear(UringApiRing *ring, UringApiCompletionFifo *fifo);
 /* The completion is on a per-fd FIFO or is the active send_all.
  * Marks that slot and sets SO_LINGER. *active_out is a new reference
  * to the in-progress send_all, or NULL when there is nothing to cancel.
- * 1 found, 0 miss. Caller holds the ring CS. */
+ * 1 found, 0 miss. Caller holds ring_mu. */
 int fd_table_abort_pipeline(UringApiRing *self, UringApiCompletion *completion, UringApiCompletion **active_out);
 int fd_table_fifo_push(UringApiFdSlot *slot, UringApiCompletion *completion);
 UringApiCompletion *fd_table_fifo_peek(UringApiFdSlot *slot);

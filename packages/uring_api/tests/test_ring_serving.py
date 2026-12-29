@@ -738,7 +738,7 @@ def test_ring_rejects_concurrent_wait_when_available():
 
 
 def test_ring_close_and_reinit_refuse_while_inside():
-    """The idle check shares the critical section that unmaps."""
+    """The idle check shares the ring mutex that unmaps."""
 
     require_uring()
 
