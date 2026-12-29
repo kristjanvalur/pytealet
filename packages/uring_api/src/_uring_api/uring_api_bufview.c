@@ -43,9 +43,15 @@ static void UringApiBufView_recycle_quiet(UringApiBufView *self) {
     }
     URING_API_BEGIN_RING_LOCK(buf_group->ring);
     /* a contended acquire drops the GIL, so an export can appear while
-     * this thread waits. leave the lease if that happened. */
+     * this thread waits. leave the lease if that happened. close or
+     * re-init can also unmap the ring during that wait. */
     if (!self->recycled && self->export_count == 0) {
-        UringApiBufView_release_lease(buf_group, self, 1);
+        if (!UringApiBufGroup_mapping_live(buf_group)) {
+            UringApiBufGroup_note_unleased(buf_group);
+            self->recycled = true;
+        } else {
+            UringApiBufView_release_lease(buf_group, self, 1);
+        }
     }
     URING_API_END_RING_LOCK();
 }
@@ -61,12 +67,9 @@ static int UringApiBufView_recycle_locked(UringApiBufView *self) {
         return -1;
     }
     buf_group = (UringApiBufGroup *)self->buf_group;
-    /*
-     * Hard BufGroup.close() unregisters the kernel buf ring and nulls
-     * ring_buffer while the Ring may still be live. Match recycle_quiet:
-     * drop lease accounting, do not re-arm a slot onto a freed ring.
-     */
-    if (!buf_group->ring || !buf_group->ring->initialized || !buf_group->ring_buffer) {
+    /* group close or ring unmap can drop the mapping while the Ring
+     * object is still live. drop lease accounting, do not re-arm. */
+    if (!UringApiBufGroup_mapping_live(buf_group)) {
         UringApiBufGroup_note_unleased(buf_group);
         self->recycled = true;
         return 0;

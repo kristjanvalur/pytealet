@@ -126,6 +126,13 @@ static int UringApiBufGroup_traverse(UringApiBufGroup *self, visitproc visit, vo
     return 0;
 }
 
+/* Caller holds ring_mu. A later re-init sets initialized again, so the
+ * generation recorded at register is what still names this mapping. */
+int UringApiBufGroup_mapping_live(UringApiBufGroup *self) {
+    return self->ring && self->ring->initialized && self->ring_buffer &&
+           self->map_generation == self->ring->map_generation;
+}
+
 static void UringApiBufGroup_free_buf_ring(UringApiBufGroup *self) {
     unsigned short group_id;
     UringApiRing *ring;
@@ -138,13 +145,19 @@ static void UringApiBufGroup_free_buf_ring(UringApiBufGroup *self) {
     }
 
     URING_API_BEGIN_RING_LOCK(ring);
-    if (self->ring_buffer) {
+    /* a contended acquire drops the GIL. close or re-init can unmap
+     * while this thread waits, and re-init can map a new ring before
+     * the wait ends. */
+    if (!UringApiBufGroup_mapping_live(self)) {
+        self->ring_buffer = NULL;
+        self->group_id = 0;
+    } else {
         (void)io_uring_free_buf_ring(&ring->ring, self->ring_buffer, self->buffer_count, group_id);
         self->ring_buffer = NULL;
+        /* Teardown OOM while queueing the ID is non-fatal: the kernel ring is gone. */
+        (void)UringApiRing_release_buf_group_id(ring, group_id);
+        self->group_id = 0;
     }
-    /* Teardown OOM while queueing the ID is non-fatal: the kernel ring is gone. */
-    (void)UringApiRing_release_buf_group_id(ring, group_id);
-    self->group_id = 0;
     URING_API_END_RING_LOCK();
 }
 
@@ -220,6 +233,7 @@ static int UringApiBufGroup_register(UringApiBufGroup *self) {
                               (unsigned short)index, self->mask, (int)index);
     }
     io_uring_buf_ring_advance(self->ring_buffer, (int)self->buffer_count);
+    self->map_generation = ring->map_generation;
     return 0;
 }
 
@@ -262,6 +276,7 @@ PyObject *UringApiBufGroup_create(UringApiRing *ring, unsigned int buffer_size, 
     atomic_init(&self->inflight, 0);
     self->group_id = 0;
     self->mask = 0;
+    self->map_generation = 0;
 
     total_size = (size_t)buffer_count * (size_t)buffer_size;
     self->storage = PyMem_Malloc(total_size);
@@ -288,8 +303,8 @@ PyObject *UringApiBufGroup_create(UringApiRing *ring, unsigned int buffer_size, 
 }
 
 void UringApiBufGroup_recycle(UringApiBufGroup *self, unsigned int buffer_id) {
-    /* free_buf_ring nulls ring_buffer; never re-add onto a disposed group. */
-    if (!self->ring_buffer) {
+    /* caller holds ring_mu. a dead mapping must not be republished. */
+    if (!UringApiBufGroup_mapping_live(self)) {
         return;
     }
     io_uring_buf_ring_add(self->ring_buffer, self->storage + ((size_t)buffer_id * self->buffer_size), self->buffer_size,

@@ -74,6 +74,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     UringApiHostWait_init(&self->host_wait);
     self->setup_flags = 0;
     self->skip_owner_break_wait = true;
+    self->map_generation = 0;
     return (PyObject *)self;
 }
 
@@ -165,6 +166,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         } else {
             io_uring_queue_exit(&self->ring);
             self->initialized = false;
+            self->map_generation++;
         }
     }
     if (!failed) {
@@ -230,6 +232,7 @@ void UringApiRing_dealloc(UringApiRing *self) {
             }
             io_uring_queue_exit(&self->ring);
             self->initialized = false;
+            self->map_generation++;
         }
         URING_API_END_RING_LOCK();
     }
@@ -275,6 +278,7 @@ PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
         } else {
             io_uring_queue_exit(&self->ring);
             self->initialized = false;
+            self->map_generation++;
         }
     }
     if (!failed) {

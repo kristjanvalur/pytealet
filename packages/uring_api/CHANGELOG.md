@@ -209,6 +209,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ``BufView`` recycle and ``BufGroup`` teardown recheck the buf-ring
+  mapping after they acquire ``ring_mu``. A contended acquire drops the
+  GIL, so ``Ring.close()`` or re-init can unmap that mapping during the
+  wait. Recycle no longer republishes a slot, and teardown no longer
+  unregisters, against an unmapped ring.
 - ``BufView.close()`` and the last ``memoryview`` release recheck
   outstanding exports after they acquire ``ring_mu``. A contended
   acquire drops the GIL, so another thread can export the view during

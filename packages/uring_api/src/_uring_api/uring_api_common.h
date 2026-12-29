@@ -321,6 +321,10 @@ struct UringApiRing {
     unsigned short *free_buf_group_ids;
     unsigned int free_buf_group_id_count;
     unsigned int free_buf_group_id_capacity;
+    /* bumped under ring_mu after a successful unmap. a BufGroup records
+     * the value at register, so teardown can tell a later re-init from
+     * the mapping that group still points at. */
+    unsigned int map_generation;
     unsigned int setup_flags;
     /* 0 = unset (closed). creating thread, latched at queue_init.
      * submit stats and skip_owner_break_wait use it. a setup flag that

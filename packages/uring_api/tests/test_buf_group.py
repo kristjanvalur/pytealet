@@ -477,6 +477,115 @@ def test_buf_view_close_rechecks_export_after_contended_ring_lock():
         assert errors == []
         assert buf_group.leased_count == 0
 
+
+def test_buf_teardown_rechecks_mapping_after_contended_ring_lock():
+    """A contended ring_mu wait drops the GIL, so teardown must recheck the mapping.
+
+    Close can unmap the ring while BufView recycle or BufGroup teardown
+    waits for the mutex. Recycle must not republish a slot, and group
+    teardown must not unregister, against that unmapped ring.
+    """
+
+    require_uring()
+
+    for _ in range(40):
+        ring = uring_api.Ring()
+        held: list[object] = [ring.create_buf_group(16, 4)]
+        held.append(ring.create_buf_view(held[0], 0, 4))
+        stop = threading.Event()
+        started = threading.Event()
+        errors: list[BaseException] = []
+
+        def hammer() -> None:
+            try:
+                while not stop.is_set():
+                    ring.stats()
+            except BaseException as exc:
+                errors.append(exc)
+
+        def teardown() -> None:
+            try:
+                started.set()
+                view = held.pop()
+                del view
+                gc.collect()
+                group = held.pop()
+                group.close()
+                del group
+                gc.collect()
+            except BaseException as exc:
+                errors.append(exc)
+
+        holder = threading.Thread(target=hammer)
+        worker = threading.Thread(target=teardown)
+        holder.start()
+        worker.start()
+        assert started.wait(1.0)
+        try:
+            ring.close()
+        finally:
+            worker.join(2.0)
+            stop.set()
+            holder.join(2.0)
+        assert worker.is_alive() is False
+        assert holder.is_alive() is False
+        assert errors == []
+
+
+def test_buf_teardown_rechecks_mapping_after_reinit():
+    """Re-init can finish while teardown waits, so initialized alone is not enough."""
+
+    require_uring()
+
+    ring = uring_api.Ring(entries=8)
+    try:
+        for _ in range(40):
+            held: list[object] = [ring.create_buf_group(16, 4)]
+            held.append(ring.create_buf_view(held[0], 1, 3))
+            stop = threading.Event()
+            started = threading.Event()
+            errors: list[BaseException] = []
+
+            def hammer() -> None:
+                try:
+                    while not stop.is_set():
+                        ring.stats()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def teardown() -> None:
+                try:
+                    started.set()
+                    view = held.pop()
+                    del view
+                    gc.collect()
+                    group = held.pop()
+                    group.close()
+                    del group
+                    gc.collect()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            holder = threading.Thread(target=hammer)
+            worker = threading.Thread(target=teardown)
+            holder.start()
+            worker.start()
+            assert started.wait(1.0)
+            try:
+                ring.__init__(entries=8)
+            finally:
+                worker.join(2.0)
+                stop.set()
+                holder.join(2.0)
+            assert worker.is_alive() is False
+            assert holder.is_alive() is False
+            assert errors == []
+            fresh = ring.create_buf_group(16, 4)
+            fresh.close()
+    finally:
+        ring.close()
+
+
 def test_buf_view_memoryview_is_readonly():
     require_uring()
 

@@ -11,7 +11,10 @@ The lock order is `ring_mu`, then `completion_mu`. A path that holds
 before a publish that takes `ring_mu`. `BufView` takes its own object
 critical section first, then `ring_mu`. A contended `ring_mu` acquire
 drops the GIL, so close and the last buffer release recheck
-`export_count` after the mutex is held. `ring_mu` is not recursive.
+`export_count` after the mutex is held. Recycle and BufGroup teardown
+recheck the buf-ring mapping after that wait as well: close can unmap
+it, and a later re-init can set `initialized` again while the old
+mapping is already gone. `ring_mu` is not recursive.
 A hold must not allocate a GC object or drop the last reference of a
 `BufView` or `BufGroup`: that teardown takes `ring_mu` again.
 
