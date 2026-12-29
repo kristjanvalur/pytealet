@@ -72,6 +72,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         return NULL;
     }
     UringApiHostWait_init(&self->host_wait);
+    atomic_init(&self->pending_count, 0);
     self->setup_flags = 0;
     self->skip_owner_break_wait = true;
     self->map_generation = 0;

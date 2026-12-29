@@ -209,6 +209,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ``Ring.pending_count`` is an atomic counter. Prepare increments it and
+  drain decrements it on different threads, so the count no longer takes
+  ``completion_mu``. ``pending_count()`` loads it with acquire.
 - ``BufGroup.leased_count`` is an atomic counter. ``create_buf_view()``
   and completion packaging increment it outside ``ring_mu``, and some
   recycle paths decrement it without that mutex. On a free-threaded

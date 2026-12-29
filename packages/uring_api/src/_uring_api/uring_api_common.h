@@ -313,8 +313,8 @@ struct UringApiRing {
     int owner_in_wait;
     int wait_leave;
     int wait_in_enter;
-    /* guards pending_count, aux_refcount, user_data, and the callback word.
-     * taken from attached and detached threads. */
+    /* guards aux_refcount, user_data, and the callback word.
+     * taken from attached and detached threads. pending_count is atomic. */
     pthread_mutex_t completion_mu;
     UringApiHostWait host_wait;
     unsigned int delivery_active_workers;
@@ -342,8 +342,9 @@ struct UringApiRing {
     bool skip_owner_break_wait;
     /* waitable Completions with an in-flight prepare ref (not construct-only;
      * ordinary nowait is excluded, nowait send_all is counted until terminal).
-     * ++ at that INCREF, -- when the ref is dropped. */
-    unsigned int pending_count;
+     * ++ at that INCREF, -- when the ref is dropped. prepare and drain can
+     * overlap, so the count is atomic. */
+    atomic_uint pending_count;
     /* per-fd send-all busy slots. a send_all completion drains that fd. */
     UringApiFdSlot **fd_slots;
     size_t fd_slot_cap;

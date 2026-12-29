@@ -123,8 +123,10 @@ C path.
   reference while it is held. Do not call `PyErr_SetFromErrno` while it
   is held: that helper can run cyclic GC. Record the errno and raise
   after the mutex is dropped.
-- `completion_mu` guards `pending_count`, `aux_refcount`, `user_data`, and
-  the callback word. `cqe_mu` guards the copy queue and the unique waiter.
+- `completion_mu` guards `aux_refcount`, `user_data`, and the callback
+  word. `pending_count` is an atomic counter: prepare increments it and
+  drain decrements it without that mutex. `cqe_mu` guards the copy queue
+  and the unique waiter.
 - Lock order is `ring_mu`, then `completion_mu`. Drop `completion_mu`
   before taking `ring_mu`. Drop `cqe_mu` before a publish that takes
   `ring_mu`. `BufView` takes its own object critical section first, then

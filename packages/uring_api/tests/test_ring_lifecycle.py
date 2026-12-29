@@ -1,6 +1,7 @@
 import errno
 import os
 import socket
+import threading
 import time
 
 import pytest
@@ -104,6 +105,63 @@ def test_ring_pending_count_tracks_in_flight_waitables():
     finally:
         reader.close()
         writer.close()
+
+
+def test_pending_count_survives_concurrent_prepare_and_read():
+    """Prepare increments pending_count; drain decrements it.
+
+    Those updates can overlap on a free-threaded build. A lost increment
+    would leave pending_count below the number of in-flight waitables.
+    """
+
+    require_uring()
+
+    left_reader, left_writer = socket.socketpair()
+    right_reader, right_writer = socket.socketpair()
+    try:
+        left_reader.setblocking(False)
+        right_reader.setblocking(False)
+        with uring_api.Ring(entries=512) as ring:
+            ring.callback = lambda completion: None
+            errors: list[BaseException] = []
+            start = threading.Barrier(2)
+            left_held: list[object] = []
+            right_held: list[object] = []
+
+            def preparer(sock: socket.socket, held: list[object]) -> None:
+                try:
+                    start.wait(2.0)
+                    for _ in range(200):
+                        held.append(ring.prepare_recv(sock.fileno(), bytearray(4), 0, object()))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            left = threading.Thread(target=preparer, args=(left_reader, left_held))
+            right = threading.Thread(target=preparer, args=(right_reader, right_held))
+            left.start()
+            right.start()
+            left.join(5.0)
+            right.join(5.0)
+            assert left.is_alive() is False
+            assert right.is_alive() is False
+            assert errors == []
+            assert len(left_held) + len(right_held) == 400
+            assert ring.pending_count() == 400
+            left_writer.close()
+            right_writer.close()
+            left_writer = None
+            right_writer = None
+            deadline = time.monotonic() + 2.0
+            while ring.pending_count() and time.monotonic() < deadline:
+                ring.wait(0.1)
+            assert ring.pending_count() == 0
+    finally:
+        left_reader.close()
+        right_reader.close()
+        if left_writer is not None:
+            left_writer.close()
+        if right_writer is not None:
+            right_writer.close()
 
 
 def test_ring_pending_count_nowait_and_multishot():

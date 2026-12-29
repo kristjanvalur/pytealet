@@ -56,28 +56,18 @@ int ring_type_check(PyObject *ring) {
     return 1;
 }
 
-void ring_pending_inc(UringApiRing *self) {
-    pthread_mutex_lock(&self->completion_mu);
-    self->pending_count++;
-    pthread_mutex_unlock(&self->completion_mu);
-}
+void ring_pending_inc(UringApiRing *self) { atomic_fetch_add_explicit(&self->pending_count, 1, memory_order_acq_rel); }
 
 void ring_pending_dec(UringApiRing *self) {
-    pthread_mutex_lock(&self->completion_mu);
-    assert(self->pending_count > 0);
-    self->pending_count--;
-    pthread_mutex_unlock(&self->completion_mu);
+    unsigned int previous;
+
+    previous = atomic_fetch_sub_explicit(&self->pending_count, 1, memory_order_acq_rel);
+    /* a drop without a matching prepare is our bug. */
+    assert(previous > 0);
 }
 
-/* strictly not necessary. an aligned word does not tear. kept for
- * hygienic purposes, so the read uses the same mutex as the updates. */
 unsigned int ring_pending_count(UringApiRing *self) {
-    unsigned int count;
-
-    pthread_mutex_lock(&self->completion_mu);
-    count = self->pending_count;
-    pthread_mutex_unlock(&self->completion_mu);
-    return count;
+    return atomic_load_explicit(&self->pending_count, memory_order_acquire);
 }
 
 int normalize_ret_errno(int ret) {
