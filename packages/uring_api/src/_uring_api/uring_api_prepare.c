@@ -176,6 +176,9 @@ int try_direct_cancel_nowait(UringApiRing *self, UringApiCompletion *target) {
                                       (unsigned int)URING_API_PENDING_CANCEL, -1, prep_cancel_sqe, target);
     }
     URING_API_END_RING_LOCK();
+    if (result < 0) {
+        (void)ring_raise_oserror();
+    }
     return result;
 }
 
@@ -191,6 +194,9 @@ int try_direct_poll_remove_nowait(UringApiRing *self, UringApiCompletion *target
                                       target);
     }
     URING_API_END_RING_LOCK();
+    if (result < 0) {
+        (void)ring_raise_oserror();
+    }
     return result;
 }
 
@@ -226,6 +232,9 @@ int try_direct_close_nowait(UringApiRing *self, int fd, int abortive) {
         }
     }
     URING_API_END_RING_LOCK();
+    if (result < 0) {
+        (void)ring_raise_oserror();
+    }
     return result;
 }
 
@@ -250,6 +259,9 @@ int try_direct_shutdown_nowait(UringApiRing *self, int fd, int how) {
                                       fd, prep_shutdown_sqe, &prep);
     }
     URING_API_END_RING_LOCK();
+    if (result < 0) {
+        (void)ring_raise_oserror();
+    }
     return result;
 }
 
@@ -769,6 +781,9 @@ int UringApiRing_prepare_impl(UringApiRing *self, PyObject *completions, int *pr
     Py_XDECREF(seq);
     if (prepared_out) {
         *prepared_out = prepared;
+    }
+    if (failed) {
+        (void)ring_raise_oserror();
     }
     return failed ? -1 : 0;
 }

@@ -88,6 +88,9 @@ static int send_all_release_active(UringApiRing *self, UringApiCompletion *compl
         Py_DECREF(dropped[i]);
     }
     PyMem_Free(dropped);
+    if (failed) {
+        (void)ring_raise_oserror();
+    }
     return failed ? -1 : 0;
 }
 
@@ -137,6 +140,9 @@ static int send_all_try_next_leg(UringApiRing *self, UringApiCompletion *complet
     URING_API_BEGIN_RING_LOCK(self);
     rc = prepare_one_constructed_ex(self, completion, 0, 1, NULL);
     URING_API_END_RING_LOCK();
+    if (rc < 0) {
+        (void)ring_raise_oserror();
+    }
     if (rc > 0) {
         return 1;
     }

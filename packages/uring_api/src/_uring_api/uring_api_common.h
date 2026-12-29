@@ -43,7 +43,9 @@ typedef int (*UringApiSqCallback)(PyObject *ring, PyObject *completion);
  * GIL build from 3.13 the macro is a no-op, and on a free-threaded build
  * detach suspends the section. The mutex is not recursive. Do not
  * GC-allocate or drop the last BufView or BufGroup reference while it is
- * held: that teardown takes ring_mu again. Lock order is ring_mu, then
+ * held: that teardown takes ring_mu again. Do not call PyErr_SetFromErrno
+ * while it is held: that helper can run cyclic GC. Record the errno and
+ * raise after the mutex is dropped. Lock order is ring_mu, then
  * completion_mu. BufView takes its own object critical section first,
  * then ring_mu. */
 static inline void uring_api_ring_mu_lock(pthread_mutex_t *mu) {

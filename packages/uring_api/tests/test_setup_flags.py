@@ -1,4 +1,5 @@
 import errno
+import gc
 import os
 import socket
 import threading
@@ -549,4 +550,32 @@ def test_reinit_does_not_deadlock_a_contended_ring_lock():
         ring.close()
     assert thread.is_alive() is False
     assert errors == []
+
+
+def test_failed_reinit_does_not_deadlock_when_gc_recycles_a_view():
+    """A failed re-init must raise OSError after ring_mu is dropped.
+
+    PyErr_SetFromErrno can run cyclic GC. Recycle of a collected BufView
+    takes that mutex, so raising while it is held deadlocks the same thread.
+    """
+
+    require_uring()
+    gc.collect()
+    previous = gc.get_threshold()
+    gc.set_threshold(1)
+    try:
+        for _ in range(20):
+            ring = uring_api.Ring(entries=8, flags=0)
+            buf_group = ring.create_buf_group(16, 4)
+            view = ring.create_buf_view(buf_group, 0, 1)
+            cycle: list[object] = [view]
+            cycle.append(cycle)
+            del view
+            del cycle
+            with pytest.raises(OSError):
+                ring.__init__(entries=8, flags=1 << 31)
+            gc.collect()
+            ring.close()
+    finally:
+        gc.set_threshold(*previous)
 

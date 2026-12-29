@@ -120,7 +120,9 @@ C path.
   `Py_BEGIN_ALLOW_THREADS`. A contended acquire drops the GIL: the holder
   may already have dropped it while keeping the mutex. The mutex is not
   recursive. Do not GC-allocate or drop the last `BufView` or `BufGroup`
-  reference while it is held.
+  reference while it is held. Do not call `PyErr_SetFromErrno` while it
+  is held: that helper can run cyclic GC. Record the errno and raise
+  after the mutex is dropped.
 - `completion_mu` guards `pending_count`, `aux_refcount`, `user_data`, and
   the callback word. `cqe_mu` guards the copy queue and the unique waiter.
 - Lock order is `ring_mu`, then `completion_mu`. Drop `completion_mu`

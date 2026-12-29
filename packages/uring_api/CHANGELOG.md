@@ -209,6 +209,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ``ring_mu`` is not held across ``PyErr_SetFromErrno``. On CPython
+  3.10 and 3.11 that helper can run cyclic GC, and a collected
+  ``BufView`` or ``BufGroup`` takes the same non-recursive mutex.
+  Init, submit, prepare, and buf-ring setup record the errno under
+  the mutex and raise ``OSError`` after it is dropped.
 - ``BufView`` recycle and ``BufGroup`` teardown recheck the buf-ring
   mapping after they acquire ``ring_mu``. A contended acquire drops the
   GIL, so ``Ring.close()`` or re-init can unmap that mapping during the

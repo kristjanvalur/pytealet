@@ -223,8 +223,7 @@ static int UringApiBufGroup_register(UringApiBufGroup *self) {
             return -1;
         }
         self->group_id = 0;
-        errno = errnum;
-        PyErr_SetFromErrno(PyExc_OSError);
+        ring_note_oserror(errnum);
         return -1;
     }
 
@@ -296,6 +295,7 @@ PyObject *UringApiBufGroup_create(UringApiRing *ring, unsigned int buffer_size, 
     URING_API_END_RING_LOCK();
 
     if (failed) {
+        (void)ring_raise_oserror();
         Py_DECREF(self);
         return NULL;
     }

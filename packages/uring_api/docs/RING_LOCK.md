@@ -17,6 +17,8 @@ it, and a later re-init can set `initialized` again while the old
 mapping is already gone. `ring_mu` is not recursive.
 A hold must not allocate a GC object or drop the last reference of a
 `BufView` or `BufGroup`: that teardown takes `ring_mu` again.
+`PyErr_SetFromErrno` can run cyclic GC as well, so an `OSError` errno
+is recorded under the mutex and raised after it is dropped.
 
 ## Why the ring lock is a pthread mutex
 

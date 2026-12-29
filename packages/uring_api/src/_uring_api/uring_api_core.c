@@ -5,6 +5,7 @@
 #include "uring_api_core.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -12,6 +13,37 @@
 
 /* if SQPOLL never frees a slot (poller stuck/dead), fail rather than hang forever */
 #define URING_API_SQE_WAIT_TIMEOUT_SEC 5
+
+/* one pending OSError errno per thread. ring_mu serialises the failure,
+ * but the raise happens after unlock, so the value cannot live on the ring. */
+static _Thread_local int ring_pending_oserror;
+
+void ring_note_oserror(int errnum) {
+    assert(errnum > 0);
+    assert(ring_pending_oserror == 0);
+    ring_pending_oserror = errnum;
+}
+
+int ring_raise_oserror(void) {
+    int errnum = ring_pending_oserror;
+
+    if (errnum == 0) {
+        return 0;
+    }
+    ring_pending_oserror = 0;
+    errno = errnum;
+    PyErr_SetFromErrno(PyExc_OSError);
+    return -1;
+}
+
+void ring_clear_oserror(void) { ring_pending_oserror = 0; }
+
+static int clock_errno(void) {
+    int errnum = errno;
+
+    return errnum != 0 ? errnum : EIO;
+}
+
 /* sleep when sqring_wait cannot block: unsupported (EINVAL), or any slot is
  * already free so a multi-slot wait would return immediately. */
 #define URING_API_SQE_WAIT_BACKOFF_US 1000
@@ -362,9 +394,7 @@ int ring_flush_pending(UringApiRing *self, int *submitted_out) {
     ret = io_uring_submit(&self->ring);
 
     if (ret < 0) {
-        int errnum = normalize_ret_errno(ret);
-        errno = errnum;
-        PyErr_SetFromErrno(PyExc_OSError);
+        ring_note_oserror(normalize_ret_errno(ret));
         return -1;
     }
     if (sqpoll) {
@@ -454,14 +484,14 @@ int ring_sqpoll_drain_published(UringApiRing *self) {
         if (deadline_ms < 0) {
             now_ms = monotonic_ms();
             if (now_ms < 0) {
-                PyErr_SetFromErrno(PyExc_OSError);
+                ring_note_oserror(clock_errno());
                 return -1;
             }
             deadline_ms = now_ms + (int64_t)URING_API_SQE_WAIT_TIMEOUT_SEC * 1000;
         } else {
             now_ms = monotonic_ms();
             if (now_ms < 0) {
-                PyErr_SetFromErrno(PyExc_OSError);
+                ring_note_oserror(clock_errno());
                 return -1;
             }
             if (now_ms >= deadline_ms) {
@@ -555,14 +585,14 @@ int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out) {
         if (wait_deadline_ms < 0) {
             now_ms = monotonic_ms();
             if (now_ms < 0) {
-                PyErr_SetFromErrno(PyExc_OSError);
+                ring_note_oserror(clock_errno());
                 return -1;
             }
             wait_deadline_ms = now_ms + (int64_t)URING_API_SQE_WAIT_TIMEOUT_SEC * 1000;
         } else {
             now_ms = monotonic_ms();
             if (now_ms < 0) {
-                PyErr_SetFromErrno(PyExc_OSError);
+                ring_note_oserror(clock_errno());
                 return -1;
             }
             if (now_ms >= wait_deadline_ms) {
@@ -596,8 +626,7 @@ int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out) {
                 Py_END_ALLOW_THREADS;
                 continue;
             }
-            errno = errnum;
-            PyErr_SetFromErrno(PyExc_OSError);
+            ring_note_oserror(errnum);
             return -1;
         }
     }

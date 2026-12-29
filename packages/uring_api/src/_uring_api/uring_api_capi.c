@@ -284,6 +284,7 @@ int UringApiCapi_RingSubmit(PyObject *ring, int *submitted) {
     }
     URING_API_END_RING_LOCK();
     if (failed) {
+        (void)ring_raise_oserror();
         return -1;
     }
     if (submitted) {

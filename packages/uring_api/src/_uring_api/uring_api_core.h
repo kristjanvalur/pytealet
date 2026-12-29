@@ -119,7 +119,15 @@ void ring_pending_inc(UringApiRing *self);
 void ring_pending_dec(UringApiRing *self);
 unsigned int ring_pending_count(UringApiRing *self);
 int ring_check_open(UringApiRing *self);
-/* Flush pending SQEs. Allows zero submitted. Returns 0 or -1 with exception.
+/* Record an OSError errno while ring_mu is held. PyErr_SetFromErrno can
+ * run cyclic GC, and a collected BufView or BufGroup takes ring_mu again.
+ * Raise or clear the recorded errno after dropping the mutex. */
+void ring_note_oserror(int errnum);
+int ring_raise_oserror(void);
+void ring_clear_oserror(void);
+/* Flush pending SQEs. Allows zero submitted. Returns 0 or -1.
+ * An OSError errno is recorded for the caller to raise after ring_mu
+ * is dropped. Other failures set the exception under the mutex.
  * When submitted_out is non-NULL, adds the batch. A normal ring adds
  * io_uring_submit's return (unsubmitted SQEs). SQPOLL always calls
  * io_uring_submit and adds how far sqe_tail was ahead of liburing's
@@ -131,8 +139,9 @@ unsigned ring_sq_to_publish(UringApiRing *self);
 /* SQPOLL: wait until the kernel thread has consumed the tail liburing
  * already published. does not call io_uring_submit, so an unpublished
  * tail is left for queue_exit to drop. caller holds ring_mu.
- * non-SQPOLL returns 0. 0 when the published tail is consumed. -1 with
- * an exception if the clock fails or the poller does not catch up. */
+ * non-SQPOLL returns 0. 0 when the published tail is consumed. -1 if
+ * the clock fails or the poller does not catch up. A clock OSError is
+ * recorded for the caller to raise after ring_mu is dropped. */
 int ring_sqpoll_drain_published(UringApiRing *self);
 /* Copy Ring.stats() counters. cqe may be a completion ahead of the rest. */
 void ring_read_stats(UringApiRing *self, UringApiRingStats *out);
@@ -146,13 +155,14 @@ void ring_set_sqe_slot_stuck_error(void);
 /* Room for need free SQ slots. Does not take one, so a two-slot op cannot
  * be left holding the first. 1: the slots are free. -1: the too-small-ring
  * RuntimeError, the stuck RuntimeError, a flush OSError, or the SQPOLL
- * wait error. A full SQ enters. io_uring_sqring_wait runs only when the
- * SQ is completely full. A partly full queue sleeps until need slots are
- * free. Caller holds ring_mu. */
+ * wait error. An OSError errno is recorded for the caller to raise after
+ * ring_mu is dropped. A full SQ enters. io_uring_sqring_wait runs only
+ * when the SQ is completely full. A partly full queue sleeps until need
+ * slots are free. Caller holds ring_mu. */
 int sq_prepare_room(UringApiRing *self, unsigned int need, int *submitted_out);
 /* Room for one slot, then io_uring_get_sqe. A full SQ enters.
- * 1: *sqe_out set. -1: error, including OSError from an enter the kernel
- * rejected, and the stuck RuntimeError. */
+ * 1: *sqe_out set. -1: error, including a recorded OSError from an enter
+ * the kernel rejected, and the stuck RuntimeError. */
 int get_sqe_try(UringApiRing *self, int *submitted_out, struct io_uring_sqe **sqe_out);
 
 #endif

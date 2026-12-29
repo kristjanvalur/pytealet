@@ -201,9 +201,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         Py_END_ALLOW_THREADS;
 
         if (ret < 0) {
-            int errnum = normalize_ret_errno(ret);
-            errno = errnum;
-            PyErr_SetFromErrno(PyExc_OSError);
+            ring_note_oserror(normalize_ret_errno(ret));
             failed = 1;
         } else {
             self->initialized = true;
@@ -212,6 +210,9 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         }
     }
     URING_API_END_RING_LOCK();
+    if (failed) {
+        (void)ring_raise_oserror();
+    }
 
     return failed ? -1 : 0;
 }
@@ -228,6 +229,7 @@ void UringApiRing_dealloc(UringApiRing *self) {
             /* best effort. dealloc cannot report a stuck poller, and the
              * ring must still be unmapped. */
             if (ring_sqpoll_drain_published(self) < 0) {
+                ring_clear_oserror();
                 PyErr_Clear();
             }
             io_uring_queue_exit(&self->ring);
@@ -291,6 +293,7 @@ PyObject *UringApiRing_close(UringApiRing *self, PyObject *Py_UNUSED(ignored)) {
     }
     URING_API_END_RING_LOCK();
     if (failed) {
+        (void)ring_raise_oserror();
         return NULL;
     }
     Py_RETURN_NONE;
@@ -542,6 +545,7 @@ PyObject *UringApiRing_submit(UringApiRing *self, PyObject *Py_UNUSED(ignored)) 
     URING_API_END_RING_LOCK();
 
     if (failed) {
+        (void)ring_raise_oserror();
         return NULL;
     }
     return PyLong_FromLong(submitted);

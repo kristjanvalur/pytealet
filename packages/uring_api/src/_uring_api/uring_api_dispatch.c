@@ -277,11 +277,13 @@ static void submit_wake_nop(UringApiRing *self) {
         /* a full SQ enters to take the slot. a shortfall or a
          * submit error skips the NOP. */
         if (get_sqe_try(self, NULL, &sqe) != 1) {
+            ring_clear_oserror();
             PyErr_Clear();
         } else {
             io_uring_prep_nop(sqe);
             io_uring_sqe_set_data64(sqe, URING_API_WAKE_USER_DATA);
             if (ring_flush_pending(self, NULL) < 0) {
+                ring_clear_oserror();
                 PyErr_Clear();
             }
         }
@@ -1419,6 +1421,9 @@ static int service_publish(UringApiRing *self) {
     }
     ring_submit_kind_pop(self, saved_kind);
     URING_API_END_RING_LOCK();
+    if (ret < 0) {
+        (void)ring_raise_oserror();
+    }
     return ret;
 }
 
@@ -1445,6 +1450,9 @@ static int publish_sqpoll_after_callback(UringApiRing *self) {
     }
     ring_submit_kind_pop(self, saved_kind);
     URING_API_END_RING_LOCK();
+    if (ret < 0) {
+        (void)ring_raise_oserror();
+    }
     return ret;
 }
 

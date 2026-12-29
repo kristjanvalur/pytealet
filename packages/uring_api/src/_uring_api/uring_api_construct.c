@@ -541,6 +541,7 @@ static PyObject *prepare_after_construct(UringApiRing *self, PyObject *completio
     }
     URING_API_END_RING_LOCK();
     if (failed) {
+        (void)ring_raise_oserror();
         Py_DECREF(completion);
         return NULL;
     }
