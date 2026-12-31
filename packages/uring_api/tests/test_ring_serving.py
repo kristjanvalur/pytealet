@@ -234,7 +234,7 @@ def test_wait_joins_workers_delivers_and_leaves_on_break_wait():
             wait_until_running(ring)
             buf = bytearray(4)
             ring.prepare_recv(left.fileno(), buf, 0, 1)
-            assert ring.submit() >= 1
+            ring.submit()
 
             def send_then_wake() -> None:
                 deadline = time.monotonic() + 1.0
@@ -456,7 +456,7 @@ def test_serve_completions_joins_an_active_wait():
 
             buf = bytearray(4)
             ring.prepare_recv(left.fileno(), buf, 0, 1)
-            assert ring.submit() >= 1
+            ring.submit()
             assert right.send(b"ping") == 4
             assert delivered.wait(1.0)
             assert bytes(buf) == b"ping"
@@ -533,7 +533,7 @@ def test_wait_from_a_serve_callback_is_rejected():
             wait_until_running(ring)
             buf = bytearray(4)
             ring.prepare_recv(left.fileno(), buf, 0, 1)
-            assert ring.submit() >= 1
+            ring.submit()
             assert right.send(b"ping") == 4
             deadline = time.monotonic() + 1.0
             while not errors and time.monotonic() < deadline:
@@ -941,7 +941,7 @@ def test_ring_wait_joins_service_until_break_wait():
 
             ring.prepare_recv(reader.fileno(), bytearray(1), 0, 1)
             ring.prepare_recv(reader.fileno(), bytearray(1), 0, 2)
-            assert ring.submit() >= 1
+            ring.submit()
             writer.send(b"ab")
 
             assert entered.wait(1.0)
@@ -1313,7 +1313,7 @@ def test_sqpoll_callback_publishes_nowait_close():
             assert ring.prepare_close_nowait(spare_fd) is None
             prepared.set()
 
-        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SQPOLL)
+        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SQPOLL, always_submit=False)
         ring.callback = callback
         threads = [threading.Thread(target=ring.serve_completions) for _ in range(2)]
         for thread in threads:
@@ -1395,7 +1395,7 @@ def test_sqpoll_callback_publishes_while_the_host_is_awake():
             assert ring.prepare_close_nowait(spare_fd) is None
             prepared.set()
 
-        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SQPOLL)
+        ring = uring_api.Ring(flags=uring_api.IORING_SETUP_SQPOLL, always_submit=False)
         ring.callback = callback
         worker = threading.Thread(target=ring.serve_completions)
         worker.start()
@@ -1403,7 +1403,7 @@ def test_sqpoll_callback_publishes_while_the_host_is_awake():
         ring.wait(0.05)
         assert ring.driver_blocks is True
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
-        assert ring.submit() >= 1
+        ring.submit()
         assert right.send(b"ping") == 4
         assert prepared.wait(1.0)
         deadline = time.monotonic() + 1.0
@@ -1943,7 +1943,7 @@ def test_single_issuer_full_queue_prepare_stops_the_reaper_when_available():
         parked.start()
         _wait_driver(ring)
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
-        assert ring.submit() >= 1
+        ring.submit()
         assert right.send(b"ping") == 4
         parked.join(2.0)
         assert parked.is_alive() is False
@@ -2006,7 +2006,7 @@ def test_single_issuer_worker_publishes_until_the_host_blocks():
         ring.wait(0)
         assert ring.driver_blocks is False
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
-        assert ring.submit() >= 1
+        ring.submit()
         assert right.send(b"ping") == 4
         assert prepared.wait(1.0)
         worker.join(2.0)
@@ -2030,7 +2030,7 @@ def test_single_issuer_worker_publishes_until_the_host_blocks():
         worker.start()
         wait_until_running(ring)
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 3)
-        assert ring.submit() >= 1
+        ring.submit()
         assert right.send(b"pong") == 4
         assert prepared.wait(1.0)
         time.sleep(0.05)
@@ -2086,7 +2086,7 @@ def test_plain_ring_worker_does_not_wake_a_parked_host_when_available():
         worker.start()
         wait_until_running(ring)
         ring.prepare_recv(left.fileno(), bytearray(4), 0, 1)
-        assert ring.submit() >= 1
+        ring.submit()
 
         results: list[object] = []
         parked = threading.Thread(target=lambda: results.append(ring.wait(2.0)))

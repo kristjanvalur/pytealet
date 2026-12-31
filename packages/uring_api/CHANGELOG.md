@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wakes the host park. A silent-only burst does not count. The
   default stays false, so a callback that returns still leaves
   ``wait()`` parked.
+- ``Ring`` publishes the unpublished tail after each SQE fill when
+  ``always_submit`` is on. Omit the keyword and an SQPOLL ring turns
+  it on, because that publish is a tail store. A plain ring leaves it
+  off. Pass ``always_submit=False`` to keep lazy publish on SQPOLL.
+  ``prepare()`` then leaves the SQE unpublished until ``submit()``,
+  ``wait()``, ``poll()``, a full queue, a callback return, or a sleep
+  on the floor.
 - ``prepare_*`` methods take a per-completion callback.
   ``callback=False`` is skip-all: no callback runs, and the method
   still returns the ``Completion``. ``construct_*`` stays cargo-only:
@@ -129,6 +136,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   thread finishes a user-visible burst, the ring issues the
   ``break_wait()`` leave internally. ``wait()`` returns, and a worker
   delivery wakes a parked host. ``poll()`` is unchanged.
+- ``Ring`` accepts ``always_submit``. Omit it, or pass ``None``, and
+  the value follows SQPOLL: true when that setup bit is set, false
+  otherwise. After an SQE is filled, the ring publishes the
+  unpublished tail. An explicit false keeps lazy publish on SQPOLL.
+  An explicit true publishes after each fill on either ring. A parked
+  conflict-FIFO op is published when a later copy fills it.
+  ``ring.always_submit`` reads the resolved value. Assigning
+  ``ring.always_submit`` raises ``AttributeError``.
 - The kernel waiter peeks every completion already sitting in the
   completion queue, copies each one, and every participant then pulls
   a copy and runs the callback. A lone ``wait()`` uses that same queue.

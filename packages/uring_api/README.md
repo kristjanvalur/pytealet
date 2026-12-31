@@ -230,8 +230,12 @@ enters to take the op.
 `ring.submit()`, when `wait()` or `poll()` publishes, when a
 `serve_completions()` sleep publishes, when a callback returns on an
 `IORING_SETUP_SQPOLL` ring, or when `prepare` hits a full submission
-queue. An empty SQPOLL callback return does not enter. A plain ring does
-not publish from the callback. `ring.submit()` returns how many SQEs that
+queue. When `always_submit` is on, filling an SQE publishes that tail
+as well. The keyword is omitted by default: an SQPOLL ring turns it
+on, because the publish is a tail store, and a plain ring leaves it
+off. Pass `always_submit=False` to keep lazy publish on SQPOLL. An
+empty SQPOLL callback return does not enter. A plain ring does not
+publish from the callback. `ring.submit()` returns how many SQEs that
 publish copied. `wait()` and `poll()` publish the unpublished tail. One
 enter submits the whole unpublished tail, so
 a send-all next leg or a conflict-FIFO copy goes out with any application
@@ -726,8 +730,11 @@ published nothing. `submit()` and `submit_*_sqes` count the SQEs that copy
 handed over. They do not count SQEs the poller has not issued yet. A free
 slot is a different question: the slot stays occupied until the poller
 consumes it, so a full queue
-still waits on the kernel head. `prepare` on
-its own still leaves the SQE invisible until one of those publishes.
+still waits on the kernel head. `prepare` on its own leaves the SQE
+invisible until one of those publishes when `always_submit` is off.
+The default `Ring()` is SQPOLL, so omitted `always_submit` is on and
+that fill publishes immediately. Pass `always_submit=False` to keep
+the SQE unpublished until a later publish.
 `close()` then waits until the poller has consumed SQEs already
 published, and only then unmaps the ring. Unpublished SQEs are still
 dropped. A stuck poller raises `RuntimeError` and leaves the ring open.
@@ -926,6 +933,17 @@ A host that wants `wait()` to return after completions, such as an
 asyncio proactor, can set the flag and leave `break_wait()` out of the
 callbacks.
 
+`always_submit` is fixed when the ring is created. Omit it, or pass
+`None`, and the value follows SQPOLL: true when that setup bit is set,
+false otherwise. When it is true, filling an SQE also publishes the
+unpublished tail. On SQPOLL that publish is a tail store. On a plain
+ring it is an enter, so the default stays off there. Pass
+`always_submit=False` to keep lazy publish on SQPOLL, or
+`always_submit=True` to publish after each fill on a plain ring.
+`ring.always_submit` reads the resolved value. A parked conflict-FIFO
+op is not filled yet, so it stays unpublished until a later copy.
+Assigning `ring.always_submit` raises `AttributeError`.
+
 An enter the kernel rejects is `OSError` on that worker. `poll()`
 publishes the unpublished tail. Which sleep publishes is
 [Auto-submit](docs/AUTO_SUBMIT.md).
@@ -1058,8 +1076,10 @@ The capsule currently exposes:
     visibility;
 - `probe(entries, flags)`, which returns a new reference to the same flat
     availability and capability dictionary as `_uring_api.probe()`;
-- `ring_new()`, lifecycle helpers, metadata helpers, `ring_construct_*()` for
-    every waitable op, `statx_st_size()`, `ring_prepare()`,
+- `ring_new()` (omits `always_submit`, so an SQPOLL ring publishes after
+    each fill and a plain ring stays lazy), lifecycle helpers, metadata
+    helpers, `ring_construct_*()` for every waitable op, `statx_st_size()`,
+    `ring_prepare()`,
     `completion_prepared()`, `completion_arm_link_timeout()` (any completion,
     before `ring_prepare`; `prepare` links the timeout SQE; `send_all`
     reapplies that same relative timeout on each leg, not as a drain deadline;

@@ -397,6 +397,16 @@ int ring_flush_pending(UringApiRing *self, int *submitted_out) {
     return 0;
 }
 
+int ring_flush_if_always_submit(UringApiRing *self, int *submitted_out) {
+    if (!self->always_submit) {
+        return 0;
+    }
+    if (ring_sq_to_publish(self) == 0) {
+        return 0;
+    }
+    return ring_flush_pending(self, submitted_out);
+}
+
 void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {
     URING_API_BEGIN_RING_LOCK(self);
     out->sqe = self->stats.sqe;

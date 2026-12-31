@@ -13,6 +13,7 @@ and `break_wait_from_other_thread` live in `helpers.py`.
 - `test_ring_lifecycle.py`: ring create/close, `pending_count`, and invalid-parameter handling
 - `test_ring_stats.py`: `Ring.stats()` SQ/CQ and submit-path counters
 - `test_lazy_submit.py`: `submit()` and a full submission queue entering to take a slot
+- `test_always_submit.py`: omitted `always_submit` follows SQPOLL, and a filled SQE publishes without `submit()` when the flag is on
 - `test_ring_socket.py`: socket/datagram send/recv, accept, connect, cancel, shutdown, close
 - `test_ring_poll.py`: poll, multishot poll, and poll remove
 - `test_ring_cq_ready.py`: `Ring.poll()` leaves a queued copy for a later `wait()`

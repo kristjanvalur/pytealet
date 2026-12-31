@@ -489,7 +489,7 @@ def test_conflict_park_ref_drops_when_the_send_completes():
         first = ring.prepare_send_all(writer.fileno(), b"hello", 0, first_marker)
         parked = ring.prepare_send(writer.fileno(), b"!", 0, parked_marker)
         assert parked.prepared is False
-        assert ring.submit() >= 1
+        ring.submit()
         got = bytearray()
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and (first.result is None or parked.result is None):

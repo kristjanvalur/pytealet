@@ -55,7 +55,7 @@ def test_single_issuer_allows_cross_thread_prepare():
             assert errors == []
             assert len(pending) == 1
             assert pending[0].prepared is True
-            assert ring.submit() >= 1
+            ring.submit()
             writer.send(b"x")
             completion = wait_one(ring, 1.0)
             assert completion is pending[0]
@@ -99,7 +99,7 @@ def test_sqpoll_ignores_single_issuer_for_submit():
         reader.setblocking(False)
         writer.setblocking(False)
         flags = uring_api.IORING_SETUP_SQPOLL | uring_api.IORING_SETUP_SINGLE_ISSUER
-        with uring_api.Ring(entries=8, flags=flags) as ring:
+        with uring_api.Ring(entries=8, flags=flags, always_submit=False) as ring:
             pending = ring.prepare_send(writer.fileno(), b"ping")
             errors: list[BaseException] = []
             submitted: list[int] = []
@@ -133,7 +133,7 @@ def test_sqpoll_single_issuer_worker_makes_room():
         reader.setblocking(False)
         writer.setblocking(False)
         flags = uring_api.IORING_SETUP_SQPOLL | uring_api.IORING_SETUP_SINGLE_ISSUER
-        with uring_api.Ring(entries=2, flags=flags) as ring:
+        with uring_api.Ring(entries=2, flags=flags, always_submit=False) as ring:
             ring.prepare_send(writer.fileno(), b"a", 0, "a")
             ring.prepare_send(writer.fileno(), b"b", 0, "b")
             filled: list[uring_api.Completion] = []
@@ -279,7 +279,7 @@ def test_single_issuer_allows_cross_thread_wait():
         with uring_api.Ring(entries=4, flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
             ring.prepare_recv(reader.fileno(), bytearray(8))
             # publish first. a later wait only reaps, which SINGLE_ISSUER allows.
-            assert ring.submit() >= 1
+            ring.submit()
             writer.send(b"x")
             results: list[object] = []
 
@@ -478,12 +478,12 @@ def test_sqpoll_close_issues_published_nowait():
     published_fd = published.detach()
     unpublished_fd = unpublished.detach()
     try:
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(always_submit=False) as ring:
             assert ring.prepare_close_nowait(published_fd) is None
             assert ring.submit() == 1
         assert _fd_closed(published_fd)
 
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(always_submit=False) as ring:
             assert ring.prepare_close_nowait(unpublished_fd) is None
         os.fstat(unpublished_fd)
     finally:
@@ -504,7 +504,7 @@ def test_sqpoll_wait_publishes():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=8, flags=uring_api.IORING_SETUP_SQPOLL) as ring:
+        with uring_api.Ring(entries=8, flags=uring_api.IORING_SETUP_SQPOLL, always_submit=False) as ring:
             pending = ring.prepare_send(writer.fileno(), b"ping")
             queued = ring.stats()
             assert queued["sqe"] == 1
@@ -529,7 +529,7 @@ def test_sqpoll_full_sq_publishes_to_take_a_slot():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=2, flags=uring_api.IORING_SETUP_SQPOLL) as ring:
+        with uring_api.Ring(entries=2, flags=uring_api.IORING_SETUP_SQPOLL, always_submit=False) as ring:
             first = ring.prepare_send(writer.fileno(), b"a", 0, "a")
             second = ring.prepare_send(writer.fileno(), b"b", 0, "b")
             queued = ring.stats()

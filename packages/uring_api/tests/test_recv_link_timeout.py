@@ -188,7 +188,7 @@ def test_skip_all_timeout_outlives_the_completion():
     reader, writer = socket.socketpair()
     try:
         fd = os.dup(writer.fileno())
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(always_submit=False) as ring:
             completion = ring.construct_close(fd)
             completion.skip_all = True
             completion.timeout = 1.0
@@ -222,7 +222,7 @@ def test_recv_link_timeout_reserves_two_sq_slots():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=8) as ring:
+        with uring_api.Ring(entries=8, always_submit=False) as ring:
             assert ring.sq_entries >= 2
             filled = ring.sq_entries - 1
             for _ in range(filled):

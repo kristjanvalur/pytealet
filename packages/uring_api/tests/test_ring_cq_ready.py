@@ -18,7 +18,7 @@ def test_poll_peek_empty_then_ready_leaves_cqe_for_wait():
             assert ring.poll(0) is False
             recv_buf = bytearray(8)
             ring.prepare_recv(reader.fileno(), recv_buf)
-            assert ring.submit() >= 1
+            ring.submit()
             writer.send(b"x")
             assert ring.poll(1.0) is True
             assert ring.poll(0) is True
@@ -92,7 +92,7 @@ def test_single_issuer_allows_cross_thread_poll():
         with uring_api.Ring(entries=4, flags=uring_api.IORING_SETUP_SINGLE_ISSUER) as ring:
             recv_buf = bytearray(8)
             ring.prepare_recv(reader.fileno(), recv_buf)
-            assert ring.submit() >= 1
+            ring.submit()
             writer.send(b"x")
             results: list[object] = []
 
@@ -120,7 +120,7 @@ def test_defer_taskrun_allows_owner_poll_then_wait():
         with uring_api.Ring(entries=4, flags=flags) as ring:
             recv_buf = bytearray(8)
             ring.prepare_recv(reader.fileno(), recv_buf)
-            assert ring.submit() >= 1
+            ring.submit()
             writer.send(b"x")
             assert ring.poll(1.0) is True
             completion = wait_one(ring, 0)

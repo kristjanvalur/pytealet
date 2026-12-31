@@ -2,8 +2,16 @@
 
 `prepare()` fills a free submission-queue slot and does not enter. The
 kernel sees that work when something publishes the unpublished tail.
-There is no switch for that. A full queue always enters so the new SQE
-can be filled.
+When `always_submit` is on, that publish happens after each fill. The
+keyword is omitted by default. An SQPOLL ring then turns it on, because
+the publish is a tail store. A plain ring leaves it off, because that
+publish is an enter. Pass `always_submit=False` to keep lazy publish on
+SQPOLL, or `always_submit=True` to publish after each fill on either
+ring. `ring.always_submit` reads the resolved value. Defaulting the
+flag off on SQPOLL left an SQE filled while no callback was returning
+unpublished until `submit()`, `wait()`, `poll()`, a full queue, or a
+sleep. Defaulting it on for a plain ring paid an enter per fill. A
+full queue always enters so the new SQE can be filled.
 
 `Ring.submit()` publishes the unpublished tail. An enter the kernel
 rejects is `OSError`.
@@ -65,9 +73,10 @@ covers the whole tail.
 A plain ring does not do this. That enter is a syscall, so it stays on
 the sleep that lands on the floor. On an SQPOLL ring the same return
 publishes every SQE already in the tail, including one another thread
-filled outside the callback. An SQE filled while no callback is
-returning still waits for `submit()`, `wait()`, `poll()`, a full
-queue, or that sleep.
+filled outside the callback. With the default `always_submit` on an
+SQPOLL ring, an SQE filled while no callback is returning is already
+published. Pass `always_submit=False` and that SQE waits for
+`submit()`, `wait()`, `poll()`, a full queue, or that sleep.
 
 ## The awake count
 

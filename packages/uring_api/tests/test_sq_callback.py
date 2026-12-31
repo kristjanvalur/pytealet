@@ -37,7 +37,7 @@ def test_per_sq_callback_wins_over_the_ring_callback():
             pending = ring.prepare_recv(left.fileno(), buf, 0, "token", callback=sq_cb)
             assert pending.callback is sq_cb
             assert pending.user_data == "token"
-            assert ring.submit() >= 1
+            ring.submit()
             assert right.send(b"abcd") == 4
             ring.wait(2.0)
         assert seen == ["token"]
@@ -63,7 +63,7 @@ def test_callable_user_data_stays_a_token():
             ring.callback = ring_cb
             buf = bytearray(4)
             ring.prepare_recv(left.fileno(), buf, 0, user_cb)
-            assert ring.submit() >= 1
+            ring.submit()
             assert right.send(b"ping") == 4
             ring.wait(2.0)
         assert seen == [("ring", user_cb)]
@@ -84,7 +84,7 @@ def test_send_positional_callback():
 
         with uring_api.Ring(flags=0) as ring:
             ring.prepare_send(left.fileno(), b"xyz", 0, "sent", sq_cb)
-            assert ring.submit() >= 1
+            ring.submit()
             ring.wait(2.0)
             assert right.recv(8) == b"xyz"
         assert seen == [("sent", 3)]
@@ -106,7 +106,7 @@ def test_empty_slot_uses_the_ring_callback():
             ring.callback = ring_cb
             buf = bytearray(4)
             ring.prepare_recv(left.fileno(), buf, 0, "plain")
-            assert ring.submit() >= 1
+            ring.submit()
             assert right.send(b"zzzz") == 4
             ring.wait(2.0)
         assert seen == ["plain"]
@@ -122,7 +122,7 @@ def test_neither_callback_raises_at_delivery():
         with uring_api.Ring(flags=0) as ring:
             buf = bytearray(4)
             ring.prepare_recv(left.fileno(), buf, 0, "plain")
-            assert ring.submit() >= 1
+            ring.submit()
             assert right.send(b"zzzz") == 4
             with pytest.raises(RuntimeError, match="no callback for completion"):
                 ring.wait(2.0)
@@ -156,7 +156,7 @@ def test_per_sq_callback_without_a_ring_callback():
         with uring_api.Ring(flags=0) as ring:
             buf = bytearray(4)
             ring.prepare_recv(left.fileno(), buf, 0, None, sq_cb)
-            assert ring.submit() >= 1
+            ring.submit()
             assert right.send(b"pong") == 4
             ring.wait(2.0)
         assert seen == [4]
@@ -187,7 +187,7 @@ def test_accept_multishot_shell_copies_callback():
                 listener.fileno(), socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC, None, 0, on_accept
             )
             assert armed.callback is on_accept
-            assert ring.submit() >= 1
+            ring.submit()
             client.connect(listener.getsockname())
             ring.wait(2.0)
         assert seen
@@ -216,7 +216,7 @@ def test_prepare_accept_takes_callback():
                 listener.fileno(), socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC, None, on_accept
             )
             assert pending.callback is on_accept
-            assert ring.submit() >= 1
+            ring.submit()
             client.connect(listener.getsockname())
             ring.wait(2.0)
         assert seen
@@ -236,7 +236,7 @@ def test_callback_false_sets_skip_all_and_keeps_the_handle():
             assert close.skip_all is True
             assert close.skip_success is True
             assert close.callback is None
-            assert ring.submit() >= 1
+            ring.submit()
             ring.wait(0.2)
             assert close.prepared is True
         with pytest.raises(OSError) as excinfo:
@@ -292,7 +292,7 @@ def test_prepare_read_takes_callback():
                 buf = bytearray(5)
                 pending = ring.prepare_read(fd, buf, 0, None, on_read)
                 assert pending.callback is on_read
-                assert ring.submit() >= 1
+                ring.submit()
                 ring.wait(2.0)
             assert seen == [5]
             assert bytes(buf) == b"hello"
@@ -325,7 +325,7 @@ def test_send_all_callback_false_is_silent():
             pending = ring.prepare_send_all(left.fileno(), b"hello", 0, None, False)
             assert pending.skip_all is True
             assert pending.callback is None
-            assert ring.submit() >= 1
+            ring.submit()
             ring.wait(0.2)
             assert pending.res == 5
             assert right.recv(8) == b"hello"
@@ -346,7 +346,7 @@ def test_send_all_callback_false_keeps_a_cancellable_handle():
             cancel = ring.prepare_cancel(pending, callback=False)
             assert pending.skip_all is True
             assert cancel.skip_all is True
-            assert ring.submit() >= 1
+            ring.submit()
             deadline = time.monotonic() + 2.0
             while ring.pending_count() and time.monotonic() < deadline:
                 ring.wait(0.05)

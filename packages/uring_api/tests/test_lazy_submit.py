@@ -17,7 +17,7 @@ def test_ring_submit_flushes_prepared_ops():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(always_submit=False) as ring:
             buf = bytearray(4)
             pending = ring.prepare_recv(reader.fileno(), buf, 0, object())
             # not kernel-visible yet; explicit flush
@@ -43,10 +43,10 @@ def test_wait_flushes_pending_even_when_cq_already_has_completions():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=32) as ring:
+        with uring_api.Ring(entries=32, always_submit=False) as ring:
             buf = bytearray(1)
             done = ring.prepare_recv(reader.fileno(), buf, 0, "done")
-            assert ring.submit() >= 1
+            ring.submit()
             writer.send(b"z")
             time.sleep(0.05)
             # second prepare only — wait must flush it even though `done` is on CQ
@@ -74,7 +74,7 @@ def test_batch_prepare_then_one_submit():
     try:
         for s in (r1, w1, r2, w2):
             s.setblocking(False)
-        with uring_api.Ring(entries=32) as ring:
+        with uring_api.Ring(entries=32, always_submit=False) as ring:
             b1 = bytearray(1)
             b2 = bytearray(1)
             c1 = ring.prepare_recv(r1.fileno(), b1, 0, 1)
@@ -113,7 +113,7 @@ def test_cancel_is_lazy_like_other_submits():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(always_submit=False) as ring:
             buf = bytearray(4)
             target = ring.prepare_recv(reader.fileno(), buf, 0, "target")
             cancel = ring.prepare_cancel(target)
@@ -150,7 +150,7 @@ def test_full_sq_flushes_the_prefix():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=2) as ring:
+        with uring_api.Ring(entries=2, always_submit=False) as ring:
             _fill_sq_with_recv(ring, reader)
             extra = ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
             assert extra.prepared is True
