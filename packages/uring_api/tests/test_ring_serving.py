@@ -43,7 +43,10 @@ def test_ring_wait_batches_multiple_ready_completions_when_available():
     try:
         left.setblocking(False)
         right.setblocking(False)
-        with uring_api.Ring() as ring:
+        # default SQPOLL publishes each recv at prepare, so the two CQEs
+        # can land in separate bursts. lazy publish submits both after the
+        # bytes are queued, and one wait harvests them together.
+        with uring_api.Ring(always_submit=False) as ring:
             ring.prepare_recv(left.fileno(), bytearray(1), 0, 150)
             ring.prepare_recv(left.fileno(), bytearray(1), 0, 151)
             right.send(b"ab")
@@ -785,7 +788,9 @@ def test_ring_wait_with_callback_delivers_each_ready_cqe_when_available():
             completions.append(completion)
             ring.break_wait()
 
-        with uring_api.Ring() as ring:
+        # same burst assumption as the batch wait above: both recvs must
+        # stay unpublished until the bytes are queued.
+        with uring_api.Ring(always_submit=False) as ring:
             ring.callback = callback
             ring.prepare_recv(left.fileno(), bytearray(1), 0, 160)
             ring.prepare_recv(left.fileno(), bytearray(1), 0, 161)
