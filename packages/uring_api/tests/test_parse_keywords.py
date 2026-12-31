@@ -52,6 +52,8 @@ def test_ring_constructor_still_uses_tuple_keywords():
         entries=8,
         flags=0,
         skip_owner_break_wait=False,
+        auto_break=True,
     ) as ring:
         assert ring.closed is False
         assert ring.skip_owner_break_wait is False
+        assert ring.auto_break is True

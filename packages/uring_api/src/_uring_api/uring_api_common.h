@@ -343,6 +343,10 @@ struct UringApiRing {
      * when another thread waits: the owner's break_wait must stick even
      * if it arrives before that wait parks. */
     bool skip_owner_break_wait;
+    /* fixed at init (default false). after a thread has delivered a
+     * burst of callbacks and the copy queue is empty, latch wait_leave
+     * the same way break_wait does. silent CQEs do not count. */
+    bool auto_break;
     /* waitable Completions with an in-flight prepare ref (not construct-only;
      * ordinary nowait is excluded, nowait send_all is counted until terminal).
      * ++ at that INCREF, -- when the ref is dropped. prepare and drain can
