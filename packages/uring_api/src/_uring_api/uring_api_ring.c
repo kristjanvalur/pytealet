@@ -101,8 +101,8 @@ static int ring_unmap_refused(UringApiRing *self, int closing) {
 }
 
 int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
-    static char *keywords[] = {"entries", "flags", "cq_entries", "skip_owner_break_wait", "auto_break",
-                               "always_submit", NULL};
+    static char *keywords[] = {"entries",    "flags",         "cq_entries", "skip_owner_break_wait",
+                               "auto_break", "always_submit", NULL};
     struct io_uring_params params;
     unsigned long entries_value = 8;
     unsigned long flags_value = 0;
