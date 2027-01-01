@@ -310,10 +310,46 @@ static void submit_wake_nop(UringApiRing *self) {
  * unless that thread is already inside wait() or poll().
  * stop_serving does not come through here. it always posts this NOP
  * and does not set this latch.
- */
+ *
+ * Latch wait_leave, broadcast, and NOP when the host is inside
+ * io_uring_enter. Does not apply skip_owner_break_wait: the caller
+ * has already decided the latch should stick. */
+static void latch_wait_leave(UringApiRing *self) {
+    int need_nop;
+
+    pthread_mutex_lock(&self->cqe_mu);
+    self->wait_leave = 1;
+    need_nop = self->wait_in_enter;
+    pthread_cond_broadcast(&self->cqe_cv);
+    pthread_mutex_unlock(&self->cqe_mu);
+    if (need_nop) {
+        submit_wake_nop(self);
+    }
+}
+
+/* Remember a user-visible callback, then latch when auto_break is on
+ * and the copy queue is empty. A silent copy can be the delivery that
+ * empties the queue after that callback. A silent-only burst leaves
+ * auto_break_seen clear and does not latch. */
+static void auto_break_after_delivery(UringApiRing *self, int delivered) {
+    int latch;
+
+    if (!self->auto_break) {
+        return;
+    }
+    pthread_mutex_lock(&self->cqe_mu);
+    if (delivered) {
+        self->auto_break_seen = 1;
+    }
+    latch = self->auto_break_seen && self->cqe_queue.count == 0;
+    pthread_mutex_unlock(&self->cqe_mu);
+    if (latch) {
+        latch_wait_leave(self);
+    }
+}
+
 int UringApiRing_break_wait_impl(UringApiRing *self) {
     int skip_owner;
-    int need_nop;
 
     if (ring_check_open(self) < 0) {
         return -1;
@@ -336,14 +372,7 @@ int UringApiRing_break_wait_impl(UringApiRing *self) {
      * mark. a service worker is not. the leave flag makes the next
      * wait() return, and the broadcast wakes a participant waiting
      * on a copy. */
-    pthread_mutex_lock(&self->cqe_mu);
-    self->wait_leave = 1;
-    need_nop = self->wait_in_enter;
-    pthread_cond_broadcast(&self->cqe_cv);
-    pthread_mutex_unlock(&self->cqe_mu);
-    if (need_nop) {
-        submit_wake_nop(self);
-    }
+    latch_wait_leave(self);
     return 0;
 }
 
@@ -705,6 +734,7 @@ static void wait_loop_mark(UringApiRing *self) {
 static void wait_participant_end(UringApiRing *self) {
     pthread_mutex_lock(&self->cqe_mu);
     self->wait_leave = 0;
+    self->auto_break_seen = 0;
     pthread_mutex_unlock(&self->cqe_mu);
     URING_API_BEGIN_RING_LOCK(self);
     self->wait_in_loop = 0;
@@ -1129,15 +1159,21 @@ static int claim_prepare_sleep(UringApiRing *self, const struct cqe_claim_view *
  * on the way out, so the kernel thread can issue it while other threads
  * still run. A plain ring still waits for a sleep on min_sleeping. */
 static int deliver_staged_one(UringApiRing *self, const UringApiStagedCQE *staged,
-                              UringApiCompletionCallback c_callback, void *c_callback_user_data,
-                              PyObject *py_callback) {
+                              UringApiCompletionCallback c_callback, void *c_callback_user_data, PyObject *py_callback,
+                              int *delivered) {
     PyObject *result = NULL;
     int failed = 0;
 
+    if (delivered != NULL) {
+        *delivered = 0;
+    }
     if (package_ready_completion(self, staged->completion, staged->res, staged->flags, staged->leg_index, &result) <
         0) {
         failed = 1;
     } else if (result != NULL) {
+        if (delivered != NULL) {
+            *delivered = 1;
+        }
         if (delivery_invoke_one(self, result, c_callback, c_callback_user_data, py_callback) < 0) {
             failed = 1;
         }
@@ -1331,7 +1367,9 @@ static int finish_leftover_cqes(UringApiRing *self, UringApiCqeFifo *fifo, Uring
         PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
     }
     while (cqe_fifo_pop(fifo, &item)) {
-        if (deliver_staged_one(self, &item, c_callback, c_callback_user_data, py_callback) < 0) {
+        int delivered = 0;
+
+        if (deliver_staged_one(self, &item, c_callback, c_callback_user_data, py_callback, &delivered) < 0) {
             if (already_failed || first_fail) {
                 PyErr_WriteUnraisable(py_callback != NULL ? py_callback : (PyObject *)self);
             } else {
@@ -1339,6 +1377,9 @@ static int finish_leftover_cqes(UringApiRing *self, UringApiCqeFifo *fifo, Uring
                 PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
             }
         }
+        /* a raising callback still ran. latch even when delivery fails,
+         * so a host wait() is not left parked after that burst. */
+        auto_break_after_delivery(self, delivered);
     }
     cqe_fifo_clear(fifo);
     if (already_failed) {
@@ -1677,10 +1718,25 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int reap_on
             break;
         }
         if (claim == CQE_CLAIM_TAKE) {
-            if (deliver_staged_one(self, &item, c_callback, c_callback_user_data, py_callback) < 0) {
+            int delivered = 0;
+
+            if (deliver_staged_one(self, &item, c_callback, c_callback_user_data, py_callback, &delivered) < 0) {
+                PyObject *exc_type = NULL;
+                PyObject *exc_value = NULL;
+                PyObject *exc_tb = NULL;
+
+                /* latch_wait_leave may post a wake NOP and clear a
+                 * submit error. keep the callback exception. */
                 failed = 1;
+                PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
+                auto_break_after_delivery(self, delivered);
+                PyErr_Restore(exc_type, exc_value, exc_tb);
                 break;
             }
+            /* remaining copies still deliver first. latch once a
+             * user-visible callback has run and the queue is empty,
+             * including when this copy was silent. */
+            auto_break_after_delivery(self, delivered);
             continue;
         }
 

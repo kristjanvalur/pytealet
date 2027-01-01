@@ -76,6 +76,8 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     self->setup_flags = 0;
     self->skip_owner_break_wait = true;
     self->map_generation = 0;
+    self->auto_break = false;
+    self->auto_break_seen = 0;
     return (PyObject *)self;
 }
 
@@ -98,7 +100,7 @@ static int ring_unmap_refused(UringApiRing *self, int closing) {
 }
 
 int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
-    static char *keywords[] = {"entries", "flags", "cq_entries", "skip_owner_break_wait", NULL};
+    static char *keywords[] = {"entries", "flags", "cq_entries", "skip_owner_break_wait", "auto_break", NULL};
     struct io_uring_params params;
     unsigned long entries_value = 8;
     unsigned long flags_value = 0;
@@ -106,6 +108,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     unsigned int entries;
     unsigned int flags;
     int skip_owner_break_wait = 1;
+    int auto_break = 0;
     PyObject *flags_obj = NULL;
     PyObject *cq_entries_obj = NULL;
     int ret;
@@ -114,8 +117,8 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     /* flags is an object so an omitted argument is distinct from flags=0.
      * omitted means IORING_SETUP_SQPOLL. an explicit integer is used as
      * given, including 0. the C API passes that integer positionally. */
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOOp", keywords, &entries_value, &flags_obj, &cq_entries_obj,
-                                     &skip_owner_break_wait)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOOpp", keywords, &entries_value, &flags_obj, &cq_entries_obj,
+                                     &skip_owner_break_wait, &auto_break)) {
         return -1;
     }
     if (flags_obj == NULL) {
@@ -177,6 +180,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->setup_flags = flags;
         self->owner_thread_id = 0;
         self->skip_owner_break_wait = skip_owner_break_wait != 0;
+        self->auto_break = auto_break != 0;
         self->cqe_queue.items = NULL;
         self->cqe_queue.head = 0;
         self->cqe_queue.count = 0;
@@ -187,6 +191,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->wait_in_loop = 0;
         self->owner_in_wait = 0;
         self->wait_leave = 0;
+        self->auto_break_seen = 0;
         self->wait_in_enter = 0;
 
         memset(&self->ring, 0, sizeof(self->ring));
@@ -369,6 +374,14 @@ static PyObject *UringApiRing_pending_count(UringApiRing *self, PyObject *Py_UNU
 static PyObject *UringApiRing_get_skip_owner_break_wait(UringApiRing *self, void *closure) {
     (void)closure;
     if (self->skip_owner_break_wait) {
+        Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
+}
+
+static PyObject *UringApiRing_get_auto_break(UringApiRing *self, void *closure) {
+    (void)closure;
+    if (self->auto_break) {
         Py_RETURN_TRUE;
     }
     Py_RETURN_FALSE;
@@ -1009,6 +1022,7 @@ static PyMethodDef UringApiRing_methods[] = {
      "That retry does not block. Blocking sleeps "
      "are sliced to 100ms so a signal can be checked between them. SIGINT raises "
      "KeyboardInterrupt. A handler that returns does not end the call. "
+     "With auto_break, wait() returns after a delivered burst. "
      "Returns None. break_wait and the timeout are the same return. "
      "A completion with its own callback is delivered to that callable. "
      "Otherwise the ring callback runs. A completion with neither raises "
@@ -1045,6 +1059,14 @@ static PyGetSetDef UringApiRing_getset[] = {
      "and this thread must arm that wake before the other thread parks. The "
      "latch sticks if it arrives first. stop_serving still posts a NOP for a worker. "
      "It does not set the leave flag.",
+     NULL},
+    {"auto_break", (getter)UringApiRing_get_auto_break, NULL,
+     "Fixed at construction (default false). When true, a user-visible "
+     "callback latches the same leave as break_wait() once the copy queue "
+     "is empty. A later silent copy can be the delivery that empties it. "
+     "A callback that raises still counts. wait() then returns. A worker "
+     "delivery wakes the host park. A silent-only burst does not latch. "
+     "poll() does not deliver, so it is unchanged.",
      NULL},
     {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},
     {"exception_handler", (getter)UringApiRing_get_exception_handler, (setter)UringApiRing_set_exception_handler, NULL,

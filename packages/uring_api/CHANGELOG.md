@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``poll()`` can drive the ring without a separate ``submit()``. A
   cross-thread peek that publishes a non-empty tail enters, and
   ``SINGLE_ISSUER`` or ``DEFER_TASKRUN`` rejects that enter.
+- ``Ring(auto_break=True)`` latches the same leave as ``break_wait()``
+  after a user-visible callback, once the copy queue is empty. A later
+  silent copy can be the delivery that empties it. A callback that
+  raises still counts. ``wait()`` then returns. A worker delivery
+  wakes the host park. A silent-only burst does not count. The
+  default stays false, so a callback that returns still leaves
+  ``wait()`` parked.
 - ``prepare_*`` methods take a per-completion callback.
   ``callback=False`` is skip-all: no callback runs, and the method
   still returns the ``Completion``. ``construct_*`` stays cargo-only:
@@ -118,6 +125,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the publish floor or latch ``driver_blocks``. SQEs a zero-timeout
   callback prepares stay queued until the next publish. A cross-thread
   peek that publishes a non-empty tail enters.
+- ``Ring`` accepts ``auto_break`` (default false). After a delivering
+  thread finishes a user-visible burst, the ring issues the
+  ``break_wait()`` leave internally. ``wait()`` returns, and a worker
+  delivery wakes a parked host. ``poll()`` is unchanged.
 - The kernel waiter peeks every completion already sitting in the
   completion queue, copies each one, and every participant then pulls
   a copy and runs the callback. A lone ``wait()`` uses that same queue.
