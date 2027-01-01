@@ -1064,9 +1064,9 @@ static PyGetSetDef UringApiRing_getset[] = {
      "Fixed at construction (default false). When true, a user-visible "
      "callback latches the same leave as break_wait() once the copy queue "
      "is empty. A later silent copy can be the delivery that empties it. "
-     "wait() then returns. A worker delivery wakes the host park. A "
-     "silent-only burst does not latch. poll() does not deliver, so it is "
-     "unchanged.",
+     "A callback that raises still counts. wait() then returns. A worker "
+     "delivery wakes the host park. A silent-only burst does not latch. "
+     "poll() does not deliver, so it is unchanged.",
      NULL},
     {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},
     {"exception_handler", (getter)UringApiRing_get_exception_handler, (setter)UringApiRing_set_exception_handler, NULL,

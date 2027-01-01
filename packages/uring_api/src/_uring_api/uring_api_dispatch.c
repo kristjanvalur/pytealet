@@ -1376,9 +1376,10 @@ static int finish_leftover_cqes(UringApiRing *self, UringApiCqeFifo *fifo, Uring
                 first_fail = 1;
                 PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
             }
-        } else {
-            auto_break_after_delivery(self, delivered);
         }
+        /* a raising callback still ran. latch even when delivery fails,
+         * so a host wait() is not left parked after that burst. */
+        auto_break_after_delivery(self, delivered);
     }
     cqe_fifo_clear(fifo);
     if (already_failed) {
@@ -1720,7 +1721,16 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int reap_on
             int delivered = 0;
 
             if (deliver_staged_one(self, &item, c_callback, c_callback_user_data, py_callback, &delivered) < 0) {
+                PyObject *exc_type = NULL;
+                PyObject *exc_value = NULL;
+                PyObject *exc_tb = NULL;
+
+                /* latch_wait_leave may post a wake NOP and clear a
+                 * submit error. keep the callback exception. */
                 failed = 1;
+                PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
+                auto_break_after_delivery(self, delivered);
+                PyErr_Restore(exc_type, exc_value, exc_tb);
                 break;
             }
             /* remaining copies still deliver first. latch once a

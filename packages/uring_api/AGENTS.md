@@ -428,8 +428,9 @@ Keep these when changing the loop.
   user-visible callback, the ring latches `wait_leave` without the
   owner skip once the copy queue is empty. Remaining queued copies
   still deliver first. A later silent copy can be the delivery that
-  empties the queue. A silent-only burst does not latch. `poll()`
-  does not deliver, so it does not auto-break.
+  empties the queue. A callback that raises still counts. A
+  silent-only burst does not latch. `poll()` does not deliver, so it
+  does not auto-break.
 - A delivery-callback exception invokes `exception_handler` when set. A
   handler failure, or no handler, propagates from `serve_completions()` and
   stops only that worker. A user `prepare` that raises inside the callback

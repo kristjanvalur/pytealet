@@ -317,7 +317,8 @@ struct UringApiRing {
     int wait_leave;
     /* a user-visible callback has run since the host last cleared
      * wait_leave. auto_break latches once the copy queue is empty,
-     * including when a later silent copy is what emptied it. */
+     * including when a later silent copy is what emptied it, and
+     * when that callback raised. */
     int auto_break_seen;
     int wait_in_enter;
     /* guards aux_refcount, user_data, and the callback word.

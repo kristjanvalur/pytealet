@@ -21,10 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``SINGLE_ISSUER`` or ``DEFER_TASKRUN`` rejects that enter.
 - ``Ring(auto_break=True)`` latches the same leave as ``break_wait()``
   after a user-visible callback, once the copy queue is empty. A later
-  silent copy can be the delivery that empties it. ``wait()`` then
-  returns. A worker delivery wakes the host park. A silent-only burst
-  does not count. The default stays false, so a callback that returns
-  still leaves ``wait()`` parked.
+  silent copy can be the delivery that empties it. A callback that
+  raises still counts. ``wait()`` then returns. A worker delivery
+  wakes the host park. A silent-only burst does not count. The
+  default stays false, so a callback that returns still leaves
+  ``wait()`` parked.
 - ``prepare_*`` methods take a per-completion callback.
   ``callback=False`` is skip-all: no callback runs, and the method
   still returns the ``Completion``. ``construct_*`` stays cargo-only:
