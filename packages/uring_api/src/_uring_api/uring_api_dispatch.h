@@ -29,10 +29,10 @@ PyObject *UringApiRing_wait(UringApiRing *self, URING_API_PARSE_ARGS);
 /* wait() entry. Same reap loop with or without service threads.
  * With none, this thread is the sole reaper. timeout is set only for
  * URING_API_WAIT_TIMEOUT. A positive timeout is the longest the call
- * may block waiting. Callback delivery is outside that bound. A zero
- * timeout does not block: it publishes the unpublished tail, peeks
- * while the CQ has entries, and returns when a peek finds none. A peek
- * that returns EINTR checks signals and peeks again. That retry does
+ * may block waiting. Callback delivery is outside that bound. wait()
+ * publishes the unpublished tail. A zero timeout does not block: it
+ * peeks while the CQ has entries, and returns when a peek finds none.
+ * A peek that returns EINTR checks signals and peeks again. That retry does
  * not block. Returns 0, or -1 on error. break_wait and the timeout
  * both return 0. */
 int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout);
@@ -46,7 +46,7 @@ void cqe_fifo_clear(UringApiCqeFifo *fifo);
 PyObject *UringApiRing_serve_completions(UringApiRing *self, PyObject *ignored);
 int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallback callback, void *user_data);
 /* wait() that leaves when a copy is queued. Does not run a callback.
- * Publishes the unpublished tail on entry. *ready is 1 when a copy was
+ * Publishes the unpublished tail. *ready is 1 when a copy was
  * left queued. 0 success, -1 exception. */
 int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout, int *ready);
 PyObject *UringApiRing_poll(UringApiRing *self, URING_API_PARSE_ARGS);

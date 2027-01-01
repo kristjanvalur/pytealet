@@ -1613,8 +1613,8 @@ static int reaper_idle_again(UringApiRing *self, int as_wait, int sliced, int ke
 
 /* Shared reap loop for serve_completions(), wait(), and poll().
  * as_wait is that host participant. reap_only is poll(): leave when a
- * copy is queued, without a callback. poll() publishes on entry. That
- * sleep stays in the awake count and does not publish again.
+ * copy is queued, without a callback. poll() publishes the unpublished
+ * tail. That sleep stays in the awake count and does not publish again.
  * It leaves on its deadline or on the sticky leave flag. stop_serving
  * does not set that flag: this stack ignores it, the same way it
  * slices. With no service thread it is the only participant. Its
@@ -1811,12 +1811,13 @@ static int host_reap_enter(UringApiRing *self) {
  * on another thread may join this loop. The driving-thread slot is the initial cqe_unblocked and is not
  * added again. A blocking call drops min_sleeping to 0 before the
  * first sleep. A zero timeout does not. Sleeps inside the loop
- * publish when they land on that floor. A zero timeout publishes the
- * unpublished tail on entry, then peeks. A positive timeout is the
- * longest the call may block waiting. Callback delivery is outside
- * that bound. A zero timeout does not block: it peeks while the CQ
- * has entries and returns when a peek finds none. Returns 0, or -1
- * with an exception. break_wait and the timeout are the same return. */
+ * publish when they land on that floor. wait() publishes the
+ * unpublished tail. A zero timeout still publishes, then peeks. A
+ * positive timeout is the longest the call may block waiting.
+ * Callback delivery is outside that bound. A zero timeout does not
+ * block: it peeks while the CQ has entries and returns when a peek
+ * finds none. Returns 0, or -1 with an exception. break_wait and the
+ * timeout are the same return. */
 int UringApiRing_wait_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout) {
     UringApiCompletionCallback c_callback = NULL;
     void *c_callback_user_data = NULL;
@@ -1933,9 +1934,9 @@ int UringApiRing_set_c_callback_impl(UringApiRing *self, UringApiCompletionCallb
 }
 
 /* wait() that leaves when a copy is queued. Does not run a callback.
- * Publishes the unpublished tail on entry, including when a copy is
- * already queued and the call will not sleep. The exit broadcast wakes
- * a worker. A later wait() delivers the copy. Returns 0, or -1 with an
+ * Publishes the unpublished tail, including when a copy is already
+ * queued and the call will not sleep. The exit broadcast wakes a
+ * worker. A later wait() delivers the copy. Returns 0, or -1 with an
  * exception. */
 int UringApiRing_poll_impl(UringApiRing *self, int timeout_kind, struct __kernel_timespec *timeout, int *ready) {
     int loop_ret;

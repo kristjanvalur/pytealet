@@ -611,7 +611,7 @@ error. A next leg that cannot be submitted fails the
 send-all. With `SQPOLL` the kernel thread is the issuer and any thread
 may publish. Do not set `DEFER_TASKRUN` when a worker must enter. A
 blocking `wait()`, `poll()`, or `serve_completions()` from another thread
-is `OSError` when it enters. `wait(0)` and `poll(0)` publish on entry.
+is `OSError` when it enters. A peek publishes the unpublished tail.
 A non-empty tail enters. An empty plain-ring tail does not enter, and
 that peek does not raise.
 See `docs/SEND_ALL.md`.
