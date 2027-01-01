@@ -1,12 +1,13 @@
 import errno
 import socket
 import threading
+import time
 
 import pytest
 
 import uring_api
 from conftest import require_uring
-from helpers import require_setup_flags, wait_batch
+from helpers import break_wait_from_other_thread, require_setup_flags, wait_batch
 
 
 def _socketpair() -> tuple[socket.socket, socket.socket]:
@@ -164,3 +165,51 @@ def test_always_submit_batch_prepare_keeps_make_room_error():
     finally:
         left.close()
         right.close()
+
+
+def test_always_submit_fifo_drain_keeps_make_room_error():
+    """A FIFO copy that cannot enter must not publish the earlier copies again."""
+
+    require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
+
+    reader, writer = _socketpair()
+    errors: list[BaseException] = []
+    try:
+        with uring_api.Ring(entries=2, flags=uring_api.IORING_SETUP_SINGLE_ISSUER, always_submit=True) as ring:
+            ring.callback = lambda _completion: None
+
+            def wait_from_other_thread() -> None:
+                try:
+                    ring.wait(3.0)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            waiter = threading.Thread(target=wait_from_other_thread)
+            waiter.start()
+            park_deadline = time.monotonic() + 1.0
+            while not ring.driver_waiting and time.monotonic() < park_deadline:
+                time.sleep(0.001)
+            assert ring.driver_waiting is True
+            pending = ring.prepare_send_all(writer.fileno(), b"hello")
+            send = ring.prepare_send(writer.fileno(), b"x")
+            shutdown = ring.prepare_shutdown(writer.fileno(), socket.SHUT_WR)
+            close = ring.prepare_close(writer.fileno())
+            assert send.prepared is False
+            assert shutdown.prepared is False
+            assert close.prepared is False
+            reader.recv(16)
+            waiter.join(2.0)
+            if waiter.is_alive():
+                break_wait_from_other_thread(ring)
+                waiter.join(1.0)
+            assert waiter.is_alive() is False
+            assert len(errors) == 1
+            assert isinstance(errors[0], OSError)
+            assert errors[0].errno == errno.EEXIST
+            assert pending.res == 5
+            assert send.prepared is True
+            assert shutdown.prepared is True
+            assert close.prepared is False
+    finally:
+        reader.close()
+        writer.close()

@@ -274,7 +274,7 @@ int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot, UringApiCompletion *
         }
     }
     /* copies are already on the SQ. publish them even when a later copy
-     * failed, then report the flush error. */
+     * failed, unless that failure already recorded a submit errno. */
     if (ring_flush_if_always_submit(self, NULL) < 0) {
         failed = 1;
     }
