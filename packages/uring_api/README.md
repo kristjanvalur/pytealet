@@ -914,12 +914,13 @@ or their deadline, the same way those sleeps are sliced, whether or
 not a service thread has joined.
 
 `auto_break` is also fixed when the ring is created (default false).
-When it is true, a thread that has delivered a burst of callbacks latches
-the same leave as `break_wait()` once the copy queue is empty. The host
-`wait()` then returns, including when a `serve_completions()` worker ran
-the callbacks. A silent CQE does not count, so a nowait or a skipped
-success still leaves the park in place. `poll()` does not run callbacks
-and is unchanged. Assigning `ring.auto_break` raises `AttributeError`.
+When it is true, a user-visible callback latches the same leave as
+`break_wait()` once the copy queue is empty. A later silent copy can be
+the delivery that empties it. The host `wait()` then returns, including
+when a `serve_completions()` worker ran the callbacks. A silent-only
+burst does not count, so a nowait or a skipped success still leaves the
+park in place. `poll()` does not run callbacks and is unchanged.
+Assigning `ring.auto_break` raises `AttributeError`.
 A host that wants `wait()` to return after completions, such as an
 asyncio proactor, can set the flag and leave `break_wait()` out of the
 callbacks.

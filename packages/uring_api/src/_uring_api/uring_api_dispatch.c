@@ -327,13 +327,25 @@ static void latch_wait_leave(UringApiRing *self) {
     }
 }
 
-static int cqe_queue_empty(UringApiRing *self) {
-    int empty;
+/* Remember a user-visible callback, then latch when auto_break is on
+ * and the copy queue is empty. A silent copy can be the delivery that
+ * empties the queue after that callback. A silent-only burst leaves
+ * auto_break_seen clear and does not latch. */
+static void auto_break_after_delivery(UringApiRing *self, int delivered) {
+    int latch;
 
+    if (!self->auto_break) {
+        return;
+    }
     pthread_mutex_lock(&self->cqe_mu);
-    empty = self->cqe_queue.count == 0;
+    if (delivered) {
+        self->auto_break_seen = 1;
+    }
+    latch = self->auto_break_seen && self->cqe_queue.count == 0;
     pthread_mutex_unlock(&self->cqe_mu);
-    return empty;
+    if (latch) {
+        latch_wait_leave(self);
+    }
 }
 
 int UringApiRing_break_wait_impl(UringApiRing *self) {
@@ -722,6 +734,7 @@ static void wait_loop_mark(UringApiRing *self) {
 static void wait_participant_end(UringApiRing *self) {
     pthread_mutex_lock(&self->cqe_mu);
     self->wait_leave = 0;
+    self->auto_break_seen = 0;
     pthread_mutex_unlock(&self->cqe_mu);
     URING_API_BEGIN_RING_LOCK(self);
     self->wait_in_loop = 0;
@@ -1354,13 +1367,17 @@ static int finish_leftover_cqes(UringApiRing *self, UringApiCqeFifo *fifo, Uring
         PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
     }
     while (cqe_fifo_pop(fifo, &item)) {
-        if (deliver_staged_one(self, &item, c_callback, c_callback_user_data, py_callback, NULL) < 0) {
+        int delivered = 0;
+
+        if (deliver_staged_one(self, &item, c_callback, c_callback_user_data, py_callback, &delivered) < 0) {
             if (already_failed || first_fail) {
                 PyErr_WriteUnraisable(py_callback != NULL ? py_callback : (PyObject *)self);
             } else {
                 first_fail = 1;
                 PyErr_Fetch(&exc_type, &exc_value, &exc_tb);
             }
+        } else {
+            auto_break_after_delivery(self, delivered);
         }
     }
     cqe_fifo_clear(fifo);
@@ -1706,12 +1723,10 @@ static int participant_service_loop(UringApiRing *self, int as_wait, int reap_on
                 failed = 1;
                 break;
             }
-            /* a burst ends when this callback was user-visible and no
-             * copy remains. latch then, so wait() still drains the rest
-             * of the bunch and a silent CQE does not end the park. */
-            if (delivered && self->auto_break && cqe_queue_empty(self)) {
-                latch_wait_leave(self);
-            }
+            /* remaining copies still deliver first. latch once a
+             * user-visible callback has run and the queue is empty,
+             * including when this copy was silent. */
+            auto_break_after_delivery(self, delivered);
             continue;
         }
 

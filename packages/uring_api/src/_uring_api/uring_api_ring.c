@@ -77,6 +77,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     self->skip_owner_break_wait = true;
     self->map_generation = 0;
     self->auto_break = false;
+    self->auto_break_seen = 0;
     return (PyObject *)self;
 }
 
@@ -190,6 +191,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->wait_in_loop = 0;
         self->owner_in_wait = 0;
         self->wait_leave = 0;
+        self->auto_break_seen = 0;
         self->wait_in_enter = 0;
 
         memset(&self->ring, 0, sizeof(self->ring));
@@ -1059,11 +1061,12 @@ static PyGetSetDef UringApiRing_getset[] = {
      "It does not set the leave flag.",
      NULL},
     {"auto_break", (getter)UringApiRing_get_auto_break, NULL,
-     "Fixed at construction (default false). When true, a thread that has "
-     "delivered a burst of callbacks latches the same leave as break_wait() "
-     "once the copy queue is empty. wait() then returns. A worker delivery "
-     "wakes the host park. Silent CQEs do not count. poll() does not deliver, "
-     "so it is unchanged.",
+     "Fixed at construction (default false). When true, a user-visible "
+     "callback latches the same leave as break_wait() once the copy queue "
+     "is empty. A later silent copy can be the delivery that empties it. "
+     "wait() then returns. A worker delivery wakes the host park. A "
+     "silent-only burst does not latch. poll() does not deliver, so it is "
+     "unchanged.",
      NULL},
     {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},
     {"exception_handler", (getter)UringApiRing_get_exception_handler, (setter)UringApiRing_set_exception_handler, NULL,

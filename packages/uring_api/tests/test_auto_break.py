@@ -1,4 +1,5 @@
 import os
+import select
 import socket
 import threading
 import time
@@ -67,6 +68,14 @@ def test_auto_break_returns_wait_after_a_delivered_burst():
         right.close()
 
 
+def _prepare_skip_success_close(ring: uring_api.Ring, fd: int) -> None:
+    """A close whose success CQE is copied onto the queue and not delivered."""
+
+    pending = ring.construct_close(fd, None)
+    pending.skip_success = True
+    assert ring.prepare(pending) == 1
+
+
 def test_auto_break_ignores_a_silent_completion():
     require_uring()
 
@@ -75,12 +84,49 @@ def test_auto_break_ignores_a_silent_completion():
     right.close()
     try:
         with uring_api.Ring(flags=0, auto_break=True) as ring:
-            ring.prepare_close(fd, None, callback=False)
+            _prepare_skip_success_close(ring, fd)
+            ring.submit()
             started = time.monotonic()
             ring.wait(0.25)
             elapsed = time.monotonic() - started
             assert elapsed >= 0.2
     finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def test_auto_break_returns_after_a_silent_copy_follows_a_callback():
+    require_uring()
+
+    left, right = _socketpair()
+    close_left, close_right = _socketpair()
+    fd = close_left.detach()
+    close_right.close()
+    try:
+        seen: list[int] = []
+        with uring_api.Ring(flags=0, auto_break=True) as ring:
+            ring.callback = lambda completion: seen.append(completion.res)
+            ring.prepare_recv(left.fileno(), bytearray(1), 0, 1)
+            ring.submit()
+            right.send(b"x")
+            ready = select.poll()
+            ready.register(ring.fd, select.POLLIN)
+            assert ready.poll(1000)
+            _prepare_skip_success_close(ring, fd)
+            ring.submit()
+            assert ring.pending_count() == 2
+            time.sleep(0.02)
+            started = time.monotonic()
+            ring.wait(0.4)
+            elapsed = time.monotonic() - started
+            assert seen == [1]
+            assert ring.pending_count() == 0
+            assert elapsed < 0.3
+    finally:
+        left.close()
+        right.close()
         try:
             os.close(fd)
         except OSError:

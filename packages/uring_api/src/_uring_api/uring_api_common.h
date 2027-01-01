@@ -315,6 +315,10 @@ struct UringApiRing {
      * still heeds the flag. cleared with wait_in_loop. */
     int owner_in_wait;
     int wait_leave;
+    /* a user-visible callback has run since the host last cleared
+     * wait_leave. auto_break latches once the copy queue is empty,
+     * including when a later silent copy is what emptied it. */
+    int auto_break_seen;
     int wait_in_enter;
     /* guards aux_refcount, user_data, and the callback word.
      * taken from attached and detached threads. pending_count is atomic. */
@@ -343,9 +347,10 @@ struct UringApiRing {
      * when another thread waits: the owner's break_wait must stick even
      * if it arrives before that wait parks. */
     bool skip_owner_break_wait;
-    /* fixed at init (default false). after a thread has delivered a
-     * burst of callbacks and the copy queue is empty, latch wait_leave
-     * the same way break_wait does. silent CQEs do not count. */
+    /* fixed at init (default false). after a user-visible callback,
+     * latch wait_leave the same way break_wait does once the copy
+     * queue is empty. a later silent copy can be the one that empties
+     * it. a silent-only burst does not latch. */
     bool auto_break;
     /* waitable Completions with an in-flight prepare ref (not construct-only;
      * ordinary nowait is excluded, nowait send_all is counted until terminal).

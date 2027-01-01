@@ -425,9 +425,10 @@ Keep these when changing the loop.
   flag because that stack is the host participant, the same way those
   sleeps are sliced to 100ms.
 - `auto_break` is fixed at construction and defaults to false. After a
-  user-visible callback, if the copy queue is empty, the delivering
-  thread latches `wait_leave` without the owner skip. Remaining queued
-  copies still deliver first. A silent CQE does not latch. `poll()`
+  user-visible callback, the ring latches `wait_leave` without the
+  owner skip once the copy queue is empty. Remaining queued copies
+  still deliver first. A later silent copy can be the delivery that
+  empties the queue. A silent-only burst does not latch. `poll()`
   does not deliver, so it does not auto-break.
 - A delivery-callback exception invokes `exception_handler` when set. A
   handler failure, or no handler, propagates from `serve_completions()` and
