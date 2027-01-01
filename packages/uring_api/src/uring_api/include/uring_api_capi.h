@@ -104,13 +104,13 @@ typedef struct UringApiRingStats {
     uint64_t cqe;
     uint64_t sq_full;
     uint64_t next_leg;
-    /* Owning thread: submit(), and a blocking wait() sleep that publishes. */
+    /* Owning thread: submit(), wait(), poll(), and an SQPOLL callback return. */
     uint64_t submit_main_events;
     uint64_t submit_main_sqes;
-    /* Non-owner publish when that sleep lands on the floor: a
-     * serve_completions thread, a non-owner wait(), and a non-owner
-     * break_wait NOP. A send-all continuation filled while handling
-     * the completion is part of that enter. */
+    /* Non-owner publish: a serve_completions sleep on the floor, a
+     * non-owner wait() or poll(), and a non-owner break_wait NOP. A
+     * send-all continuation filled while handling the completion is
+     * part of that enter. */
     uint64_t submit_worker_events;
     uint64_t submit_worker_sqes;
     /* a fill flushed because the SQ had no free slot. One bucket for every thread. */
@@ -232,8 +232,9 @@ typedef struct UringApi_CAPI {
      * it peeks while the CQ has entries and returns when a peek finds
      * none. A peek that returns EINTR checks signals and peeks again.
      * That retry does not block. SIGINT on the main thread raises
-     * KeyboardInterrupt. A blocking call publishes when its sleep lands on the
-     * publish floor. A peek does not submit. break_wait and the timeout
+     * KeyboardInterrupt. The call publishes the unpublished tail. A blocking
+     * call also publishes when its sleep lands on the publish floor.
+     * break_wait and the timeout
      * both return
      * None. Returns NULL with an exception set on error.
      */
@@ -286,12 +287,13 @@ typedef struct UringApi_CAPI {
     /*
      * wait() that leaves when a copy is queued, without running a
      * callback. Same timeouts as ring_wait. The copy stays queued and
-     * the exit wakes a worker. A later ring_wait delivers it. Does not
-     * submit. Stores 1 when a copy was left queued, and 0 otherwise.
-     * Uses the same reap loop as ring_wait, so the two cannot run
-     * together. It can run beside serve_completions. A peek that does
-     * not enter does not fail a setup flag. An enter the kernel
-     * rejects is an OSError.
+     * the exit wakes a worker. A later ring_wait delivers it. Publishes
+     * the unpublished tail. Stores 1 when a copy was left
+     * queued, and 0 otherwise. Uses the same reap loop as ring_wait, so
+     * the two cannot run together. It can run beside serve_completions.
+     * A peek that publishes a non-empty tail enters. An empty plain-ring
+     * tail does not enter, and that peek does not fail a setup flag. An
+     * enter the kernel rejects is an OSError.
      */
     int (*ring_poll)(PyObject *ring, double timeout, int *ready);
     /* Same counters as Ring.stats(). Monotonic; no reset. cqe may be one

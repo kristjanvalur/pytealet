@@ -326,8 +326,8 @@ Keep these when changing the C path. They are not restated in those docs.
   lock. Handler errors go through `exception_handler`. The drain does not
   fail for nowait. Nowait cancel `-ENOENT` / `-EALREADY` stay silent.
 - tealetio's threaded park calls `ring.submit()` before `wait()` because
-  the host stays awake. A synchronous `ring.wait()` publishes when it
-  sleeps.
+  the host stays awake. `ring.wait()` and `ring.poll()` publish the
+  unpublished tail. A blocking `wait()` also publishes when it sleeps.
 
 ### Provided-buffer receive (`BufGroup` / `BufView`)
 
@@ -430,8 +430,10 @@ Keep these when changing the loop.
   is that same path.
 - `IORING_SETUP_DEFER_TASKRUN` is not rejected at `serve_completions()`
   entry. `wait()`, `poll()`, and `serve_completions()` raise `OSError`
-  when they enter from another thread. A peek that does not enter does
-  not. `break_wait()` does not pre-check.
+  when they enter from another thread. A peek publishes the unpublished
+  tail. A non-empty tail enters. An empty plain-ring tail does not
+  enter, and that peek does not raise. `break_wait()` does not
+  pre-check.
 
 ### Setup flags
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import gc
 import os
+import select
 import socket
 import threading
 import time
@@ -115,7 +116,7 @@ def test_send_all_pending_count_holds_between_legs():
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 # peek, so this thread can drain between silent legs.
-                # a peek does not publish, so submit the leg filled last time.
+                # wait(0) publishes the leg filled last time.
                 ring.submit()
                 batch = wait_batch(ring, 0)
                 if pending in batch:
@@ -407,7 +408,7 @@ def test_send_all_then_close_nowait_waits_for_drain():
                 except BlockingIOError:
                     pass
                 # peek, so a silent send leg returns and this thread can read.
-                # a peek does not publish, so submit the leg filled last time.
+                # wait(0) publishes the leg filled last time.
                 ring.submit()
                 seen.extend(wait_batch(ring, 0) or [])
             remaining = _drain_reader(reader, len(payload) - 1, timeout=0.2)
@@ -1591,9 +1592,10 @@ def test_cancel_of_queued_send_all_after_active():
 def test_send_all_next_leg_flushes_when_sq_full():
     """A continuation submits to take a slot when the queue is full.
 
-    The fillers are direct nowait closes. A peek harvests without
-    publishing them, so the queue is still full when the next leg is
-    filled. submit() then publishes the leg that took the free slot.
+    The fillers are direct nowait closes. poll() copies the ready send
+    completion and publishes. The fillers are prepared after that, and a
+    blocking wait delivers the queued copy before it sleeps. The next leg
+    then finds the queue still full.
     """
     require_uring()
 
@@ -1607,17 +1609,26 @@ def test_send_all_next_leg_flushes_when_sq_full():
             assert ring.submit() >= 1
             submitted = ring.stats()["submit_main_sqes"]
             assert submitted > published
+            poller = select.poll()
+            poller.register(ring.fd, select.POLLIN)
+            ready_deadline = time.monotonic() + 2.0
+            while time.monotonic() < ready_deadline and not poller.poll(50):
+                pass
+            assert poller.poll(0)
+            assert ring.poll(0) is True
+            published_after_poll = ring.stats()["submit_main_sqes"]
             for _ in range(ring.sq_entries):
                 fd = os.dup(reader.fileno())
                 closes.append(fd)
                 ring.prepare_close_nowait(fd)
-            assert ring.stats()["submit_main_sqes"] == submitted
+            assert ring.stats()["submit_main_sqes"] == published_after_poll
             assert ring.stats()["submit_sq_full_events"] == 0
             # the reader has to run during wait(): a timed wait that published
             # a next leg reparks until something user-visible arrives or the
             # deadline passes, and this thread cannot recv from inside that.
             drainer = threading.Thread(target=_drain_reader, args=(reader, len(payload), 2.0), daemon=True)
             drainer.start()
+            wait_batch(ring, 0.05)
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and pending.result is None:
                 wait_batch(ring, 0)

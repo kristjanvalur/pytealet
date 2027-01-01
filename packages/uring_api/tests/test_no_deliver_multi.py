@@ -206,11 +206,10 @@ def test_no_deliver_multi_drops_multishot_data():
         writer.close()
 
 
-def test_wait_does_not_submit_silenced_recv_multishot_cancel():
-    """Without SQPOLL, nowait cancel of a silenced recv_multishot is not submitted by wait().
+def test_wait_zero_submits_silenced_recv_multishot_cancel():
+    """Without SQPOLL, wait(0) publishes a nowait cancel of a silenced recv_multishot.
 
-    ``flags=0`` keeps this ring off the SQPOLL default, which publishes that
-    cancel before it blocks.
+    ``flags=0`` keeps this ring off the SQPOLL default.
     """
 
     require_uring()
@@ -227,9 +226,7 @@ def test_wait_does_not_submit_silenced_recv_multishot_cancel():
             ring.prepare_cancel_nowait(handle)
             wait_batch(ring, 0)
             held = ring.stats()
-            assert held["submit_main_events"] == before["submit_main_events"]
-            assert held["submit_main_sqes"] == before["submit_main_sqes"]
-            assert ring.submit() >= 1
+            assert held["submit_main_sqes"] > before["submit_main_sqes"]
             drain_until(ring, lambda: handle.res == -errno.ECANCELED)
     finally:
         reader.close()
