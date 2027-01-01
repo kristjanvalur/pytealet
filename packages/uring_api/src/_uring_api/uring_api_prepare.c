@@ -779,7 +779,7 @@ int UringApiRing_prepare_impl(UringApiRing *self, PyObject *completions, int *pr
             prepared = (int)count;
         }
         /* a filled prefix is already accepted. publish it even when a later
-         * item failed, then report the flush error. */
+         * item failed, unless that failure already recorded a submit errno. */
         if (ring_flush_if_always_submit(self, NULL) < 0) {
             failed = 1;
         }

@@ -1,10 +1,12 @@
+import errno
 import socket
+import threading
 
 import pytest
 
 import uring_api
 from conftest import require_uring
-from helpers import wait_batch
+from helpers import require_setup_flags, wait_batch
 
 
 def _socketpair() -> tuple[socket.socket, socket.socket]:
@@ -129,6 +131,36 @@ def test_always_submit_publishes_nowait_cancel():
             batch = wait_batch(ring, 1.0)
             assert pending in batch
             assert pending.res < 0
+    finally:
+        left.close()
+        right.close()
+
+
+def test_always_submit_batch_prepare_keeps_make_room_error():
+    """A later batch item that cannot enter must not publish the filled prefix again."""
+
+    require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
+
+    left, right = _socketpair()
+    try:
+        with uring_api.Ring(entries=2, flags=uring_api.IORING_SETUP_SINGLE_ISSUER, always_submit=True) as ring:
+            items = [ring.construct_recv(left.fileno(), bytearray(1)) for _ in range(ring.sq_entries + 1)]
+            errors: list[BaseException] = []
+
+            def prepare_from_other_thread() -> None:
+                try:
+                    ring.prepare(items)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=prepare_from_other_thread)
+            thread.start()
+            thread.join(1.0)
+            assert thread.is_alive() is False
+            assert len(errors) == 1
+            assert isinstance(errors[0], OSError)
+            assert errors[0].errno == errno.EEXIST
+            assert [item.prepared for item in items] == [True] * ring.sq_entries + [False]
     finally:
         left.close()
         right.close()
