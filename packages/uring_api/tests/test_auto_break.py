@@ -76,6 +76,31 @@ def _prepare_skip_success_close(ring: uring_api.Ring, fd: int) -> None:
     assert ring.prepare(pending) == 1
 
 
+def _cq_ready_count(ring: uring_api.Ring) -> int:
+    """How many CQEs are sitting in the kernel CQ, not yet harvested."""
+
+    head = tail = mask = None
+    with open(f"/proc/self/fdinfo/{ring.fd}", encoding="ascii") as info:
+        for line in info:
+            key, _, value = line.partition(":")
+            if key == "CqHead":
+                head = int(value, 0)
+            elif key == "CqTail":
+                tail = int(value, 0)
+            elif key == "CqMask":
+                mask = int(value, 0)
+    assert head is not None and tail is not None and mask is not None
+    return (tail - head) & mask
+
+
+def _wait_cq_ready(ring: uring_api.Ring, count: int, timeout: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout
+    while _cq_ready_count(ring) < count:
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"kernel CQ did not reach {count} ready CQEs")
+        time.sleep(0.001)
+
+
 def test_auto_break_ignores_a_silent_completion():
     require_uring()
 
@@ -117,7 +142,10 @@ def test_auto_break_returns_after_a_silent_copy_follows_a_callback():
             _prepare_skip_success_close(ring, fd)
             ring.submit()
             assert ring.pending_count() == 2
-            time.sleep(0.02)
+            # ring.fd stays readable from the unharvested recv, so wait until
+            # the close CQE is in the CQ as well. both must be ready before
+            # wait() harvests, or auto_break returns after the recv alone.
+            _wait_cq_ready(ring, 2)
             started = time.monotonic()
             ring.wait(0.4)
             elapsed = time.monotonic() - started
