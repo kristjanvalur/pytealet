@@ -172,44 +172,74 @@ def test_always_submit_fifo_drain_keeps_make_room_error():
 
     require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
 
-    reader, writer = _socketpair()
+    reader, writer = socket.socketpair()
+    reader.setblocking(False)
+    writer.setblocking(False)
+    # fill the socket so send_all stays on one leg until the later ops
+    # are parked. a short send_all on an empty buffer can finish, and
+    # the waiter can drain an empty FIFO, before those prepares run.
+    # a payload that needs a second leg would make that waiter publish
+    # the continuation, and a non-issuer enter fails before the FIFO copy.
+    writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024)
+    reader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+    filler = b"f" * 1024
+    while True:
+        try:
+            writer.send(filler)
+        except BlockingIOError:
+            break
     errors: list[BaseException] = []
+    waiter: threading.Thread | None = None
+    ring: uring_api.Ring | None = None
     try:
-        with uring_api.Ring(entries=2, flags=uring_api.IORING_SETUP_SINGLE_ISSUER, always_submit=True) as ring:
-            ring.callback = lambda _completion: None
+        ring = uring_api.Ring(entries=2, flags=uring_api.IORING_SETUP_SINGLE_ISSUER, always_submit=True)
+        ring.callback = lambda _completion: None
 
-            def wait_from_other_thread() -> None:
-                try:
-                    ring.wait(3.0)
-                except BaseException as exc:
-                    errors.append(exc)
+        def wait_from_other_thread() -> None:
+            try:
+                ring.wait(3.0)
+            except BaseException as exc:
+                errors.append(exc)
 
-            waiter = threading.Thread(target=wait_from_other_thread)
-            waiter.start()
-            park_deadline = time.monotonic() + 1.0
-            while not ring.driver_waiting and time.monotonic() < park_deadline:
+        waiter = threading.Thread(target=wait_from_other_thread)
+        waiter.start()
+        park_deadline = time.monotonic() + 1.0
+        while not ring.driver_waiting and time.monotonic() < park_deadline:
+            time.sleep(0.001)
+        assert ring.driver_waiting is True
+        pending = ring.prepare_send_all(writer.fileno(), b"hello")
+        send = ring.prepare_send(writer.fileno(), b"x")
+        shutdown = ring.prepare_shutdown(writer.fileno(), socket.SHUT_WR)
+        close = ring.prepare_close(writer.fileno())
+        assert send.prepared is False
+        assert shutdown.prepared is False
+        assert close.prepared is False
+        drain_deadline = time.monotonic() + 2.0
+        while waiter.is_alive() and time.monotonic() < drain_deadline:
+            try:
+                reader.recv(65536)
+            except BlockingIOError:
                 time.sleep(0.001)
-            assert ring.driver_waiting is True
-            pending = ring.prepare_send_all(writer.fileno(), b"hello")
-            send = ring.prepare_send(writer.fileno(), b"x")
-            shutdown = ring.prepare_shutdown(writer.fileno(), socket.SHUT_WR)
-            close = ring.prepare_close(writer.fileno())
-            assert send.prepared is False
-            assert shutdown.prepared is False
-            assert close.prepared is False
-            reader.recv(16)
-            waiter.join(2.0)
-            if waiter.is_alive():
-                break_wait_from_other_thread(ring)
-                waiter.join(1.0)
-            assert waiter.is_alive() is False
-            assert len(errors) == 1
-            assert isinstance(errors[0], OSError)
-            assert errors[0].errno == errno.EEXIST
-            assert pending.res == 5
-            assert send.prepared is True
-            assert shutdown.prepared is True
-            assert close.prepared is False
+        waiter.join(1.0)
+        if waiter.is_alive():
+            break_wait_from_other_thread(ring)
+            waiter.join(1.0)
+        assert waiter.is_alive() is False
+        assert len(errors) == 1
+        assert isinstance(errors[0], OSError)
+        assert errors[0].errno == errno.EEXIST
+        assert pending.res == 5
+        assert send.prepared is True
+        assert shutdown.prepared is True
+        assert close.prepared is False
     finally:
+        if waiter is not None and waiter.is_alive() and ring is not None:
+            break_wait_from_other_thread(ring)
+            waiter.join(1.0)
+        if ring is not None:
+            ring.close()
         reader.close()
-        writer.close()
+        try:
+            writer.close()
+        except OSError:
+            pass
