@@ -135,8 +135,10 @@ int ring_oserror_pending(void);
  * userspace head. A call that copies nothing adds nothing. */
 int ring_flush_pending(UringApiRing *self, int *submitted_out);
 /* After an SQE is filled, publish if always_submit is on. An empty tail
- * skips the flush. A submit errno already recorded skips the flush too.
- * Caller holds ring_mu. 0 or -1. */
+ * skips the flush. A submit errno already recorded skips the flush too
+ * and stays pending for the caller. A failed automatic publish is
+ * cleared: the fill stands, and the next submit, wait, or poll reports
+ * that enter. Caller holds ring_mu. Always 0. */
 int ring_flush_if_always_submit(UringApiRing *self, int *submitted_out);
 /* SQEs liburing will copy on the next submit (sqe_tail - sqe_head).
  * Does not read ktail or khead. Caller holds ring_mu. */

@@ -142,6 +142,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unpublished tail. An explicit false keeps lazy publish on SQPOLL.
   An explicit true publishes after each fill on either ring. A parked
   conflict-FIFO op is published when a later copy fills it.
+  If that automatic publish fails, the fill still stands and the next
+  ``submit()``, ``wait()``, or ``poll()`` reports the enter.
   ``ring.always_submit`` reads the resolved value. Assigning
   ``ring.always_submit`` raises ``AttributeError``.
 - The kernel waiter peeks every completion already sitting in the

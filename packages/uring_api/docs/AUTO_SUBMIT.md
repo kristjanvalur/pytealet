@@ -7,7 +7,10 @@ keyword is omitted by default. An SQPOLL ring then turns it on, because
 the publish is a tail store. A plain ring leaves it off, because that
 publish is an enter. Pass `always_submit=False` to keep lazy publish on
 SQPOLL, or `always_submit=True` to publish after each fill on either
-ring. `ring.always_submit` reads the resolved value. Defaulting the
+ring. `ring.always_submit` reads the resolved value. A failed automatic
+publish after a successful fill is ignored: the SQE stays filled, and
+the next `submit()`, `wait()`, or `poll()` reports that enter. A
+make-room enter that fails while taking a slot still fails the fill. Defaulting the
 flag off on SQPOLL left an SQE filled while no callback was returning
 unpublished until `submit()`, `wait()`, `poll()`, a full queue, or a
 sleep. Defaulting it on for a plain ring paid an enter per fill. A
@@ -172,11 +175,13 @@ before that enter.
 
 Any failure to submit is fatal for the ring. `io_uring_submit`
 returning an error is `OSError`, including `EEXIST` when the setup flags
-do not allow this thread to enter. Under `SQPOLL`, a publish that
-returns success while the slot is still taken is retried for a few
-seconds and then raises `RuntimeError`. On a plain ring a stuck queue
-raises `RuntimeError` immediately. `MemoryError` while arming a link
-timeout is the same class of failure.
+do not allow this thread to enter. The automatic `always_submit`
+publish after a successful fill is the exception: that enter is left
+for the next `submit()`, `wait()`, or `poll()`. Under `SQPOLL`, a
+publish that returns success while the slot is still taken is retried
+for a few seconds and then raises `RuntimeError`. On a plain ring a
+stuck queue raises `RuntimeError` immediately. `MemoryError` while
+arming a link timeout is the same class of failure.
 
 The library does not complete the operations still parked on a conflict
 FIFO, and it does not wait until `pending_count` reaches 0. `close()`

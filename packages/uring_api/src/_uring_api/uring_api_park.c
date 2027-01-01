@@ -274,10 +274,8 @@ int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot, UringApiCompletion *
         }
     }
     /* copies are already on the SQ. publish them even when a later copy
-     * failed, unless that failure already recorded a submit errno. */
-    if (ring_flush_if_always_submit(self, NULL) < 0) {
-        failed = 1;
-    }
+     * failed. a failed automatic publish is ignored. */
+    (void)ring_flush_if_always_submit(self, NULL);
     fd_table_try_free(self, slot);
     return failed ? -1 : 0;
 }

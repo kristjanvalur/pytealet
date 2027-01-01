@@ -231,7 +231,9 @@ enters to take the op.
 `serve_completions()` sleep publishes, when a callback returns on an
 `IORING_SETUP_SQPOLL` ring, or when `prepare` hits a full submission
 queue. When `always_submit` is on, filling an SQE publishes that tail
-as well. The keyword is omitted by default: an SQPOLL ring turns it
+as well. If that automatic publish fails, the fill still stands and
+the next `submit()`, `wait()`, or `poll()` reports the enter. The
+keyword is omitted by default: an SQPOLL ring turns it
 on, because the publish is a tail store, and a plain ring leaves it
 off. Pass `always_submit=False` to keep lazy publish on SQPOLL. An
 empty SQPOLL callback return does not enter. A plain ring does not
@@ -942,6 +944,8 @@ ring it is an enter, so the default stays off there. Pass
 `always_submit=True` to publish after each fill on a plain ring.
 `ring.always_submit` reads the resolved value. A parked conflict-FIFO
 op is not filled yet, so it stays unpublished until a later copy.
+If that automatic publish fails, the fill still stands and the next
+`submit()`, `wait()`, or `poll()` reports the enter.
 Assigning `ring.always_submit` raises `AttributeError`.
 
 An enter the kernel rejects is `OSError` on that worker. `poll()`

@@ -105,13 +105,7 @@ static int nowait_post_or_defer(UringApiRing *self, int must_park, unsigned int 
     if (got == 1) {
         prep(sqe, arg);
         stamp_nowait_sqe(self, sqe, kind, advisory_fd);
-        if (ring_flush_if_always_submit(self, NULL) < 0) {
-            /* the SQE is already posted. reporting failure would invite a
-             * retry that posts a second close, cancel, shutdown, or
-             * poll-remove. the next submit, wait, or poll publishes and
-             * can raise without posting again. */
-            ring_clear_oserror();
-        }
+        (void)ring_flush_if_always_submit(self, NULL);
     }
     return got;
 }
@@ -783,10 +777,8 @@ int UringApiRing_prepare_impl(UringApiRing *self, PyObject *completions, int *pr
             prepared = (int)count;
         }
         /* a filled prefix is already accepted. publish it even when a later
-         * item failed, unless that failure already recorded a submit errno. */
-        if (ring_flush_if_always_submit(self, NULL) < 0) {
-            failed = 1;
-        }
+         * item failed. a failed automatic publish is ignored. */
+        (void)ring_flush_if_always_submit(self, NULL);
     }
     URING_API_END_RING_LOCK();
 

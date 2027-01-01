@@ -403,15 +403,20 @@ int ring_flush_if_always_submit(UringApiRing *self, int *submitted_out) {
     if (!self->always_submit) {
         return 0;
     }
-    /* a make-room enter that already failed recorded the errno. submitting
-     * again would note a second error. */
+    /* a make-room enter that already failed recorded the errno. leave it
+     * for the caller, and do not submit again. */
     if (ring_oserror_pending()) {
-        return -1;
+        return 0;
     }
     if (ring_sq_to_publish(self) == 0) {
         return 0;
     }
-    return ring_flush_pending(self, submitted_out);
+    /* the fill already succeeded. a failed automatic publish is left for
+     * the next submit, wait, or poll. */
+    if (ring_flush_pending(self, submitted_out) < 0) {
+        ring_clear_oserror();
+    }
+    return 0;
 }
 
 void ring_read_stats(UringApiRing *self, UringApiRingStats *out) {

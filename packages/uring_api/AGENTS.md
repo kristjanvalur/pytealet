@@ -332,7 +332,10 @@ Keep these when changing the C path. They are not restated in those docs.
   true when `flags` includes `IORING_SETUP_SQPOLL` and false otherwise.
   An explicit false keeps lazy publish on SQPOLL. An explicit true
   publishes after each fill on either ring. After a successful SQE
-  fill, publish the unpublished tail. A conflict-FIFO park does not
+  fill, publish the unpublished tail. A failed automatic publish is
+  ignored: the fill stands, and the next `submit()`, `wait()`, or
+  `poll()` reports that enter. A make-room enter that fails while
+  taking a slot still fails the fill. A conflict-FIFO park does not
   fill, so it does not publish. A later copy, a send-all next leg, and
   a direct nowait post do. `ring.always_submit` reads the resolved
   value. The C API `ring_new(entries, flags)` omits the keyword, so it

@@ -246,6 +246,74 @@ def test_always_submit_fifo_drain_keeps_make_room_error():
             pass
 
 
+def test_always_submit_ring_prepare_keeps_fill_when_publish_fails():
+    """Ring.prepare keeps the filled SQE if the always_submit publish fails."""
+
+    require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
+
+    left, right = _socketpair()
+    try:
+        right.settimeout(0.1)
+        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, always_submit=True) as ring:
+            pending = ring.construct_send(left.fileno(), bytearray(b"abcd"), 0, object())
+            prepared: list[int] = []
+            errors: list[BaseException] = []
+
+            def prepare_from_other_thread() -> None:
+                try:
+                    prepared.append(ring.prepare(pending))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=prepare_from_other_thread)
+            thread.start()
+            thread.join(1.0)
+            assert thread.is_alive() is False
+            assert errors == []
+            assert prepared == [1]
+            assert pending.prepared is True
+            with pytest.raises((TimeoutError, socket.timeout)):
+                right.recv(4)
+            assert ring.submit() >= 1
+            right.settimeout(1.0)
+            assert right.recv(4) == b"abcd"
+            batch = wait_batch(ring, 1.0)
+            assert pending in batch
+    finally:
+        left.close()
+        right.close()
+
+
+def test_always_submit_batch_prepare_keeps_later_value_error():
+    """A later already-prepared item still raises ValueError if the prefix publish fails."""
+
+    require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
+
+    left, right = _socketpair()
+    try:
+        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, always_submit=True) as ring:
+            already = ring.prepare_recv(left.fileno(), bytearray(1))
+            fresh = ring.construct_recv(left.fileno(), bytearray(1))
+            errors: list[BaseException] = []
+
+            def prepare_from_other_thread() -> None:
+                try:
+                    ring.prepare([fresh, already])
+                except BaseException as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=prepare_from_other_thread)
+            thread.start()
+            thread.join(1.0)
+            assert thread.is_alive() is False
+            assert len(errors) == 1
+            assert isinstance(errors[0], ValueError)
+            assert fresh.prepared is True
+    finally:
+        left.close()
+        right.close()
+
+
 def test_always_submit_prepare_send_keeps_handle_when_publish_fails():
     """A sugar prepare that filled the SQE still returns that handle if publish fails."""
 

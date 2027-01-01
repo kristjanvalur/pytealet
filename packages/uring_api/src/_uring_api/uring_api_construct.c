@@ -538,12 +538,8 @@ static PyObject *prepare_after_construct(UringApiRing *self, PyObject *completio
         failed = 1;
     } else if (prepare_one_constructed(self, (UringApiCompletion *)completion) < 0) {
         failed = 1;
-    } else if (ring_flush_if_always_submit(self, NULL) < 0) {
-        /* the SQE is already filled and this handle is the only caller
-         * reference. a C return cannot both yield it and raise, so keep
-         * the accepted prepare. the next submit, wait, or poll publishes
-         * and can raise without dropping that handle. */
-        ring_clear_oserror();
+    } else {
+        (void)ring_flush_if_always_submit(self, NULL);
     }
     URING_API_END_RING_LOCK();
     if (failed) {
