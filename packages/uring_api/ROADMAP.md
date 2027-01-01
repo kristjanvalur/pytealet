@@ -315,6 +315,12 @@ Kernel gates worth tracking:
 - `IORING_RECVSEND_POLL_FIRST` and `IORING_CQE_F_SOCK_NONEMPTY`: kernel 5.19;
 - recv bundles: kernel 6.10.
 
+**TODO — keep or drop `no_deliver_multi`.** The flag silences later
+`recv_multishot` CQEs once the caller wants nothing more from the
+connection. Cancel helpers can set it on the target. `tealetio` exposes
+it on cancel; current stream close and `IOWaiter` cancel leave it unset,
+so those leftover CQEs still deliver. Review whether the flag should stay.
+
 ### 4. Multishot accept status
 
 `io_uring_prep_multishot_accept()` is available since kernel 5.19 and is a clear
