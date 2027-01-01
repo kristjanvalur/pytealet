@@ -106,7 +106,11 @@ static int nowait_post_or_defer(UringApiRing *self, int must_park, unsigned int 
         prep(sqe, arg);
         stamp_nowait_sqe(self, sqe, kind, advisory_fd);
         if (ring_flush_if_always_submit(self, NULL) < 0) {
-            return -1;
+            /* the SQE is already posted. reporting failure would invite a
+             * retry that posts a second close, cancel, shutdown, or
+             * poll-remove. the next submit, wait, or poll publishes and
+             * can raise without posting again. */
+            ring_clear_oserror();
         }
     }
     return got;

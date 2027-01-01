@@ -1,4 +1,5 @@
 import errno
+import os
 import socket
 import threading
 import time
@@ -283,3 +284,44 @@ def test_always_submit_prepare_send_keeps_handle_when_publish_fails():
     finally:
         left.close()
         right.close()
+
+
+def test_always_submit_close_nowait_stays_posted_when_publish_fails():
+    """A nowait close that filled the SQE stays posted if the always_submit publish fails."""
+
+    require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
+
+    spare = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    fd = spare.detach()
+    try:
+        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, always_submit=True) as ring:
+            errors: list[BaseException] = []
+
+            def close_from_other_thread() -> None:
+                try:
+                    assert ring.prepare_close_nowait(fd) is None
+                except BaseException as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=close_from_other_thread)
+            thread.start()
+            thread.join(1.0)
+            assert thread.is_alive() is False
+            assert errors == []
+            os.fstat(fd)
+            assert ring.submit() >= 1
+            deadline = time.monotonic() + 1.0
+            while True:
+                try:
+                    os.fstat(fd)
+                except OSError as exc:
+                    assert exc.errno == errno.EBADF
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError("nowait close stayed unpublished")
+                time.sleep(0.001)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
