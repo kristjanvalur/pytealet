@@ -41,15 +41,18 @@ each of its sleeps publishes. That includes the sleep before the first
 reap when the completion queue is empty. A burst that delivered nothing
 user-visible, and was not a `break_wait`, parks again. A timed wait
 keeps its original deadline. A zero timeout peeks while the completion
-queue still has entries, and returns when a peek finds none. SQEs a
-callback prepares during that peek stay queued until the next
-`submit()`, `wait()`, `poll()`, or blocking sleep.
+queue still has entries, and returns when a peek finds none. When
+`always_submit` is off, SQEs a callback prepares during that peek stay
+queued until the next `submit()`, `wait()`, `poll()`, or blocking
+sleep. With the default SQPOLL `always_submit`, that fill is already
+published.
 
 While workers are running, a blocking `wait()` joins that loop. After
 the floor has dropped to 0, a plain ring leaves the tail queued while
 this thread is awake. Call `submit()` when that tail has to run before
 the next sleep. Under `IORING_SETUP_SQPOLL` the callback return
-publishes it first. See below.
+publishes it first. With the default SQPOLL `always_submit`, the fill
+itself already published. See below.
 
 One enter copies the whole unpublished tail, so a send-all next leg or
 a parked copy goes out with any application SQE already queued.
@@ -103,15 +106,18 @@ next leg. An empty publish does not enter on a plain ring. After the
 floor has dropped, a plain-ring worker leaves the tail queued while the
 driving thread is awake. The host's `submit()`, `wait()`, `poll()`,
 or the sleep that lands on the floor, publishes it. An SQPOLL ring has
-already published that tail when the callback returned.
+already published that tail when the callback returned. With the
+default SQPOLL `always_submit`, the fill itself already published.
 
 A blocking `poll()` may sleep in the kernel or on the condvar. It
 stays in the awake count, so that sleep does not publish. The call
 publishes the unpublished tail, including when a copy is already
 queued. A driver that only polls can use that publish. With workers,
-and before any blocking `wait()`, the last worker publishes. SQEs the
-host prepares after those workers are already asleep still wait for
-`submit()`, `poll()`, `wait()`, or a later sleep.
+and before any blocking `wait()`, the last worker publishes. When
+`always_submit` is off, SQEs the host prepares after those workers
+are already asleep still wait for `submit()`, `poll()`, `wait()`, or
+a later sleep. With the default SQPOLL `always_submit`, that fill is
+already published.
 
 ## A full queue
 
@@ -154,8 +160,9 @@ thread is about to sleep. A full queue enters on that path too.
 
 `io_uring_submit` publishes the whole unpublished tail. An application
 SQE already queued, ahead of the library SQE or behind it, goes out with
-it. SQEs prepared after that publish wait for `submit()`, or for a later
-publish.
+it. When `always_submit` is off, SQEs prepared after that publish wait
+for `submit()`, or for a later publish. With the default SQPOLL
+`always_submit`, that later fill is already published.
 
 ## A failed submit is not recoverable
 
