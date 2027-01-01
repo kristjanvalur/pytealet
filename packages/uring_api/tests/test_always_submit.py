@@ -243,3 +243,43 @@ def test_always_submit_fifo_drain_keeps_make_room_error():
             writer.close()
         except OSError:
             pass
+
+
+def test_always_submit_prepare_send_keeps_handle_when_publish_fails():
+    """A sugar prepare that filled the SQE still returns that handle if publish fails."""
+
+    require_setup_flags(uring_api.IORING_SETUP_SINGLE_ISSUER)
+
+    left, right = _socketpair()
+    try:
+        right.settimeout(0.1)
+        with uring_api.Ring(flags=uring_api.IORING_SETUP_SINGLE_ISSUER, always_submit=True) as ring:
+            buf = bytearray(b"abcd")
+            held: list[uring_api.Completion] = []
+            errors: list[BaseException] = []
+
+            def prepare_from_other_thread() -> None:
+                try:
+                    held.append(ring.prepare_send(left.fileno(), buf, 0, object()))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=prepare_from_other_thread)
+            thread.start()
+            thread.join(1.0)
+            assert thread.is_alive() is False
+            assert errors == []
+            assert len(held) == 1
+            pending = held[0]
+            assert pending.prepared is True
+            assert ring.pending_count() == 1
+            with pytest.raises((TimeoutError, socket.timeout)):
+                right.recv(4)
+            assert ring.submit() >= 1
+            right.settimeout(1.0)
+            assert right.recv(4) == b"abcd"
+            batch = wait_batch(ring, 1.0)
+            assert pending in batch
+    finally:
+        left.close()
+        right.close()
