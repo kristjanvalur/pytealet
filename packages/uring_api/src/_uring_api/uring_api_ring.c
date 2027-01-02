@@ -78,6 +78,7 @@ PyObject *UringApiRing_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     self->map_generation = 0;
     self->auto_break = false;
     self->auto_break_seen = 0;
+    self->always_submit = false;
     return (PyObject *)self;
 }
 
@@ -100,7 +101,8 @@ static int ring_unmap_refused(UringApiRing *self, int closing) {
 }
 
 int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
-    static char *keywords[] = {"entries", "flags", "cq_entries", "skip_owner_break_wait", "auto_break", NULL};
+    static char *keywords[] = {"entries",    "flags",         "cq_entries", "skip_owner_break_wait",
+                               "auto_break", "always_submit", NULL};
     struct io_uring_params params;
     unsigned long entries_value = 8;
     unsigned long flags_value = 0;
@@ -109,16 +111,20 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     unsigned int flags;
     int skip_owner_break_wait = 1;
     int auto_break = 0;
+    int always_submit = 0;
     PyObject *flags_obj = NULL;
     PyObject *cq_entries_obj = NULL;
+    PyObject *always_submit_obj = NULL;
     int ret;
     int failed = 0;
 
     /* flags is an object so an omitted argument is distinct from flags=0.
      * omitted means IORING_SETUP_SQPOLL. an explicit integer is used as
-     * given, including 0. the C API passes that integer positionally. */
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOOpp", keywords, &entries_value, &flags_obj, &cq_entries_obj,
-                                     &skip_owner_break_wait, &auto_break)) {
+     * given, including 0. the C API passes that integer positionally.
+     * always_submit is an object so omitted is distinct from false.
+     * omitted, or None, follows SQPOLL: on when that bit is set. */
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|kOOppO", keywords, &entries_value, &flags_obj, &cq_entries_obj,
+                                     &skip_owner_break_wait, &auto_break, &always_submit_obj)) {
         return -1;
     }
     if (flags_obj == NULL) {
@@ -142,6 +148,16 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
     }
     entries = (unsigned int)entries_value;
     flags = (unsigned int)flags_value;
+    if (always_submit_obj == NULL || always_submit_obj == Py_None) {
+        always_submit = (flags & IORING_SETUP_SQPOLL) != 0;
+    } else if (always_submit_obj == Py_True) {
+        always_submit = 1;
+    } else if (always_submit_obj == Py_False) {
+        always_submit = 0;
+    } else {
+        PyErr_SetString(PyExc_TypeError, "always_submit must be a bool");
+        return -1;
+    }
     if (cq_entries_obj != NULL && cq_entries_obj != Py_None) {
         cq_entries_value = PyLong_AsUnsignedLong(cq_entries_obj);
         if (cq_entries_value == (unsigned long)-1 && PyErr_Occurred()) {
@@ -181,6 +197,7 @@ int UringApiRing_init(UringApiRing *self, PyObject *args, PyObject *kwargs) {
         self->owner_thread_id = 0;
         self->skip_owner_break_wait = skip_owner_break_wait != 0;
         self->auto_break = auto_break != 0;
+        self->always_submit = always_submit != 0;
         self->cqe_queue.items = NULL;
         self->cqe_queue.head = 0;
         self->cqe_queue.count = 0;
@@ -382,6 +399,14 @@ static PyObject *UringApiRing_get_skip_owner_break_wait(UringApiRing *self, void
 static PyObject *UringApiRing_get_auto_break(UringApiRing *self, void *closure) {
     (void)closure;
     if (self->auto_break) {
+        Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
+}
+
+static PyObject *UringApiRing_get_always_submit(UringApiRing *self, void *closure) {
+    (void)closure;
+    if (self->always_submit) {
         Py_RETURN_TRUE;
     }
     Py_RETURN_FALSE;
@@ -1067,6 +1092,14 @@ static PyGetSetDef UringApiRing_getset[] = {
      "A callback that raises still counts. wait() then returns. A worker "
      "delivery wakes the host park. A silent-only burst does not latch. "
      "poll() does not deliver, so it is unchanged.",
+     NULL},
+    {"always_submit", (getter)UringApiRing_get_always_submit, NULL,
+     "Fixed at construction. Omitted, the value follows SQPOLL: true when "
+     "that setup bit is set, false otherwise. When true, filling an SQE also "
+     "publishes the unpublished tail. On SQPOLL that publish is a tail store; "
+     "on a plain ring it is an enter. Pass false to keep lazy publish on "
+     "SQPOLL. A parked conflict-FIFO op is not filled yet, so it is not "
+     "published until a later copy.",
      NULL},
     {"callback", (getter)UringApiRing_get_callback, (setter)UringApiRing_set_callback, NULL, NULL},
     {"exception_handler", (getter)UringApiRing_get_exception_handler, (setter)UringApiRing_set_exception_handler, NULL,

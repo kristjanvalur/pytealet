@@ -538,6 +538,8 @@ static PyObject *prepare_after_construct(UringApiRing *self, PyObject *completio
         failed = 1;
     } else if (prepare_one_constructed(self, (UringApiCompletion *)completion) < 0) {
         failed = 1;
+    } else {
+        (void)ring_flush_if_always_submit(self, NULL);
     }
     URING_API_END_RING_LOCK();
     if (failed) {

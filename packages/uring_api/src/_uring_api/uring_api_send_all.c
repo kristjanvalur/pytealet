@@ -139,6 +139,9 @@ static int send_all_try_next_leg(UringApiRing *self, UringApiCompletion *complet
 
     URING_API_BEGIN_RING_LOCK(self);
     rc = prepare_one_constructed_ex(self, completion, 0, 1, NULL);
+    if (rc == 0) {
+        (void)ring_flush_if_always_submit(self, NULL);
+    }
     URING_API_END_RING_LOCK();
     if (rc < 0) {
         (void)ring_raise_oserror();

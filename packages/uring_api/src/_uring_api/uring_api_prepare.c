@@ -105,6 +105,7 @@ static int nowait_post_or_defer(UringApiRing *self, int must_park, unsigned int 
     if (got == 1) {
         prep(sqe, arg);
         stamp_nowait_sqe(self, sqe, kind, advisory_fd);
+        (void)ring_flush_if_always_submit(self, NULL);
     }
     return got;
 }
@@ -775,6 +776,9 @@ int UringApiRing_prepare_impl(UringApiRing *self, PyObject *completions, int *pr
         } else {
             prepared = (int)count;
         }
+        /* a filled prefix is already accepted. publish it even when a later
+         * item failed. a failed automatic publish is ignored. */
+        (void)ring_flush_if_always_submit(self, NULL);
     }
     URING_API_END_RING_LOCK();
 

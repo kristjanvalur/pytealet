@@ -57,7 +57,7 @@ def test_stats_poll_publishes_on_entry():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(always_submit=False) as ring:
             ring.prepare_recv(reader.fileno(), bytearray(4), 0, object())
             assert ring.poll(0) is False
             assert ring.poll(0.05) is False
@@ -98,7 +98,7 @@ def test_stats_submit_is_front_and_wait_of_empty_sq_is_not_waiter():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(always_submit=False) as ring:
             buf = bytearray(4)
             ring.prepare_recv(reader.fileno(), buf, 0, object())
             prepared = _stats(ring)
@@ -135,7 +135,7 @@ def test_stats_inline_wait_flush_is_waiter():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(always_submit=False) as ring:
             buf = bytearray(2)
             ring.prepare_recv(reader.fileno(), buf, 0, object())
             writer.send(b"ok")
@@ -164,7 +164,7 @@ def test_stats_prepare_flush_of_a_full_sq_is_front():
     try:
         reader.setblocking(False)
         writer.setblocking(False)
-        with uring_api.Ring(entries=2) as ring:
+        with uring_api.Ring(entries=2, always_submit=False) as ring:
             for _ in range(ring.sq_entries):
                 ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
             ring.prepare_recv(reader.fileno(), bytearray(1), 0, object())
@@ -242,7 +242,7 @@ def test_stats_parked_waiter_submits_send_all_next_leg():
                 ring.break_wait()
                 ring.stop_serving()
 
-        with uring_api.Ring() as ring:
+        with uring_api.Ring(always_submit=False) as ring:
             ring.callback = on_complete
             thread = threading.Thread(target=ring.serve_completions)
             thread.start()
@@ -252,7 +252,7 @@ def test_stats_parked_waiter_submits_send_all_next_leg():
             ring.note_driver_waiting(True)
             try:
                 pending = ring.prepare_send_all(writer.fileno(), payload)
-                assert ring.submit() >= 1
+                ring.submit()
 
                 def drain() -> None:
                     while not finished.is_set():
@@ -306,7 +306,7 @@ def test_stats_next_leg_flushes_when_the_sq_is_full():
         with uring_api.Ring(entries=2, flags=0) as ring:
             ring.callback = on_complete
             pending = ring.prepare_send_all(writer.fileno(), payload)
-            assert ring.submit() >= 1
+            ring.submit()
             for _ in range(ring.sq_entries):
                 ring.prepare_recv(idle_r.fileno(), bytearray(1))
             # sole reaper: the sleep publishes the full SQ, then this

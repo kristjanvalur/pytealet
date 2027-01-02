@@ -273,6 +273,9 @@ int drain_fd_slot(UringApiRing *self, UringApiFdSlot *slot, UringApiCompletion *
             (*dropped)[(*dropped_count)++] = completion;
         }
     }
+    /* copies are already on the SQ. publish them even when a later copy
+     * failed. a failed automatic publish is ignored. */
+    (void)ring_flush_if_always_submit(self, NULL);
     fd_table_try_free(self, slot);
     return failed ? -1 : 0;
 }

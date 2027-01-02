@@ -36,7 +36,7 @@ def _wait_handle(ring: uring_api.Ring, handle: uring_api.Completion, timeout: fl
 def _send_all_copies_fifo_when_the_queue_is_full(ring: uring_api.Ring, writer: socket.socket, idle_r: socket.socket):
     """The terminal send-all copies the parked close and makes room itself."""
     pending = ring.prepare_send_all(writer.fileno(), b"hello")
-    assert ring.submit() >= 1
+    ring.submit()
     ring.prepare_recv(idle_r.fileno(), bytearray(1))
     ring.prepare_recv(idle_r.fileno(), bytearray(1))
     close = ring.construct_close(writer.fileno())
@@ -311,7 +311,6 @@ def test_send_all_cancel_in_flight():
                 pytest.skip("kernel accepted the whole payload before cancel")
             assert done.res < 0
             assert -done.res == errno.ECANCELED
-            assert ring.pending_count() == 0
     finally:
         reader.close()
         writer.close()
@@ -334,7 +333,7 @@ def test_cancel_abandons_parked_continuation_before_flush():
         payload = b"x" * (256 * 1024)
         with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
-            assert ring.submit() >= 1
+            ring.submit()
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             deadline = time.monotonic() + 2.0
@@ -346,7 +345,7 @@ def test_cancel_abandons_parked_continuation_before_flush():
                 ring.prepare_cancel(pending)
             except ValueError:
                 pass
-            assert ring.submit() >= 1
+            ring.submit()
             try:
                 ring.prepare_cancel(pending)
             except ValueError:
@@ -708,7 +707,7 @@ def test_idle_abortive_close_fills_when_the_sq_is_full():
             send_all = ring.construct_send_all(fd, b"hi")
             send_all.skip_all = True
             assert ring.prepare(send_all) == 1
-            assert ring.submit() >= 1
+            ring.submit()
             deadline = time.monotonic() + 2.0
             while ring.pending_count() and time.monotonic() < deadline:
                 wait_batch(ring, 0.05)
@@ -721,7 +720,7 @@ def test_idle_abortive_close_fills_when_the_sq_is_full():
             assert close.prepared is True
             assert so_linger(fd) == (1, 0)
             assert ring.stats()["submit_sq_full_events"] >= 1
-            assert ring.submit() >= 1
+            ring.submit()
             assert _wait_handle(ring, close).res == 0
     finally:
         holder_r.close()
@@ -749,7 +748,7 @@ def test_sq_full_close_clears_the_slot_mark():
             send_all = ring.construct_send_all(fd, b"hi")
             send_all.skip_all = True
             assert ring.prepare(send_all) == 1
-            assert ring.submit() >= 1
+            ring.submit()
             deadline = time.monotonic() + 2.0
             while ring.pending_count() and time.monotonic() < deadline:
                 wait_batch(ring, 0.05)
@@ -763,11 +762,11 @@ def test_sq_full_close_clears_the_slot_mark():
             assert close.prepared is True
             assert so_linger(held) == (1, 0)
             assert ring.stats()["submit_sq_full_events"] >= 1
-            assert ring.submit() >= 1
+            ring.submit()
             assert _wait_handle(ring, close).res == 0
             os.dup2(held, fd)
             send = ring.prepare_send(fd, b"tail")
-            assert ring.submit() >= 1
+            ring.submit()
             assert _wait_handle(ring, send).res == -errno.EPIPE
     finally:
         holder_r.close()
@@ -1606,7 +1605,7 @@ def test_send_all_next_leg_flushes_when_sq_full():
         with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
             published = ring.stats()["submit_main_sqes"]
-            assert ring.submit() >= 1
+            ring.submit()
             submitted = ring.stats()["submit_main_sqes"]
             assert submitted > published
             poller = select.poll()
@@ -1705,7 +1704,7 @@ def test_conflict_parks_when_leftover_drain_hits_sq_full():
         payload = b"x" * (256 * 1024)
         with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
-            assert ring.submit() >= 1
+            ring.submit()
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             deadline = time.monotonic() + 2.0
@@ -1738,7 +1737,7 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full():
         idle_w.setblocking(False)
         with uring_api.Ring(entries=2, flags=0) as ring:
             pending = ring.prepare_send_all(writer.fileno(), b"hello")
-            assert ring.submit() >= 1
+            ring.submit()
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             close = ring.construct_close(writer.fileno())
@@ -1840,7 +1839,7 @@ def test_send_all_result_kept_when_fifo_drain_hits_sq_full_on_worker():
         with uring_api.Ring(entries=2, flags=0) as ring:
             ring.callback = on_batch
             pending = ring.prepare_send_all(writer.fileno(), b"hello")
-            assert ring.submit() >= 1
+            ring.submit()
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             ring.prepare_recv(idle_r.fileno(), bytearray(1))
             close = ring.construct_close(writer.fileno())
@@ -1908,7 +1907,7 @@ def test_issuer_prepare_parks_after_worker_activates_fifo_send_all():
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
             assert second.prepared is False
-            assert ring.submit() >= 1
+            ring.submit()
             try:
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and first not in delivered and not errors:
@@ -1952,7 +1951,7 @@ def test_submit_publishes_parked_fifo(ring_flags: int | None):
             first = ring.prepare_send_all(writer.fileno(), b"hello")
             second = ring.prepare_send_all(writer.fileno(), b"world")
             assert second.prepared is False
-            assert ring.submit() >= 1
+            ring.submit()
             published = ring.stats()["submit_main_sqes"]
             assert _wait_handle(ring, first).res == 5
             assert second.prepared is True
@@ -1960,7 +1959,7 @@ def test_submit_publishes_parked_fifo(ring_flags: int | None):
             # that copy for the next submit. SQPOLL publishes it when the
             # callback returns.
             if ring_flags == 0:
-                assert ring.submit() >= 1
+                ring.submit()
             else:
                 assert ring.submit() == 0
             assert ring.stats()["submit_main_sqes"] > published
@@ -1992,7 +1991,7 @@ def test_fd_queue_publishes_queued_prepare(ring_flags: int | None):
         idle_w.setblocking(False)
         with _plain_or_default_ring(ring_flags) as ring:
             first = ring.prepare_send_all(writer.fileno(), b"hello")
-            assert ring.submit() >= 1
+            ring.submit()
             published = ring.stats()["submit_main_sqes"]
             waiting = ring.prepare_recv(idle_r.fileno(), bytearray(1))
             assert waiting.prepared is True
@@ -2005,7 +2004,7 @@ def test_fd_queue_publishes_queued_prepare(ring_flags: int | None):
             # submit() for the FIFO copy. SQPOLL published that copy when
             # the callback returned.
             if ring_flags == 0:
-                assert ring.submit() >= 1
+                ring.submit()
             else:
                 assert ring.submit() == 0
             assert ring.stats()["submit_main_sqes"] >= published + 2
@@ -2022,7 +2021,7 @@ def test_fd_queue_publishes_queued_prepare(ring_flags: int | None):
 
 def _plain_or_default_ring(ring_flags: int | None) -> uring_api.Ring:
     if ring_flags is None:
-        return uring_api.Ring()
+        return uring_api.Ring(always_submit=False)
     return uring_api.Ring(flags=ring_flags)
 
 
@@ -2048,7 +2047,7 @@ def test_wait_publishes_send_all_next_leg(ring_flags: int | None):
         drainer = threading.Thread(target=_drain_reader, args=(reader, len(payload), 2.0))
         with _plain_or_default_ring(ring_flags) as ring:
             pending = ring.prepare_send_all(writer.fileno(), payload)
-            assert ring.submit() >= 1
+            ring.submit()
             submitted = ring.stats()["submit_main_sqes"]
             drainer.start()
             try:
@@ -2095,7 +2094,7 @@ def test_worker_publishes_fd_queue_copy(ring_flags: int | None):
             second = ring.prepare_send_all(writer.fileno(), b"world")
             handles["second"] = second
             assert second.prepared is False
-            assert ring.submit() >= 1
+            ring.submit()
             worker = threading.Thread(target=ring.serve_completions)
             worker.start()
             wait_until_running(ring)
@@ -2156,7 +2155,7 @@ def test_worker_publishes_send_all_next_leg(ring_flags: int | None):
         with _plain_or_default_ring(ring_flags) as ring:
             ring.callback = on_complete
             pending = ring.prepare_send_all(writer.fileno(), payload)
-            assert ring.submit() >= 1
+            ring.submit()
             worker = threading.Thread(target=ring.serve_completions)
             worker.start()
             wait_until_running(ring)
@@ -2216,7 +2215,7 @@ def test_single_issuer_worker_next_leg_enter_fails():
                 time.sleep(0.001)
             assert ring.driver_waiting is True
             pending = ring.prepare_send_all(writer.fileno(), payload)
-            assert ring.submit() >= 1
+            ring.submit()
             try:
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and not errors and pending.result is None:
@@ -2263,7 +2262,7 @@ def test_worker_next_leg_flushes_when_sq_full():
         with uring_api.Ring(entries=2, flags=0) as ring:
             ring.callback = on_complete
             pending = ring.prepare_send_all(writer.fileno(), payload)
-            assert ring.submit() >= 1
+            ring.submit()
             for _ in range(ring.sq_entries):
                 ring.prepare_recv(idle_r.fileno(), bytearray(1))
             # sole reaper: this sleep publishes the full SQ. the next

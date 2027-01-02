@@ -34,7 +34,7 @@ def test_ring_dealloc_leaves_a_prepared_close_unsubmitted():
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         fd = sock.detach()
         try:
-            ring = uring_api.Ring(entries=8, flags=flags)
+            ring = uring_api.Ring(entries=8, flags=flags, always_submit=False)
             pending = ring.prepare_close(fd)
             assert pending.prepared
             # the completion does not hold the ring, so this del is dealloc.

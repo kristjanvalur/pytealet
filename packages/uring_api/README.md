@@ -214,7 +214,7 @@ stales the table). Why the FIFO is separate from the submission queue is
 
 | Place | Role | `prepared` |
 | --- | --- | --- |
-| Kernel SQ | Lazy batch. Next `submit()` or sleep publish runs it. | true |
+| Kernel SQ | Filled SQE. A publish runs it. | true |
 | Conflict FIFO | Per-fd busy serialisation behind send-all. | false |
 
 A link timeout
@@ -225,21 +225,24 @@ and that prepare follows the same rule.
 `Completion.prepared` is true only after an SQE fill. A full queue
 enters to take the op.
 
-**Lazy submit:** `prepare_*` and the nowait helpers, including cancel and
-`poll_remove`, only fill SQEs. The kernel sees that work when you call
-`ring.submit()`, when `wait()` or `poll()` publishes, when a
-`serve_completions()` sleep publishes, when a callback returns on an
-`IORING_SETUP_SQPOLL` ring, or when `prepare` hits a full submission
-queue. An empty SQPOLL callback return does not enter. A plain ring does
-not publish from the callback. `ring.submit()` returns how many SQEs that
-publish copied. `wait()` and `poll()` publish the unpublished tail. One
-enter submits the whole unpublished tail, so
-a send-all next leg or a conflict-FIFO copy goes out with any application
-SQE already queued. With completion workers, call `submit()` before the
-host parks if that tail has to run while the host stays awake. An enter
-the kernel rejects is `OSError`. That failure is not recoverable:
-`wait()` raises or the worker stops, and the application exits. Which
-sleep publishes is [Auto-submit](docs/AUTO_SUBMIT.md).
+**Submit:** `prepare_*` and the nowait helpers, including cancel and
+`poll_remove`, fill SQEs. The default `Ring()` is SQPOLL, so omitted
+`always_submit` is on and that fill publishes the unpublished tail.
+A plain ring, or `always_submit=False`, leaves the SQE unpublished
+until `submit()`, `wait()`, `poll()`, a full submission queue, a
+callback return on an SQPOLL ring, or a `serve_completions()` sleep
+on the publish floor. If that automatic publish fails, the fill
+stands and the next `submit()`, `wait()`, or `poll()` reports the
+enter. An empty SQPOLL callback return does not enter. A plain ring
+does not publish from the callback. `ring.submit()` returns how many
+SQEs that publish copied. One enter submits the whole unpublished
+tail, so a send-all next leg or a conflict-FIFO copy goes out with
+any application SQE already queued. With completion workers, call
+`submit()` before the host parks if that tail has to run while the
+host stays awake. An enter the kernel rejects is `OSError`. That
+failure is not recoverable: `wait()` raises or the worker stops, and
+the application exits. Which sleep publishes is
+[Auto-submit](docs/AUTO_SUBMIT.md).
 
 A nowait cancel of a `recv_multishot` with `no_deliver_multi` still
 posts an SQE. Neither that ack nor later target CQEs are delivered. It
@@ -249,8 +252,9 @@ A blocking or timed `wait()` that reaped only silent CQEs (nothing
 delivered, and not a `break_wait`) parks again. That next sleep publishes
 when it lands on the floor. A timed wait keeps the original deadline.
 A zero timeout peeks while the completion queue still has entries, and
-returns when a peek finds none. It does not sleep. SQEs a callback
-prepares during that peek wait for the next publish.
+returns when a peek finds none. It does not sleep. When
+`always_submit` is off, SQEs a callback prepares during that peek wait
+for the next publish.
 `break_wait` still returns: a wake
 NOP, or a sticky latch taken before the reaper entered the kernel, is
 not retried.
@@ -314,10 +318,9 @@ the matching sidecar; `completion.prepared` is false until an SQE is filled
 `prepared is False`). Arm a reverse link on the constructed object, then
 `ring.prepare(completion)` or `ring.prepare([c1, c2, ...])`. `prepare` returns
 the number accepted (SQE fills and parks). It only fills a free slot. A
-full SQ submits first. `wait()` /
-`submit()` flush as usual. A
-completion callback submits once after it returns, as described above.
-On prepare error, earlier entries in the list may already be accepted.
+full SQ submits first. `wait()` and `submit()` publish as usual. On an
+SQPOLL ring a completion callback publishes when it returns. On
+prepare error, earlier entries in the list may already be accepted.
 
 ```python
 pending = []
@@ -354,7 +357,7 @@ try:
         token = {"operation": "greeting"}
         buf = bytearray(5)
         ring.prepare_recv(reader.fileno(), buf, 0, token)
-        # optional explicit flush; wait() also flushes first
+        # optional explicit flush; wait() publishes the unpublished tail
         ring.submit()
         writer.send(b"hello")
 
@@ -717,17 +720,17 @@ in when you add a mode of your own. Construction may raise `OSError` if the
 environment rejects the poller (privileges, container policy). There is no
 dedicated capability key — `probe(flags=IORING_SETUP_SQPOLL)` checks it.
 `probe()` and `is_available()` still use a plain ring. With the poller,
-userspace still publishes at the same points: `wait()`, `poll()`, a
-`serve_completions` sleep that lands on the floor (including a
-nowait-only queue), a full submission queue, and `submit()`. Each of
-those calls is `io_uring_submit`. liburing copies the tail
-when its userspace head is behind, and it does not enter when that copy
-published nothing. `submit()` and `submit_*_sqes` count the SQEs that copy
-handed over. They do not count SQEs the poller has not issued yet. A free
-slot is a different question: the slot stays occupied until the poller
-consumes it, so a full queue
-still waits on the kernel head. `prepare` on
-its own still leaves the SQE invisible until one of those publishes.
+userspace publishes at `wait()`, `poll()`, a `serve_completions` sleep
+that lands on the floor (including a nowait-only queue), a full
+submission queue, and `submit()`. Each of those calls is
+`io_uring_submit`. liburing copies the tail when its userspace head is
+behind, and it does not enter when that copy published nothing.
+`submit()` and `submit_*_sqes` count the SQEs that copy handed over.
+They do not count SQEs the poller has not issued yet. A free slot is a
+different question: the slot stays occupied until the poller consumes
+it, so a full queue waits on the kernel head. When `always_submit` is
+off, `prepare` on its own leaves the SQE invisible until one of those
+publishes. See `always_submit` under Threading Model.
 `close()` then waits until the poller has consumed SQEs already
 published, and only then unmaps the ring. Unpublished SQEs are still
 dropped. A stuck poller raises `RuntimeError` and leaves the ring open.
@@ -920,15 +923,27 @@ the delivery that empties it. A callback that raises still counts.
 The host `wait()` then returns, including when a `serve_completions()`
 worker ran the callbacks. A silent-only burst does not count, so a
 nowait or a skipped success still leaves the park in place. `poll()`
-does not run callbacks and is unchanged. Assigning `ring.auto_break`
-raises `AttributeError`.
+does not run callbacks, so it does not auto-break. Assigning
+`ring.auto_break` raises `AttributeError`.
 A host that wants `wait()` to return after completions, such as an
 asyncio proactor, can set the flag and leave `break_wait()` out of the
 callbacks.
 
-An enter the kernel rejects is `OSError` on that worker. `poll()`
-publishes the unpublished tail. Which sleep publishes is
-[Auto-submit](docs/AUTO_SUBMIT.md).
+`always_submit` is fixed when the ring is created. Omit it, or pass
+`None`, and the value follows SQPOLL: true when that setup bit is set,
+false otherwise. When it is true, filling an SQE also publishes the
+unpublished tail. On SQPOLL that publish is a tail store. On a plain
+ring it is an enter, so the default stays off there. Pass
+`always_submit=False` to keep lazy publish on SQPOLL, or
+`always_submit=True` to publish after each fill on a plain ring.
+`ring.always_submit` reads the resolved value. A parked conflict-FIFO
+op is not filled yet, so it stays unpublished until a later copy.
+If that automatic publish fails, the fill stands and the next
+`submit()`, `wait()`, or `poll()` reports the enter.
+Assigning `ring.always_submit` raises `AttributeError`.
+
+An enter the kernel rejects is `OSError` on that worker. Which sleep
+publishes is [Auto-submit](docs/AUTO_SUBMIT.md).
 
 `wait()` is the host's entry into the same reap loop as
 `serve_completions()`. While workers are running the caller competes
@@ -1058,8 +1073,10 @@ The capsule currently exposes:
     visibility;
 - `probe(entries, flags)`, which returns a new reference to the same flat
     availability and capability dictionary as `_uring_api.probe()`;
-- `ring_new()`, lifecycle helpers, metadata helpers, `ring_construct_*()` for
-    every waitable op, `statx_st_size()`, `ring_prepare()`,
+- `ring_new()` (omits `always_submit`, so an SQPOLL ring publishes after
+    each fill and a plain ring stays lazy), lifecycle helpers, metadata
+    helpers, `ring_construct_*()` for every waitable op, `statx_st_size()`,
+    `ring_prepare()`,
     `completion_prepared()`, `completion_arm_link_timeout()` (any completion,
     before `ring_prepare`; `prepare` links the timeout SQE; `send_all`
     reapplies that same relative timeout on each leg, not as a drain deadline;
@@ -1094,8 +1111,8 @@ The capsule currently exposes:
     delivery is `completion_set_skip_success` then `ring_prepare` (no dedicated C
     nowait slots). A full SQ always enters. `ring_wait()` and
     `ring_poll()` publish the unpublished tail. A blocking `ring_wait()`
-    and a `serve_completions` thread also publish when a sleep lands on
-    the publish floor. An SQPOLL ring also publishes it when a callback
+    and a `serve_completions` thread publish when a sleep lands on
+    the publish floor. An SQPOLL ring publishes it when a callback
     returns. See `docs/AUTO_SUBMIT.md`.
     `ring_stats()` fills `UringApiRingStats` with the same counters as `Ring.stats()`.
 

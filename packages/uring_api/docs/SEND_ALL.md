@@ -48,7 +48,8 @@ prepare()
       └─ conflicts          append that fd’s conflict FIFO
                             (except cancel of the active send-all → SQ)
 
-publish                  submit(), a full SQ, or a sleep on the floor
+publish                  always_submit fill, submit(), wait(), poll(),
+                         a full SQ, or a sleep on the floor
                          (see Auto-submit)
 
 send-all completion      busy cleared; copy that fd’s FIFO into the SQ

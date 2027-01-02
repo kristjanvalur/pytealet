@@ -38,6 +38,8 @@ int ring_raise_oserror(void) {
 
 void ring_clear_oserror(void) { ring_pending_oserror = 0; }
 
+int ring_oserror_pending(void) { return ring_pending_oserror != 0; }
+
 static int clock_errno(void) {
     int errnum = errno;
 
@@ -394,6 +396,26 @@ int ring_flush_pending(UringApiRing *self, int *submitted_out) {
         *submitted_out += ret;
     }
     ring_note_submit(self, ret);
+    return 0;
+}
+
+int ring_flush_if_always_submit(UringApiRing *self, int *submitted_out) {
+    if (!self->always_submit) {
+        return 0;
+    }
+    /* a make-room enter that already failed recorded the errno. leave it
+     * for the caller, and do not submit again. */
+    if (ring_oserror_pending()) {
+        return 0;
+    }
+    if (ring_sq_to_publish(self) == 0) {
+        return 0;
+    }
+    /* the fill already succeeded. a failed automatic publish is left for
+     * the next submit, wait, or poll. */
+    if (ring_flush_pending(self, submitted_out) < 0) {
+        ring_clear_oserror();
+    }
     return 0;
 }
 

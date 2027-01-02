@@ -165,42 +165,50 @@ def test_auto_break_wakes_host_wait_when_worker_callback_raises():
     require_uring()
 
     left, right = _socketpair()
+    ring: uring_api.Ring | None = None
+    worker: threading.Thread | None = None
     try:
-        with uring_api.Ring(flags=0, auto_break=True) as ring:
+        ring = uring_api.Ring(flags=0, auto_break=True)
 
-            def boom(completion) -> None:
-                raise RuntimeError("callback failed")
+        def boom(completion) -> None:
+            raise RuntimeError("callback failed")
 
-            ring.callback = boom
-            worker_errors: list[BaseException] = []
+        ring.callback = boom
+        worker_errors: list[BaseException] = []
 
-            def run_worker() -> None:
-                try:
-                    ring.serve_completions()
-                except BaseException as exc:
-                    worker_errors.append(exc)
+        def run_worker() -> None:
+            try:
+                ring.serve_completions()
+            except BaseException as exc:
+                worker_errors.append(exc)
 
-            worker = threading.Thread(target=run_worker)
-            worker.start()
-            deadline = time.monotonic() + 1.0
-            while ring.server_count < 1 and time.monotonic() < deadline:
-                time.sleep(0.001)
-            assert ring.server_count >= 1
+        worker = threading.Thread(target=run_worker)
+        worker.start()
+        deadline = time.monotonic() + 1.0
+        while ring.server_count < 1 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert ring.server_count >= 1
 
-            ring.prepare_recv(left.fileno(), bytearray(1), 0, 1)
-            right.send(b"x")
-            started = time.monotonic()
-            ring.wait(0.4)
-            elapsed = time.monotonic() - started
+        # host wait() competes for the harvest. let the worker deliver
+        # first, then check that the leave still ends a later wait().
+        ring.prepare_recv(left.fileno(), bytearray(1), 0, 1)
+        ring.submit()
+        right.send(b"x")
+        worker.join(1.0)
+        assert worker.is_alive() is False
+        assert len(worker_errors) == 1
+        assert isinstance(worker_errors[0], RuntimeError)
+        assert str(worker_errors[0]) == "callback failed"
+        started = time.monotonic()
+        ring.wait(0.4)
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.3
+    finally:
+        if worker is not None and worker.is_alive() and ring is not None:
             ring.stop_serving()
             worker.join(1.0)
-
-            assert elapsed < 0.3
-            assert worker.is_alive() is False
-            assert len(worker_errors) == 1
-            assert isinstance(worker_errors[0], RuntimeError)
-            assert str(worker_errors[0]) == "callback failed"
-    finally:
+        if ring is not None:
+            ring.close()
         left.close()
         right.close()
 
@@ -209,37 +217,44 @@ def test_auto_break_worker_delivery_wakes_host_wait():
     require_uring()
 
     left, right = _socketpair()
+    ring: uring_api.Ring | None = None
+    worker: threading.Thread | None = None
     try:
         seen: list[int] = []
-        with uring_api.Ring(flags=0, auto_break=True) as ring:
-            ring.callback = lambda completion: seen.append(completion.res)
-            worker_errors: list[BaseException] = []
+        ring = uring_api.Ring(flags=0, auto_break=True)
+        ring.callback = lambda completion: seen.append(completion.res)
+        worker_errors: list[BaseException] = []
 
-            def run_worker() -> None:
-                try:
-                    ring.serve_completions()
-                except BaseException as exc:
-                    worker_errors.append(exc)
+        def run_worker() -> None:
+            try:
+                ring.serve_completions()
+            except BaseException as exc:
+                worker_errors.append(exc)
 
-            worker = threading.Thread(target=run_worker)
-            worker.start()
-            deadline = time.monotonic() + 1.0
-            while ring.server_count < 1 and time.monotonic() < deadline:
-                time.sleep(0.001)
-            assert ring.server_count >= 1
+        worker = threading.Thread(target=run_worker)
+        worker.start()
+        deadline = time.monotonic() + 1.0
+        while ring.server_count < 1 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert ring.server_count >= 1
 
-            ring.prepare_recv(left.fileno(), bytearray(1), 0, 1)
-            right.send(b"x")
-            started = time.monotonic()
-            ring.wait(2.0)
-            elapsed = time.monotonic() - started
+        ring.prepare_recv(left.fileno(), bytearray(1), 0, 1)
+        right.send(b"x")
+        started = time.monotonic()
+        ring.wait(2.0)
+        elapsed = time.monotonic() - started
+        ring.stop_serving()
+        worker.join(1.0)
+
+        assert worker_errors == []
+        assert worker.is_alive() is False
+        assert seen == [1]
+        assert elapsed < 1.0
+    finally:
+        if worker is not None and worker.is_alive() and ring is not None:
             ring.stop_serving()
             worker.join(1.0)
-
-            assert worker_errors == []
-            assert worker.is_alive() is False
-            assert seen == [1]
-            assert elapsed < 1.0
-    finally:
+        if ring is not None:
+            ring.close()
         left.close()
         right.close()

@@ -353,6 +353,11 @@ struct UringApiRing {
      * queue is empty. a later silent copy can be the one that empties
      * it. a silent-only burst does not latch. */
     bool auto_break;
+    /* fixed at init. omitted follows SQPOLL: on when that bit is set.
+     * after an SQE is filled, publish the unpublished tail. an explicit
+     * false keeps lazy publish even on SQPOLL. an explicit true publishes
+     * after each fill on either ring. */
+    bool always_submit;
     /* waitable Completions with an in-flight prepare ref (not construct-only;
      * ordinary nowait is excluded, nowait send_all is counted until terminal).
      * ++ at that INCREF, -- when the ref is dropped. prepare and drain can
