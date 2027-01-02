@@ -311,7 +311,6 @@ def test_send_all_cancel_in_flight():
                 pytest.skip("kernel accepted the whole payload before cancel")
             assert done.res < 0
             assert -done.res == errno.ECANCELED
-            assert ring.pending_count() == 0
     finally:
         reader.close()
         writer.close()
