@@ -474,11 +474,13 @@ performance bottleneck. Add them when a concrete higher-level use case appears.
 
 ### 12. Setup flags and SQ/CQ sizing
 
-Lazy batched submit is already the default. Remaining wins here are flags and
-queue depth, not new opcodes. Most of the setup flags below are already
-exported on `Ring(..., flags=...)`; the work is to try them on a real
-`UringProactor` workload and decide what (if anything) should become a
-default.
+Prepare fills the submission queue. `submit()`, `wait()`, and `poll()`
+publish the unpublished tail. Default `Ring()` is SQPOLL with
+`always_submit` on, so a fill publishes immediately. Remaining wins
+here are flags and queue depth, not new opcodes. Most of the setup
+flags below are already exported on `Ring(..., flags=...)`; the work
+is to try them on a real `UringProactor` workload and decide what (if
+anything) should become a default.
 
 **Recv/send hints**
 

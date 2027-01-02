@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was a no-op, so an SQPOLL slot wait could resume after another thread
   had already filled or unmapped the ring.
 - ``wait()`` and ``poll()`` publish the unpublished submission tail.
-  A zero timeout still peeks and does not drop the publish floor.
+  A zero timeout peeks and does not drop the publish floor.
   ``poll()`` can drive the ring without a separate ``submit()``. A
   cross-thread peek that publishes a non-empty tail enters, and
   ``SINGLE_ISSUER`` or ``DEFER_TASKRUN`` rejects that enter.
@@ -65,7 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Under ``IORING_SETUP_SQPOLL``, returning from a completion callback
   publishes the unpublished tail. The kernel thread can issue those
   SQEs while other threads are still awake. An empty tail does not
-  enter. A plain ring still publishes from ``submit()``, ``wait()``,
+  enter. A plain ring publishes from ``submit()``, ``wait()``,
   ``poll()``, a full queue, or a sleep that lands on the publish floor.
 - ``Ring.wait()`` always returns ``None``. Completions are delivered through
   the callback, including a lone ``wait()`` with no service workers.
@@ -80,10 +80,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   always enters to take a slot.
   One enter submits the whole tail, including a
   nowait-only queue and a send-all next leg, and an empty queue does
-  not enter on a plain ring. ``wait()`` publishes the unpublished
-  tail. A blocking call publishes when it sleeps. A next leg
-  enters when the queue is full. A sole ``wait()`` holds the wait
-  slot, so a full-SQ next leg still enters.
+  not enter on a plain ring. A blocking call publishes when it
+  sleeps. A next leg enters when the queue is full. A sole
+  ``wait()`` holds the wait slot, so a full-SQ next leg still
+  enters.
 - ``poll()`` is ``wait()`` that leaves when a copy is queued, without
   running a callback. The copy stays queued and the exit wakes a worker.
   A later ``wait()`` delivers it. ``poll()`` can run beside
@@ -126,23 +126,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - ``wait()`` and ``poll()`` publish the unpublished tail. A zero
-  timeout still peeks. ``poll()`` publishes including when a copy is
-  already queued. A blocking ``poll()`` sleep still stays in the awake
-  count and does not publish again. A zero timeout still does not drop
-  the publish floor or latch ``driver_blocks``. SQEs a zero-timeout
-  callback prepares stay queued until the next publish. A cross-thread
-  peek that publishes a non-empty tail enters.
+  timeout peeks. A blocking ``poll()`` sleep stays in the awake count
+  and does not publish again. A zero timeout does not drop the
+  publish floor or latch ``driver_blocks``. When ``always_submit`` is
+  off, SQEs a zero-timeout callback prepares stay queued until the
+  next publish. A cross-thread peek that publishes a non-empty tail
+  enters.
 - ``Ring`` accepts ``auto_break`` (default false). After a delivering
   thread finishes a user-visible burst, the ring issues the
   ``break_wait()`` leave internally. ``wait()`` returns, and a worker
-  delivery wakes a parked host. ``poll()`` is unchanged.
+  delivery wakes a parked host. ``poll()`` does not deliver, so it
+  does not auto-break.
 - ``Ring`` accepts ``always_submit``. Omit it, or pass ``None``, and
   the value follows SQPOLL: true when that setup bit is set, false
   otherwise. After an SQE is filled, the ring publishes the
   unpublished tail. An explicit false keeps lazy publish on SQPOLL.
   An explicit true publishes after each fill on either ring. A parked
   conflict-FIFO op is published when a later copy fills it.
-  If that automatic publish fails, the fill still stands and the next
+  If that automatic publish fails, the fill stands and the next
   ``submit()``, ``wait()``, or ``poll()`` reports the enter.
   ``ring.always_submit`` reads the resolved value. Assigning
   ``ring.always_submit`` raises ``AttributeError``.
@@ -166,7 +167,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lands on that floor, so the last worker publishes until the host
   calls a blocking ``wait()``. That call drops the floor to 0 and
   leaves it there. A zero timeout does not drop the floor.
-  ``wait()`` and ``poll()`` publish the unpublished tail.
 - ``publish_threshold`` and ``publish_interval`` are gone, including
   ``URING_API_PUBLISH_THRESHOLD`` and ``URING_API_PUBLISH_INTERVAL``.
   They were stored and never read.
@@ -178,9 +178,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ``ring_make_room`` is gone. Removing it shifts later capsule
   pointers. The ABI stays 1.
 - ``auto_submit`` is gone. Publishing is ``submit()``, ``wait()``,
-  ``poll()``, a full submission queue, or a sleep that lands on the
-  publish floor. The C slot ``ring_auto_submit`` is gone. The capsule
-  ABI stays 1.
+  ``poll()``, a full submission queue, a sleep that lands on the
+  publish floor, an SQPOLL callback return, or an ``always_submit``
+  fill. The C slot ``ring_auto_submit`` is gone. The capsule ABI
+  stays 1.
 - ``wait()`` returns ``None``. ``break_wait`` and the timeout are the
   same return. A signal handler that raises still propagates.
 - ``wait()`` is the service reap loop even when no worker is
